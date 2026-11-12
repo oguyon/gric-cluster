@@ -374,7 +374,7 @@ int mcp_tool_plot(
     }
 
     /* Determine output image path */
-    char resolved_output[2048] = {0};
+    char resolved_output[4128] = {0};
     if (output_arg != NULL)
     {
         snprintf(resolved_output, sizeof(resolved_output), "%s", output_arg);
@@ -439,7 +439,7 @@ int mcp_tool_plot(
     }
 
     /* Determine queries output filename */
-    char queries_output[2048];
+    char queries_output[4160];
     snprintf(queries_output, sizeof(queries_output), "%s", resolved_output);
     char *ext_dot = strrchr(queries_output, '.');
     if (ext_dot != NULL)
@@ -494,7 +494,7 @@ int mcp_tool_plot(
     cJSON_AddNumberToObject(stats_obj, "radius_limit", rlim);
     cJSON_AddItemToObject(res, "stats", stats_obj);
 
-    char summary_buf[512];
+    char summary_buf[4608];
     snprintf(summary_buf, sizeof(summary_buf),
              "Rendered clustering diagnostic visualization: %ld frames clustered into %ld "
              "clusters (rlim=%.3f, %ld distance calls, %ld pruned). Primary image: %s (%ld KB).",

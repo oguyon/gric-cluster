@@ -28,14 +28,18 @@ GRIC_KNN="$BUILD_DIR/gric-knn"
 GRIC_TXT2STREAM="$BUILD_DIR/gric-txt2stream"
 GRIC_GEN4="$BUILD_DIR/gric-mk4dataset"
 
-# Locate milk-cli binary
+# Locate milk-cli binary (prefer milk-cli 1.03+, fallback to legacy milk)
 MILK_CLI=""
-if command -v milk >/dev/null 2>&1; then
+if command -v milk-cli >/dev/null 2>&1; then
+    MILK_CLI="$(command -v milk-cli)"
+elif [ -n "${MILK_INSTALLDIR:-}" ] && [ -x "${MILK_INSTALLDIR}/bin/milk-cli" ]; then
+    MILK_CLI="${MILK_INSTALLDIR}/bin/milk-cli"
+elif [ -x "/usr/local/milk/bin/milk-cli" ]; then
+    MILK_CLI="/usr/local/milk/bin/milk-cli"
+elif command -v milk >/dev/null 2>&1; then
     MILK_CLI="$(command -v milk)"
 elif [ -x "/usr/local/bin/milk" ]; then
     MILK_CLI="/usr/local/bin/milk"
-elif [ -x "/usr/local/milk/bin/milk-cli" ]; then
-    MILK_CLI="/usr/local/milk/bin/milk-cli"
 elif [ -x "/usr/local/milk/bin/milk" ]; then
     MILK_CLI="/usr/local/milk/bin/milk"
 fi
@@ -71,6 +75,19 @@ check_stream_exists() {
     return 1
 }
 
+wait_for_stream() {
+    local stream="$1"
+    local i=0
+    while [ "$i" -lt 50 ]; do
+        if check_stream_exists "$stream"; then
+            return 0
+        fi
+        sleep 0.1
+        i=$((i + 1))
+    done
+    return 1
+}
+
 clean_e2e_shm() {
     local prefix="$1"
     for dir in "${MILK_SHM_DIR:-}" "/milk/shm" "/dev/shm" "/tmp"; do
@@ -83,7 +100,8 @@ clean_e2e_shm() {
 
 TMPDIR="$(mktemp -d /tmp/gric_milk_4d_e2e_XXXXXX)"
 cleanup() {
-    pkill -f "milk-fpsexec-gric" 2>/dev/null || true
+    "$FPS_RECON" runstop >/dev/null 2>&1 || true
+    "$FPS_KNN" runstop >/dev/null 2>&1 || true
     rm -rf "$TMPDIR"
     clean_e2e_shm "e2e_4d_"
 }
@@ -162,20 +180,21 @@ fi
 # 1. Start streaming Query C
 "$GRIC_TXT2STREAM" "$DATA_C" e2e_4d_st_in -fps 200 -loop >/dev/null 2>&1 &
 P1_PID=$!
-sleep 0.2
+wait_for_stream "e2e_4d_st_in"
 
 # 2. Start k-NN search daemon
-"$FPS_KNN" -loops runstart >/dev/null 2>&1 &
-P2_PID=$!
-sleep 0.4
+"$FPS_KNN" -loops runstart >/dev/null 2>&1
+wait_for_stream "e2e_4d_st_matches"
 
 # 3. Start Reconstructor daemon
-"$FPS_RECON" -loops runstart >/dev/null 2>&1 &
-P3_PID=$!
-sleep 0.8
+"$FPS_RECON" -loops runstart >/dev/null 2>&1
+wait_for_stream "e2e_4d_st_recon" || true
+sleep 0.4
 
-kill -9 "$P1_PID" "$P2_PID" "$P3_PID" 2>/dev/null || true
-wait "$P1_PID" "$P2_PID" "$P3_PID" 2>/dev/null || true
+"$FPS_RECON" runstop >/dev/null 2>&1 || true
+"$FPS_KNN" runstop >/dev/null 2>&1 || true
+kill -9 "$P1_PID" 2>/dev/null || true
+wait "$P1_PID" 2>/dev/null || true
 
 if ! check_stream_exists "e2e_4d_st_recon"; then
     echo "Error: Test 1 output stream e2e_4d_st_recon not found in shm"
@@ -204,13 +223,20 @@ if [ -n "$MILK_CLI" ] && [ -x "$MILK_CLI" ]; then
 
     "$GRIC_TXT2STREAM" "$DATA_C" e2e_4d_cli_in -fps 200 -loop >/dev/null 2>&1 &
     P4_PID=$!
-    sleep 0.2
+    wait_for_stream "e2e_4d_cli_in"
 
-    "$FPS_KNN" -loops runstart >/dev/null 2>&1 &
-    P5_PID=$!
-    sleep 0.4
+    "$FPS_KNN" -loops runstart >/dev/null 2>&1
+    wait_for_stream "e2e_4d_cli_matches"
 
-    cat << EOF > "$TMPDIR/cmd_recon.txt"
+    if [ "$(basename "$MILK_CLI")" = "milk-cli" ]; then
+        cat << EOF > "$TMPDIR/cmd_recon.txt"
+@module load $MILK_SO
+gric.gric_reconstruct .in_name=e2e_4d_cli_matches .out_name=e2e_4d_cli_recon \\
+    .target_data=$DATA_B .weight_mode=idw .k=10 .max_frames=20
+exit
+EOF
+    else
+        cat << EOF > "$TMPDIR/cmd_recon.txt"
 gric.gric_reconstruct .in_name e2e_4d_cli_matches
 gric.gric_reconstruct .out_name e2e_4d_cli_recon
 gric.gric_reconstruct .target_data $DATA_B
@@ -220,12 +246,14 @@ gric.gric_reconstruct .max_frames 20
 gric.gric_reconstruct
 exitCLI
 EOF
+    fi
 
     MILKCLI_ADD_LIBS="$MILK_SO" "$MILK_CLI" \
         < "$TMPDIR/cmd_recon.txt" > "$TMPDIR/cli.log" 2>&1 || true
 
-    kill -9 "$P4_PID" "$P5_PID" 2>/dev/null || true
-    wait "$P4_PID" "$P5_PID" 2>/dev/null || true
+    "$FPS_KNN" runstop >/dev/null 2>&1 || true
+    kill -9 "$P4_PID" 2>/dev/null || true
+    wait "$P4_PID" 2>/dev/null || true
 
     if ! check_stream_exists "e2e_4d_cli_recon"; then
         echo "Error: Test 2 output stream e2e_4d_cli_recon not found in shm"

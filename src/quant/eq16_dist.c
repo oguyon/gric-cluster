@@ -684,7 +684,8 @@ uint64_t eq16_dist_squared_cutoff_i16(
     return eq16_dist_squared_cutoff_i16_scalar(a, b, dim, ssd_cutoff);
 }
 
-#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#if !defined(__CUDACC__) && \
+    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
 /**
  * hsum256_ps() - Horizontal sum of 8 float lanes in a 256-bit AVX register.
  * @v: 256-bit vector holding 8 single-precision floats.
@@ -694,7 +695,7 @@ uint64_t eq16_dist_squared_cutoff_i16(
  *
  * Return: Sum of all 8 vector lanes.
  */
-static inline float hsum256_ps(__m256 v)
+static inline GRIC_TARGET_AVX2 float hsum256_ps(__m256 v)
 {
     __m128 vlow = _mm256_castps256_ps128(v);
     __m128 vhigh = _mm256_extractf128_ps(v, 1);
@@ -1069,7 +1070,7 @@ static void eq16_dist_asym_cutoff_batch_1x8_scalar(
  *
  * Return: 128-bit SIMD vector holding the 4 scalar sums.
  */
-static inline __m128 eq16_reduce_4x256_ps(
+static inline GRIC_TARGET_AVX2 __m128 eq16_reduce_4x256_ps(
     __m256 acc0,
     __m256 acc1,
     __m256 acc2,
@@ -1078,15 +1079,12 @@ static inline __m128 eq16_reduce_4x256_ps(
     __m128 lo0 = _mm256_castps256_ps128(acc0);
     __m128 hi0 = _mm256_extractf128_ps(acc0, 1);
     __m128 s0  = _mm_add_ps(lo0, hi0);
-
     __m128 lo1 = _mm256_castps256_ps128(acc1);
     __m128 hi1 = _mm256_extractf128_ps(acc1, 1);
     __m128 s1  = _mm_add_ps(lo1, hi1);
-
     __m128 lo2 = _mm256_castps256_ps128(acc2);
     __m128 hi2 = _mm256_extractf128_ps(acc2, 1);
     __m128 s2  = _mm_add_ps(lo2, hi2);
-
     __m128 lo3 = _mm256_castps256_ps128(acc3);
     __m128 hi3 = _mm256_extractf128_ps(acc3, 1);
     __m128 s3  = _mm_add_ps(lo3, hi3);

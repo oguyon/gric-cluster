@@ -462,7 +462,7 @@ void format_5char_float(
     int len = strlen(temp);
     if (len < 5)
     {
-        snprintf(out, 6, "%-5s", temp);
+        snprintf(out, 6, "%-5.5s", temp);
     }
     else
     {
@@ -486,7 +486,7 @@ void format_5char_int(
     int len = (int)strlen(temp);
     if (len < 5)
     {
-        snprintf(out, 6, "%-5s", temp);
+        snprintf(out, 6, "%-5.5s", temp);
     }
     else
     {

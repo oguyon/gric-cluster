@@ -51,7 +51,7 @@ int main(
 
     ProbeConfig config;
     memset(&config, 0, sizeof(ProbeConfig));
-    char out_prof_path[512] = "";
+    char out_prof_path[1024] = "";
     int json_stdout = 0;
     int env_stdout = 0;
     int quiet_mode = 0;

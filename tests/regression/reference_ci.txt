@@ -25,4 +25,4 @@ k01_3d_default idx=612bc0be8821 mutual=5755bc7c33fd txt=fd8d61f8aa5f
 k02_32d_sq16 idx=45e543e97ec7 mutual=577c95a61b8a txt=189deb3b9b66
 k03_32d_eq16 idx=45e543e97ec7 mutual=577c95a61b8a txt=a3879d626a58
 k04_2d_threads4 idx=489da2df034c mutual=3882cf91d7c0
-k05_balls idx=201a39540362 mutual=2ca51e88481b txt=67d3a3bf1c46
+k05_balls idx=201a39540362 mutual=2ca51e88481b txt=278315a43ef8

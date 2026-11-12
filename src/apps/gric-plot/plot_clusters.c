@@ -144,7 +144,7 @@ int main(
                 sizeof(output_filename) - strlen(output_filename) - 1);
     }
 
-    char queries_output_filename[1024];
+    char queries_output_filename[1040];
     const char *ext_q = strrchr(output_filename, '.');
     if (ext_q != NULL)
     {

@@ -151,12 +151,8 @@ static errno_t compute_function(void)
     GRIC_CMDDATA.cmdsettings->flags |= CLICMDFLAG_PROCINFO;
 
     GRIC_PROCINFO_INIT
-    if (processinfo != NULL)
-    {
-        processinfo_waitoninputstream_init(
-            processinfo, in_im_ptr, GRIC_CMDDATA.cmdsettings->triggermode,
-            GRIC_CMDDATA.cmdsettings->semindexrequested);
-    }
+    gric_milk_setup_cli_loop(processinfo, dcfpsptr, GRIC_CMDDATA.cmdsettings,
+                             in_im_ptr, fps_knn_in_name, fps_knn_max_frames);
 
     gric_knn_fps_status_init(resolve_fps_instance_name(processinfo), fps_knn_shm_status_file);
     uint64_t frame_count = 0;

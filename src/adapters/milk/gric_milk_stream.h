@@ -6,11 +6,13 @@
 #ifndef GRIC_MILK_STREAM_H
 #define GRIC_MILK_STREAM_H
 
+#include "fps.h"
 #include "processinfo.h"
 #include <ImageStreamIO/ImageStreamIO.h>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #if defined(__has_include) && __has_include("milk_runnable.h")
 #ifndef GRIC_HAS_MILK_RUNNABLE
@@ -242,6 +244,68 @@ static inline long gric_milk_write_slice_idx(
                                             : (long)(raw_cnt1 % (uint64_t)depth);
     }
     return 0L;
+}
+
+/**
+ * gric_milk_setup_cli_loop() - Bind CLI ProcessInfo trigger stream and loop limits.
+ * @processinfo: Active ProcessInfo handle (may be NULL).
+ * @fps:         Active local/shared FPS handle (dcfpsptr, may be NULL).
+ * @cmdsettings: Active CLI command settings.
+ * @in_img:      Connected input ImageStreamIO stream.
+ * @stream_name: Input stream name.
+ * @max_frames:  Configured .max_frames parameter (0 = unbounded).
+ */
+static inline void gric_milk_setup_cli_loop(
+    PROCESSINFO *processinfo,
+    FPS         *fps,
+    CMDSETTINGS *cmdsettings,
+    IMAGE       *in_img,
+    const char  *stream_name,
+    uint64_t     max_frames)
+{
+    if (processinfo == NULL || cmdsettings == NULL || in_img == NULL)
+    {
+        return;
+    }
+
+    int tmode = cmdsettings->triggermode;
+    int sem_req = cmdsettings->semindexrequested;
+    if (in_img->md[0].shared != 0 && tmode == PROCESSINFO_TRIGGERMODE_IMMEDIATE)
+    {
+        tmode = (in_img->md[0].sem > 0) ? PROCESSINFO_TRIGGERMODE_SEMAPHORE
+                                        : PROCESSINFO_TRIGGERMODE_CNT0;
+        sem_req = -1;
+    }
+
+    long loop_max = processinfo->loopcntMax;
+    if (in_img->md[0].shared != 0 && loop_max == 1 && max_frames != 1)
+    {
+        loop_max = -1;
+    }
+
+    cmdsettings->triggermode = tmode;
+    cmdsettings->procinfo_loopcntMax = loop_max;
+    processinfo->triggermode = tmode;
+    processinfo->loopcntMax = loop_max;
+    strncpy(processinfo->triggerstreamname, stream_name,
+            sizeof(processinfo->triggerstreamname) - 1);
+    processinfo->triggerstreamname[sizeof(processinfo->triggerstreamname) - 1] = '\0';
+
+    if (fps != NULL)
+    {
+        fps->cmdset.triggermode = tmode;
+        fps->cmdset.procinfo_loopcntMax = loop_max;
+        if (fps->cmdset.triggermodeptr != NULL)
+        {
+            *fps->cmdset.triggermodeptr = tmode;
+        }
+        if (fps->cmdset.procinfo_loopcntMax_ptr != NULL)
+        {
+            *fps->cmdset.procinfo_loopcntMax_ptr = loop_max;
+        }
+    }
+
+    processinfo_waitoninputstream_init(processinfo, in_img, tmode, sem_req);
 }
 
 #endif /* GRIC_MILK_STREAM_H */

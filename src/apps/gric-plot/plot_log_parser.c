@@ -157,7 +157,7 @@ static FILE *resolve_membership_file(
     const char *names[2] = {"frame_membership.txt", "frame_membership.bin"};
     for (int b = 0; b < 2; b++)
     {
-        char cand[8192];
+        char cand[8256];
         for (int pass = 0; pass < 3; pass++)
         {
             if (pass == 0)
