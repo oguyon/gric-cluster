@@ -55,7 +55,7 @@ void sq8_init_params(
  * @out_max:      Pointer to receive maximum value.
  */
 GRIC_TARGET_AVX512
-static inline void find_min_max_float_avx512(
+static void find_min_max_float_avx512(
     const float *data,
     long         num_elements,
     float       *out_min,
@@ -96,7 +96,7 @@ static inline void find_min_max_float_avx512(
  * @out_max:      Pointer to receive maximum value.
  */
 GRIC_TARGET_AVX512
-static inline void find_min_max_double_avx512(
+static void find_min_max_double_avx512(
     const double *data,
     long          num_elements,
     double       *out_min,
@@ -130,58 +130,32 @@ static inline void find_min_max_double_avx512(
 }
 #endif // GRIC_HAVE_AVX512_TARGET
 
-/**
- * find_min_max_float() - Vectorized min/max scan across a float array using AVX.
- * @data:         Input float array.
- * @num_elements: Number of elements in array.
- * @out_min:      Pointer to receive minimum value.
- * @out_max:      Pointer to receive maximum value.
- */
-static inline void find_min_max_float(
+#if GRIC_HAVE_AVX2_TARGET
+GRIC_TARGET_AVX2
+static void find_min_max_float_avx2(
     const float *data,
     long         num_elements,
     float       *out_min,
     float       *out_max)
 {
-#if GRIC_HAVE_AVX512_TARGET
-    if (gric_simd_level_fast() >= GRIC_SIMD_AVX512 && num_elements >= 16)
+    __m256 vmin = _mm256_loadu_ps(data);
+    __m256 vmax = vmin;
+    long i = 8;
+    for (; i <= num_elements - 8; i += 8)
     {
-        find_min_max_float_avx512(data, num_elements, out_min, out_max);
-        return;
+        __m256 v = _mm256_loadu_ps(&data[i]);
+        vmin = _mm256_min_ps(vmin, v);
+        vmax = _mm256_max_ps(vmax, v);
     }
-#endif
-    float min_v = data[0];
-    float max_v = data[0];
-    long i = 0;
+    __m128 min_128 = _mm_min_ps(_mm256_castps256_ps128(vmin), _mm256_extractf128_ps(vmin, 1));
+    min_128 = _mm_min_ps(min_128, _mm_movehl_ps(min_128, min_128));
+    min_128 = _mm_min_ss(min_128, _mm_shuffle_ps(min_128, min_128, 1));
+    float min_v = _mm_cvtss_f32(min_128);
 
-#if defined(__AVX__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-    if (num_elements >= 8)
-    {
-        __m256 vmin = _mm256_loadu_ps(data);
-        __m256 vmax = vmin;
-        i = 8;
-        for (; i <= num_elements - 8; i += 8)
-        {
-            __m256 v = _mm256_loadu_ps(&data[i]);
-            vmin = _mm256_min_ps(vmin, v);
-            vmax = _mm256_max_ps(vmax, v);
-        }
-        __m128 min_lo = _mm256_castps256_ps128(vmin);
-        __m128 min_hi = _mm256_extractf128_ps(vmin, 1);
-        __m128 min_128 = _mm_min_ps(min_lo, min_hi);
-        min_128 = _mm_min_ps(min_128, _mm_movehl_ps(min_128, min_128));
-        min_128 = _mm_min_ss(min_128, _mm_shuffle_ps(min_128, min_128, 1));
-        min_v = _mm_cvtss_f32(min_128);
-
-        __m128 max_lo = _mm256_castps256_ps128(vmax);
-        __m128 max_hi = _mm256_extractf128_ps(vmax, 1);
-        __m128 max_128 = _mm_max_ps(max_lo, max_hi);
-        max_128 = _mm_max_ps(max_128, _mm_movehl_ps(max_128, max_128));
-        max_128 = _mm_max_ss(max_128, _mm_shuffle_ps(max_128, max_128, 1));
-        max_v = _mm_cvtss_f32(max_128);
-    }
-#endif
+    __m128 max_128 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+    max_128 = _mm_max_ps(max_128, _mm_movehl_ps(max_128, max_128));
+    max_128 = _mm_max_ss(max_128, _mm_shuffle_ps(max_128, max_128, 1));
+    float max_v = _mm_cvtss_f32(max_128);
 
     for (; i < num_elements; i++)
     {
@@ -195,61 +169,33 @@ static inline void find_min_max_float(
             max_v = val;
         }
     }
-
     *out_min = min_v;
     *out_max = max_v;
 }
 
-/**
- * find_min_max_double() - Vectorized min/max scan across a double array using AVX.
- * @data:         Input double array.
- * @num_elements: Number of elements in array.
- * @out_min:      Pointer to receive minimum value.
- * @out_max:      Pointer to receive maximum value.
- */
-static inline void find_min_max_double(
+GRIC_TARGET_AVX2
+static void find_min_max_double_avx2(
     const double *data,
     long          num_elements,
     double       *out_min,
     double       *out_max)
 {
-#if GRIC_HAVE_AVX512_TARGET
-    if (gric_simd_level_fast() >= GRIC_SIMD_AVX512 && num_elements >= 8)
+    __m256d vmin = _mm256_loadu_pd(data);
+    __m256d vmax = vmin;
+    long i = 4;
+    for (; i <= num_elements - 4; i += 4)
     {
-        find_min_max_double_avx512(data, num_elements, out_min, out_max);
-        return;
+        __m256d v = _mm256_loadu_pd(&data[i]);
+        vmin = _mm256_min_pd(vmin, v);
+        vmax = _mm256_max_pd(vmax, v);
     }
-#endif
-    double min_v = data[0];
-    double max_v = data[0];
-    long i = 0;
+    __m128d min_128 = _mm_min_pd(_mm256_castpd256_pd128(vmin), _mm256_extractf128_pd(vmin, 1));
+    min_128 = _mm_min_sd(min_128, _mm_unpackhi_pd(min_128, min_128));
+    double min_v = _mm_cvtsd_f64(min_128);
 
-#if defined(__AVX__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-    if (num_elements >= 4)
-    {
-        __m256d vmin = _mm256_loadu_pd(data);
-        __m256d vmax = vmin;
-        i = 4;
-        for (; i <= num_elements - 4; i += 4)
-        {
-            __m256d v = _mm256_loadu_pd(&data[i]);
-            vmin = _mm256_min_pd(vmin, v);
-            vmax = _mm256_max_pd(vmax, v);
-        }
-        __m128d min_lo = _mm256_castpd256_pd128(vmin);
-        __m128d min_hi = _mm256_extractf128_pd(vmin, 1);
-        __m128d min_128 = _mm_min_pd(min_lo, min_hi);
-        min_128 = _mm_min_sd(min_128, _mm_unpackhi_pd(min_128, min_128));
-        min_v = _mm_cvtsd_f64(min_128);
-
-        __m128d max_lo = _mm256_castpd256_pd128(vmax);
-        __m128d max_hi = _mm256_extractf128_pd(vmax, 1);
-        __m128d max_128 = _mm_max_pd(max_lo, max_hi);
-        max_128 = _mm_max_sd(max_128, _mm_unpackhi_pd(max_128, max_128));
-        max_v = _mm_cvtsd_f64(max_128);
-    }
-#endif
+    __m128d max_128 = _mm_max_pd(_mm256_castpd256_pd128(vmax), _mm256_extractf128_pd(vmax, 1));
+    max_128 = _mm_max_sd(max_128, _mm_unpackhi_pd(max_128, max_128));
+    double max_v = _mm_cvtsd_f64(max_128);
 
     for (; i < num_elements; i++)
     {
@@ -263,7 +209,93 @@ static inline void find_min_max_double(
             max_v = val;
         }
     }
+    *out_min = min_v;
+    *out_max = max_v;
+}
+#endif // GRIC_HAVE_AVX2_TARGET
 
+/**
+ * find_min_max_float() - Vectorized min/max scan across a float array.
+ */
+static inline void find_min_max_float(
+    const float *data,
+    long         num_elements,
+    float       *out_min,
+    float       *out_max)
+{
+    GricSimdLevel lvl = gric_simd_level_fast();
+#if GRIC_HAVE_AVX512_TARGET
+    if (lvl >= GRIC_SIMD_AVX512 && num_elements >= 16)
+    {
+        find_min_max_float_avx512(data, num_elements, out_min, out_max);
+        return;
+    }
+#endif
+#if GRIC_HAVE_AVX2_TARGET
+    if (lvl >= GRIC_SIMD_AVX2 && num_elements >= 8)
+    {
+        find_min_max_float_avx2(data, num_elements, out_min, out_max);
+        return;
+    }
+#endif
+    (void)lvl;
+    float min_v = data[0];
+    float max_v = data[0];
+    for (long i = 1; i < num_elements; i++)
+    {
+        float val = data[i];
+        if (val < min_v)
+        {
+            min_v = val;
+        }
+        if (val > max_v)
+        {
+            max_v = val;
+        }
+    }
+    *out_min = min_v;
+    *out_max = max_v;
+}
+
+/**
+ * find_min_max_double() - Vectorized min/max scan across a double array.
+ */
+static inline void find_min_max_double(
+    const double *data,
+    long          num_elements,
+    double       *out_min,
+    double       *out_max)
+{
+    GricSimdLevel lvl = gric_simd_level_fast();
+#if GRIC_HAVE_AVX512_TARGET
+    if (lvl >= GRIC_SIMD_AVX512 && num_elements >= 8)
+    {
+        find_min_max_double_avx512(data, num_elements, out_min, out_max);
+        return;
+    }
+#endif
+#if GRIC_HAVE_AVX2_TARGET
+    if (lvl >= GRIC_SIMD_AVX2 && num_elements >= 4)
+    {
+        find_min_max_double_avx2(data, num_elements, out_min, out_max);
+        return;
+    }
+#endif
+    (void)lvl;
+    double min_v = data[0];
+    double max_v = data[0];
+    for (long i = 1; i < num_elements; i++)
+    {
+        double val = data[i];
+        if (val < min_v)
+        {
+            min_v = val;
+        }
+        if (val > max_v)
+        {
+            max_v = val;
+        }
+    }
     *out_min = min_v;
     *out_max = max_v;
 }
@@ -427,31 +459,27 @@ static void sq8_quantize_double_avx512(
 }
 #endif // GRIC_HAVE_AVX512_TARGET
 
-/**
- * sq8_quantize_float() - Quantize a single-precision float frame to uint8.
- * @src:    Pointer to source float vector [dim].
- * @dst:    Pointer to destination uint8 vector [dim].
- * @params: Pointer to initialized SQ8Params.
- */
-void sq8_quantize_float(
+#if GRIC_HAVE_AVX2_TARGET
+static inline GRIC_TARGET_AVX2 int32_t hsum256_epi32_avx2(
+    __m256i v)
+{
+    __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(1, 0, 3, 2)));
+    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtsi128_si32(s128);
+}
+
+GRIC_TARGET_AVX2
+static void sq8_quantize_float_avx2(
     const float     *restrict src,
     uint8_t         *restrict dst,
     const SQ8Params *restrict params)
 {
-#if GRIC_HAVE_AVX512_TARGET
-    if (gric_simd_level_fast() >= GRIC_SIMD_AVX512 && params->dim >= 16)
-    {
-        sq8_quantize_float_avx512(src, dst, params);
-        return;
-    }
-#endif
     long dim = params->dim;
     float min_val = params->min_val;
     float inv_scale = params->inv_scale;
     long i = 0;
 
-#if defined(__AVX2__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
     __m256 v_min = _mm256_set1_ps(min_val);
     __m256 v_inv = _mm256_set1_ps(inv_scale);
     __m256 v_half = _mm256_set1_ps(0.5f);
@@ -466,58 +494,31 @@ void sq8_quantize_float(
         norm = _mm256_max_ps(v_zero, _mm256_min_ps(norm, v_max));
         __m256i i32 = _mm256_cvttps_epi32(norm);
 
-        // Pack 8x 32-bit integers into 8x 8-bit unsigned integers
-        __m128i lo = _mm256_castsi256_si128(i32);
-        __m128i hi = _mm256_extracti128_si256(i32, 1);
-        __m128i p16 = _mm_packs_epi32(lo, hi);
+        __m128i p16 = _mm_packs_epi32(
+            _mm256_castsi256_si128(i32), _mm256_extracti128_si256(i32, 1));
         __m128i p8 = _mm_packus_epi16(p16, p16);
-
-        // Store 8 bytes
         uint64_t bytes8 = (uint64_t)_mm_cvtsi128_si64(p8);
         memcpy(&dst[i], &bytes8, 8);
-    } // for (; i <= dim - 8; i += 8)
-#endif
+    }
 
     for (; i < dim; i++)
     {
         float val = (src[i] - min_val) * inv_scale + 0.5f;
-        if (val < 0.0f)
-        {
-            val = 0.0f;
-        }
-        else if (val > 255.0f)
-        {
-            val = 255.0f;
-        }
-        dst[i] = (uint8_t)val;
-    } // for (; i < dim; i++)
+        dst[i] = (uint8_t)(val < 0.0f ? 0.0f : (val > 255.0f ? 255.0f : val));
+    }
 }
 
-/**
- * sq8_quantize_double() - Quantize a double-precision frame to uint8.
- * @src:    Pointer to source double vector [dim].
- * @dst:    Pointer to destination uint8 vector [dim].
- * @params: Pointer to initialized SQ8Params.
- */
-void sq8_quantize_double(
+GRIC_TARGET_AVX2
+static void sq8_quantize_double_avx2(
     const double    *restrict src,
     uint8_t         *restrict dst,
     const SQ8Params *restrict params)
 {
-#if GRIC_HAVE_AVX512_TARGET
-    if (gric_simd_level_fast() >= GRIC_SIMD_AVX512 && params->dim >= 16)
-    {
-        sq8_quantize_double_avx512(src, dst, params);
-        return;
-    }
-#endif
     long dim = params->dim;
     double min_val = (double)params->min_val;
     double inv_scale = (double)params->inv_scale;
     long i = 0;
 
-#if defined(__AVX2__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
     __m256d v_min = _mm256_set1_pd(min_val);
     __m256d v_inv = _mm256_set1_pd(inv_scale);
     __m256d v_half = _mm256_set1_pd(0.5);
@@ -529,48 +530,94 @@ void sq8_quantize_double(
         __m256d d0 = _mm256_loadu_pd(&src[i]);
         __m256d d1 = _mm256_loadu_pd(&src[i + 4]);
 
-        __m256d n0 = _mm256_mul_pd(_mm256_sub_pd(d0, v_min), v_inv);
-        n0 = _mm256_add_pd(n0, v_half);
+        __m256d n0 = _mm256_add_pd(_mm256_mul_pd(_mm256_sub_pd(d0, v_min), v_inv), v_half);
         n0 = _mm256_max_pd(v_zero, _mm256_min_pd(n0, v_max));
 
-        __m256d n1 = _mm256_mul_pd(_mm256_sub_pd(d1, v_min), v_inv);
-        n1 = _mm256_add_pd(n1, v_half);
+        __m256d n1 = _mm256_add_pd(_mm256_mul_pd(_mm256_sub_pd(d1, v_min), v_inv), v_half);
         n1 = _mm256_max_pd(v_zero, _mm256_min_pd(n1, v_max));
 
-        __m128i i0 = _mm256_cvttpd_epi32(n0);
-        __m128i i1 = _mm256_cvttpd_epi32(n1);
-
-        __m128i p16 = _mm_packs_epi32(i0, i1);
+        __m128i p16 = _mm_packs_epi32(_mm256_cvttpd_epi32(n0), _mm256_cvttpd_epi32(n1));
         __m128i p8 = _mm_packus_epi16(p16, p16);
-
         uint64_t bytes8 = (uint64_t)_mm_cvtsi128_si64(p8);
         memcpy(&dst[i], &bytes8, 8);
     }
-#endif
 
     for (; i < dim; i++)
     {
         double val = (src[i] - min_val) * inv_scale + 0.5;
-        if (val < 0.0)
-        {
-            val = 0.0;
-        }
-        else if (val > 255.0)
-        {
-            val = 255.0;
-        }
-        dst[i] = (uint8_t)val;
-    } // for (; i < dim; i++)
+        dst[i] = (uint8_t)(val < 0.0 ? 0.0 : (val > 255.0 ? 255.0 : val));
+    }
+}
+#endif // GRIC_HAVE_AVX2_TARGET
+
+/**
+ * sq8_quantize_float() - Quantize a single-precision float frame to uint8.
+ */
+void sq8_quantize_float(
+    const float     *restrict src,
+    uint8_t         *restrict dst,
+    const SQ8Params *restrict params)
+{
+    GricSimdLevel lvl = gric_simd_level_fast();
+#if GRIC_HAVE_AVX512_TARGET
+    if (lvl >= GRIC_SIMD_AVX512 && params->dim >= 16)
+    {
+        sq8_quantize_float_avx512(src, dst, params);
+        return;
+    }
+#endif
+#if GRIC_HAVE_AVX2_TARGET
+    if (lvl >= GRIC_SIMD_AVX2 && params->dim >= 8)
+    {
+        sq8_quantize_float_avx2(src, dst, params);
+        return;
+    }
+#endif
+    (void)lvl;
+    long dim = params->dim;
+    float min_val = params->min_val;
+    float inv_scale = params->inv_scale;
+    for (long i = 0; i < dim; i++)
+    {
+        float val = (src[i] - min_val) * inv_scale + 0.5f;
+        dst[i] = (uint8_t)(val < 0.0f ? 0.0f : (val > 255.0f ? 255.0f : val));
+    }
 }
 
 /**
- * sq8_dist_squared_u8_avx512() - AVX-512 squared Euclidean distance between uint8 vectors.
- * @a:   Pointer to first uint8 array [dim].
- * @b:   Pointer to second uint8 array [dim].
- * @dim: Vector dimension.
- *
- * Return: Total sum of squared differences as uint64_t.
+ * sq8_quantize_double() - Quantize a double-precision frame to uint8.
  */
+void sq8_quantize_double(
+    const double    *restrict src,
+    uint8_t         *restrict dst,
+    const SQ8Params *restrict params)
+{
+    GricSimdLevel lvl = gric_simd_level_fast();
+#if GRIC_HAVE_AVX512_TARGET
+    if (lvl >= GRIC_SIMD_AVX512 && params->dim >= 16)
+    {
+        sq8_quantize_double_avx512(src, dst, params);
+        return;
+    }
+#endif
+#if GRIC_HAVE_AVX2_TARGET
+    if (lvl >= GRIC_SIMD_AVX2 && params->dim >= 8)
+    {
+        sq8_quantize_double_avx2(src, dst, params);
+        return;
+    }
+#endif
+    (void)lvl;
+    long dim = params->dim;
+    double min_val = (double)params->min_val;
+    double inv_scale = (double)params->inv_scale;
+    for (long i = 0; i < dim; i++)
+    {
+        double val = (src[i] - min_val) * inv_scale + 0.5;
+        dst[i] = (uint8_t)(val < 0.0 ? 0.0 : (val > 255.0 ? 255.0 : val));
+    }
+}
+
 #if GRIC_HAVE_AVX512_TARGET
 GRIC_TARGET_AVX512
 static uint64_t sq8_dist_squared_u8_avx512(
@@ -589,19 +636,13 @@ static uint64_t sq8_dist_squared_u8_avx512(
         __m512i va = _mm512_loadu_si512((const void *)(a + i));
         __m512i vb = _mm512_loadu_si512((const void *)(b + i));
 
-        __m512i va_lo = _mm512_unpacklo_epi8(va, zero512);
-        __m512i vb_lo = _mm512_unpacklo_epi8(vb, zero512);
-        __m512i diff_lo = _mm512_sub_epi16(va_lo, vb_lo);
+        __m512i diff_lo = _mm512_sub_epi16(
+            _mm512_unpacklo_epi8(va, zero512), _mm512_unpacklo_epi8(vb, zero512));
+        __m512i diff_hi = _mm512_sub_epi16(
+            _mm512_unpackhi_epi8(va, zero512), _mm512_unpackhi_epi8(vb, zero512));
 
-        __m512i va_hi = _mm512_unpackhi_epi8(va, zero512);
-        __m512i vb_hi = _mm512_unpackhi_epi8(vb, zero512);
-        __m512i diff_hi = _mm512_sub_epi16(va_hi, vb_hi);
-
-        __m512i prod_lo = _mm512_madd_epi16(diff_lo, diff_lo);
-        __m512i prod_hi = _mm512_madd_epi16(diff_hi, diff_hi);
-
-        sum_vec512 = _mm512_add_epi32(sum_vec512, prod_lo);
-        sum_vec512 = _mm512_add_epi32(sum_vec512, prod_hi);
+        sum_vec512 = _mm512_add_epi32(sum_vec512, _mm512_madd_epi16(diff_lo, diff_lo));
+        sum_vec512 = _mm512_add_epi32(sum_vec512, _mm512_madd_epi16(diff_hi, diff_hi));
 
         chunk_count512 += 64;
         if (chunk_count512 >= 16384)
@@ -613,18 +654,16 @@ static uint64_t sq8_dist_squared_u8_avx512(
     }
 
     total += (uint64_t)_mm512_reduce_add_epi32(sum_vec512);
-
     for (; i < dim; i++)
     {
         int32_t diff = (int32_t)a[i] - (int32_t)b[i];
         total += (uint64_t)(diff * diff);
     }
-
     return total;
 }
 #endif
 
-#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#if GRIC_HAVE_AVX2_TARGET
 GRIC_TARGET_AVX2
 static uint64_t sq8_dist_squared_u8_avx2(
     const uint8_t *restrict a,
@@ -642,33 +681,25 @@ static uint64_t sq8_dist_squared_u8_avx2(
     {
         __m256i va0 = _mm256_loadu_si256((const __m256i *)(const void *)(a + i));
         __m256i vb0 = _mm256_loadu_si256((const __m256i *)(const void *)(b + i));
-
         __m256i diff0 = _mm256_sub_epi8(_mm256_max_epu8(va0, vb0), _mm256_min_epu8(va0, vb0));
         __m256i diff_lo0 = _mm256_unpacklo_epi8(diff0, zero256);
         __m256i diff_hi0 = _mm256_unpackhi_epi8(diff0, zero256);
-
         sum_vec256_0 = _mm256_add_epi32(sum_vec256_0, _mm256_madd_epi16(diff_lo0, diff_lo0));
         sum_vec256_1 = _mm256_add_epi32(sum_vec256_1, _mm256_madd_epi16(diff_hi0, diff_hi0));
 
         __m256i va1 = _mm256_loadu_si256((const __m256i *)(const void *)(a + i + 32));
         __m256i vb1 = _mm256_loadu_si256((const __m256i *)(const void *)(b + i + 32));
-
         __m256i diff1 = _mm256_sub_epi8(_mm256_max_epu8(va1, vb1), _mm256_min_epu8(va1, vb1));
         __m256i diff_lo1 = _mm256_unpacklo_epi8(diff1, zero256);
         __m256i diff_hi1 = _mm256_unpackhi_epi8(diff1, zero256);
-
         sum_vec256_0 = _mm256_add_epi32(sum_vec256_0, _mm256_madd_epi16(diff_lo1, diff_lo1));
         sum_vec256_1 = _mm256_add_epi32(sum_vec256_1, _mm256_madd_epi16(diff_hi1, diff_hi1));
 
         chunk_count256 += 64;
         if (chunk_count256 >= 16384)
         {
-            __m256i sum_tot = _mm256_add_epi32(sum_vec256_0, sum_vec256_1);
-            __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(sum_tot),
-                                         _mm256_extracti128_si256(sum_tot, 1));
-            s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(1, 0, 3, 2)));
-            s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(2, 3, 0, 1)));
-            total += (uint64_t)(uint32_t)_mm_cvtsi128_si32(s128);
+            total += (uint64_t)(uint32_t)hsum256_epi32_avx2(
+                _mm256_add_epi32(sum_vec256_0, sum_vec256_1));
             sum_vec256_0 = _mm256_setzero_si256();
             sum_vec256_1 = _mm256_setzero_si256();
             chunk_count256 = 0;
@@ -679,28 +710,19 @@ static uint64_t sq8_dist_squared_u8_avx2(
     {
         __m256i va = _mm256_loadu_si256((const __m256i *)(const void *)(a + i));
         __m256i vb = _mm256_loadu_si256((const __m256i *)(const void *)(b + i));
-
         __m256i diff = _mm256_sub_epi8(_mm256_max_epu8(va, vb), _mm256_min_epu8(va, vb));
         __m256i diff_lo = _mm256_unpacklo_epi8(diff, zero256);
         __m256i diff_hi = _mm256_unpackhi_epi8(diff, zero256);
-
         sum_vec256_0 = _mm256_add_epi32(sum_vec256_0, _mm256_madd_epi16(diff_lo, diff_lo));
         sum_vec256_1 = _mm256_add_epi32(sum_vec256_1, _mm256_madd_epi16(diff_hi, diff_hi));
     }
 
-    __m256i sum_tot = _mm256_add_epi32(sum_vec256_0, sum_vec256_1);
-    __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(sum_tot),
-                                 _mm256_extracti128_si256(sum_tot, 1));
-    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(1, 0, 3, 2)));
-    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(2, 3, 0, 1)));
-    total += (uint64_t)(uint32_t)_mm_cvtsi128_si32(s128);
-
+    total += (uint64_t)(uint32_t)hsum256_epi32_avx2(_mm256_add_epi32(sum_vec256_0, sum_vec256_1));
     for (; i < dim; i++)
     {
         int32_t diff = (int32_t)a[i] - (int32_t)b[i];
         total += (uint64_t)(diff * diff);
     }
-
     return total;
 }
 #endif
@@ -721,11 +743,6 @@ static uint64_t sq8_dist_squared_u8_scalar(
 
 /**
  * sq8_dist_squared_u8() - Compute sum of squared differences between two uint8 vectors.
- * @a:   Pointer to first uint8 array [dim].
- * @b:   Pointer to second uint8 array [dim].
- * @dim: Vector dimension.
- *
- * Return: Total sum of squared differences as uint64_t.
  */
 uint64_t sq8_dist_squared_u8(
     const uint8_t *restrict a,
@@ -738,7 +755,7 @@ uint64_t sq8_dist_squared_u8(
         return sq8_dist_squared_u8_avx512(a, b, dim);
     }
 #endif
-#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#if GRIC_HAVE_AVX2_TARGET
     if (gric_simd_level_fast() >= GRIC_SIMD_AVX2 && dim >= 32)
     {
         return sq8_dist_squared_u8_avx2(a, b, dim);
@@ -747,14 +764,6 @@ uint64_t sq8_dist_squared_u8(
     return sq8_dist_squared_u8_scalar(a, b, dim);
 }
 
-/**
- * sq8_dot_product_u8_avx512_vnni() - AVX-512 VNNI dot product between two uint8 vectors.
- * @a:   Pointer to first uint8 array [dim].
- * @b:   Pointer to second uint8 array [dim].
- * @dim: Vector dimension.
- *
- * Return: Dot product as uint64_t.
- */
 #if GRIC_HAVE_AVX512_TARGET
 GRIC_TARGET_AVX512_VNNI
 static uint64_t sq8_dot_product_u8_avx512_vnni(
@@ -794,17 +803,15 @@ static uint64_t sq8_dot_product_u8_avx512_vnni(
     int64_t term_vnni = (int64_t)_mm512_reduce_add_epi32(acc_vnni);
     uint64_t sum_a = (uint64_t)_mm512_reduce_add_epi64(acc_sum_a);
     total += (uint64_t)(term_vnni + (int64_t)(sum_a * 128ULL));
-
     for (; i < dim; i++)
     {
         total += (uint64_t)((uint32_t)a[i] * (uint32_t)b[i]);
     }
-
     return total;
 }
 #endif
 
-#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#if GRIC_HAVE_AVX2_TARGET
 GRIC_TARGET_AVX_VNNI
 static uint64_t sq8_dot_product_u8_avx_vnni(
     const uint8_t *restrict a,
@@ -836,13 +843,10 @@ static uint64_t sq8_dot_product_u8_avx_vnni(
             s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(1, 0, 3, 2)));
             s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(2, 3, 0, 1)));
             int64_t t_vnni = (int64_t)(int32_t)_mm_cvtsi128_si32(s128);
-
-            __m128i a_lo = _mm256_castsi256_si128(acc_sum_a);
-            __m128i a_hi = _mm256_extracti128_si256(acc_sum_a, 1);
-            __m128i a_sum = _mm_add_epi64(a_lo, a_hi);
+            __m128i a_sum = _mm_add_epi64(
+                _mm256_castsi256_si128(acc_sum_a), _mm256_extracti128_si256(acc_sum_a, 1));
             uint64_t sum_a = (uint64_t)_mm_cvtsi128_si64(a_sum) +
                              (uint64_t)_mm_extract_epi64(a_sum, 1);
-
             total += (uint64_t)(t_vnni + (int64_t)(sum_a * 128ULL));
             acc_vnni = _mm256_setzero_si256();
             acc_sum_a = _mm256_setzero_si256();
@@ -855,20 +859,16 @@ static uint64_t sq8_dot_product_u8_avx_vnni(
     s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(1, 0, 3, 2)));
     s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(2, 3, 0, 1)));
     int64_t t_vnni = (int64_t)(int32_t)_mm_cvtsi128_si32(s128);
-
-    __m128i a_lo = _mm256_castsi256_si128(acc_sum_a);
-    __m128i a_hi = _mm256_extracti128_si256(acc_sum_a, 1);
-    __m128i a_sum = _mm_add_epi64(a_lo, a_hi);
+    __m128i a_sum = _mm_add_epi64(
+        _mm256_castsi256_si128(acc_sum_a), _mm256_extracti128_si256(acc_sum_a, 1));
     uint64_t sum_a = (uint64_t)_mm_cvtsi128_si64(a_sum) +
                      (uint64_t)_mm_extract_epi64(a_sum, 1);
-
     total += (uint64_t)(t_vnni + (int64_t)(sum_a * 128ULL));
 
     for (; i < dim; i++)
     {
         total += (uint64_t)((uint32_t)a[i] * (uint32_t)b[i]);
     }
-
     return total;
 }
 
@@ -888,42 +888,27 @@ static uint64_t sq8_dot_product_u8_avx2(
     {
         __m256i va = _mm256_loadu_si256((const __m256i *)(const void *)(a + i));
         __m256i vb = _mm256_loadu_si256((const __m256i *)(const void *)(b + i));
-
-        __m256i va_lo = _mm256_unpacklo_epi8(va, zero256);
-        __m256i vb_lo = _mm256_unpacklo_epi8(vb, zero256);
-        __m256i prod_lo = _mm256_madd_epi16(va_lo, vb_lo);
-
-        __m256i va_hi = _mm256_unpackhi_epi8(va, zero256);
-        __m256i vb_hi = _mm256_unpackhi_epi8(vb, zero256);
-        __m256i prod_hi = _mm256_madd_epi16(va_hi, vb_hi);
-
+        __m256i prod_lo = _mm256_madd_epi16(
+            _mm256_unpacklo_epi8(va, zero256), _mm256_unpacklo_epi8(vb, zero256));
+        __m256i prod_hi = _mm256_madd_epi16(
+            _mm256_unpackhi_epi8(va, zero256), _mm256_unpackhi_epi8(vb, zero256));
         sum_vec256 = _mm256_add_epi32(sum_vec256, prod_lo);
         sum_vec256 = _mm256_add_epi32(sum_vec256, prod_hi);
 
         chunk_count256 += 32;
         if (chunk_count256 >= 16384)
         {
-            __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(sum_vec256),
-                                         _mm256_extracti128_si256(sum_vec256, 1));
-            s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(1, 0, 3, 2)));
-            s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(2, 3, 0, 1)));
-            total += (uint64_t)(uint32_t)_mm_cvtsi128_si32(s128);
+            total += (uint64_t)(uint32_t)hsum256_epi32_avx2(sum_vec256);
             sum_vec256 = _mm256_setzero_si256();
             chunk_count256 = 0;
         }
     }
 
-    __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(sum_vec256),
-                                 _mm256_extracti128_si256(sum_vec256, 1));
-    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(1, 0, 3, 2)));
-    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(2, 3, 0, 1)));
-    total += (uint64_t)(uint32_t)_mm_cvtsi128_si32(s128);
-
+    total += (uint64_t)(uint32_t)hsum256_epi32_avx2(sum_vec256);
     for (; i < dim; i++)
     {
         total += (uint64_t)((uint32_t)a[i] * (uint32_t)b[i]);
     }
-
     return total;
 }
 #endif
@@ -943,11 +928,6 @@ static uint64_t sq8_dot_product_u8_scalar(
 
 /**
  * sq8_dot_product_u8() - Compute dot product between two uint8 vectors.
- * @a:   Pointer to first uint8 array [dim].
- * @b:   Pointer to second uint8 array [dim].
- * @dim: Vector dimension.
- *
- * Return: Dot product as uint64_t.
  */
 uint64_t sq8_dot_product_u8(
     const uint8_t *restrict a,
@@ -960,7 +940,7 @@ uint64_t sq8_dot_product_u8(
         return sq8_dot_product_u8_avx512_vnni(a, b, dim);
     }
 #endif
-#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#if GRIC_HAVE_AVX2_TARGET
     if (gric_has_avx_vnni() && dim >= 32)
     {
         return sq8_dot_product_u8_avx_vnni(a, b, dim);
@@ -1020,7 +1000,9 @@ int sq8_save_sidecar(
     const uint8_t   *data,
     long             num_frames)
 {
-    if (filepath == NULL || params == NULL || data == NULL || num_frames <= 0)
+    if (filepath == NULL || params == NULL || data == NULL ||
+        num_frames <= 0 || params->dim <= 0 ||
+        (size_t)num_frames > SIZE_MAX / (size_t)params->dim)
     {
         return -1;
     }
@@ -1072,12 +1054,6 @@ int sq8_save_sidecar(
 
 /**
  * sq8_load_sidecar() - Load quantized dataset buffer and parameters from a binary .sq8 file.
- * @filepath:   Path to source .sq8 file.
- * @params:     Pointer to SQ8Params to receive metadata.
- * @data:       Output pointer to dynamically allocated uint8 array [num_frames * dim].
- * @num_frames: Output pointer to received frame count.
- *
- * Return: 0 on success, -1 on I/O or format error.
  */
 int sq8_load_sidecar(
     const char *filepath,
@@ -1111,7 +1087,9 @@ int sq8_load_sidecar(
     }
 
     int64_t meta_i[2];
-    if (fread(meta_i, sizeof(int64_t), 2, fp) != 2)
+    if (fread(meta_i, sizeof(int64_t), 2, fp) != 2 ||
+        meta_i[0] <= 0 || meta_i[1] <= 0 ||
+        (uint64_t)meta_i[1] > (uint64_t)(SIZE_MAX / (size_t)meta_i[0]))
     {
         fclose(fp);
         return -1;
@@ -1224,13 +1202,21 @@ void sq16_calibrate_double(
     sq16_init_params(params, (float)min_v, (float)max_v, dim);
 }
 
-/**
- * sq16_quantize_float() - Quantize a single-precision float frame to int16 [0, 32767].
- * @src:    Pointer to source float vector [dim].
- * @dst:    Pointer to destination int16 vector [dim].
- * @params: Pointer to initialized SQ16Params.
- */
-void sq16_quantize_float(
+static inline int16_t clamp_sq16_f32(
+    float val)
+{
+    return (int16_t)(val < 0.0f ? 0.0f : (val > 32767.0f ? 32767.0f : val));
+}
+
+static inline int16_t clamp_sq16_f64(
+    double val)
+{
+    return (int16_t)(val < 0.0 ? 0.0 : (val > 32767.0 ? 32767.0 : val));
+}
+
+#if GRIC_HAVE_AVX2_TARGET
+GRIC_TARGET_AVX2
+static void sq16_quantize_float_avx2(
     const float      *restrict src,
     int16_t          *restrict dst,
     const SQ16Params *restrict params)
@@ -1240,8 +1226,6 @@ void sq16_quantize_float(
     float inv_scale = params->inv_scale;
     long i = 0;
 
-#if defined(__AVX2__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
     __m256 v_min = _mm256_set1_ps(min_val);
     __m256 v_inv = _mm256_set1_ps(inv_scale);
     __m256 v_half = _mm256_set1_ps(0.5f);
@@ -1251,52 +1235,31 @@ void sq16_quantize_float(
     for (; i <= dim - 16; i += 16)
     {
         __m256 in0 = _mm256_loadu_ps(&src[i]);
-        __m256 norm0 = _mm256_mul_ps(_mm256_sub_ps(in0, v_min), v_inv);
-        norm0 = _mm256_add_ps(norm0, v_half);
+        __m256 norm0 = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(in0, v_min), v_inv), v_half);
         norm0 = _mm256_max_ps(v_zero, _mm256_min_ps(norm0, v_max));
         __m256i i32_0 = _mm256_cvttps_epi32(norm0);
 
         __m256 in1 = _mm256_loadu_ps(&src[i + 8]);
-        __m256 norm1 = _mm256_mul_ps(_mm256_sub_ps(in1, v_min), v_inv);
-        norm1 = _mm256_add_ps(norm1, v_half);
+        __m256 norm1 = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(in1, v_min), v_inv), v_half);
         norm1 = _mm256_max_ps(v_zero, _mm256_min_ps(norm1, v_max));
         __m256i i32_1 = _mm256_cvttps_epi32(norm1);
 
-        __m128i lo0 = _mm256_castsi256_si128(i32_0);
-        __m128i hi0 = _mm256_extracti128_si256(i32_0, 1);
-        __m128i lo1 = _mm256_castsi256_si128(i32_1);
-        __m128i hi1 = _mm256_extracti128_si256(i32_1, 1);
-
-        __m128i p16_0 = _mm_packs_epi32(lo0, hi0);
-        __m128i p16_1 = _mm_packs_epi32(lo1, hi1);
-
+        __m128i p16_0 = _mm_packs_epi32(
+            _mm256_castsi256_si128(i32_0), _mm256_extracti128_si256(i32_0, 1));
+        __m128i p16_1 = _mm_packs_epi32(
+            _mm256_castsi256_si128(i32_1), _mm256_extracti128_si256(i32_1, 1));
         _mm_storeu_si128((__m128i *)(dst + i), p16_0);
         _mm_storeu_si128((__m128i *)(dst + i + 8), p16_1);
-    } // for (; i <= dim - 16; i += 16)
-#endif
+    }
 
     for (; i < dim; i++)
     {
-        float val = (src[i] - min_val) * inv_scale + 0.5f;
-        if (val < 0.0f)
-        {
-            val = 0.0f;
-        }
-        else if (val > 32767.0f)
-        {
-            val = 32767.0f;
-        }
-        dst[i] = (int16_t)val;
-    } // for (; i < dim; i++)
+        dst[i] = clamp_sq16_f32((src[i] - min_val) * inv_scale + 0.5f);
+    }
 }
 
-/**
- * sq16_quantize_double() - Quantize a double-precision frame to int16 [0, 32767].
- * @src:    Pointer to source double vector [dim].
- * @dst:    Pointer to destination int16 vector [dim].
- * @params: Pointer to initialized SQ16Params.
- */
-void sq16_quantize_double(
+GRIC_TARGET_AVX2
+static void sq16_quantize_double_avx2(
     const double     *restrict src,
     int16_t          *restrict dst,
     const SQ16Params *restrict params)
@@ -1306,8 +1269,6 @@ void sq16_quantize_double(
     double inv_scale = (double)params->inv_scale;
     long i = 0;
 
-#if defined(__AVX2__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
     __m256d v_min = _mm256_set1_pd(min_val);
     __m256d v_inv = _mm256_set1_pd(inv_scale);
     __m256d v_half = _mm256_set1_pd(0.5);
@@ -1319,43 +1280,73 @@ void sq16_quantize_double(
         __m256d d0 = _mm256_loadu_pd(&src[i]);
         __m256d d1 = _mm256_loadu_pd(&src[i + 4]);
 
-        __m256d n0 = _mm256_mul_pd(_mm256_sub_pd(d0, v_min), v_inv);
-        n0 = _mm256_add_pd(n0, v_half);
+        __m256d n0 = _mm256_add_pd(_mm256_mul_pd(_mm256_sub_pd(d0, v_min), v_inv), v_half);
         n0 = _mm256_max_pd(v_zero, _mm256_min_pd(n0, v_max));
 
-        __m256d n1 = _mm256_mul_pd(_mm256_sub_pd(d1, v_min), v_inv);
-        n1 = _mm256_add_pd(n1, v_half);
+        __m256d n1 = _mm256_add_pd(_mm256_mul_pd(_mm256_sub_pd(d1, v_min), v_inv), v_half);
         n1 = _mm256_max_pd(v_zero, _mm256_min_pd(n1, v_max));
 
-        __m128i i0 = _mm256_cvttpd_epi32(n0);
-        __m128i i1 = _mm256_cvttpd_epi32(n1);
-
-        __m128i p16 = _mm_packs_epi32(i0, i1);
+        __m128i p16 = _mm_packs_epi32(_mm256_cvttpd_epi32(n0), _mm256_cvttpd_epi32(n1));
         _mm_storeu_si128((__m128i *)(dst + i), p16);
     }
-#endif
 
     for (; i < dim; i++)
     {
-        double val = (src[i] - min_val) * inv_scale + 0.5;
-        if (val < 0.0)
-        {
-            val = 0.0;
-        }
-        else if (val > 32767.0)
-        {
-            val = 32767.0;
-        }
-        dst[i] = (int16_t)val;
-    } // for (; i < dim; i++)
+        dst[i] = clamp_sq16_f64((src[i] - min_val) * inv_scale + 0.5);
+    }
+}
+#endif // GRIC_HAVE_AVX2_TARGET
+
+/**
+ * sq16_quantize_float() - Quantize a single-precision float frame to int16 [0, 32767].
+ */
+void sq16_quantize_float(
+    const float      *restrict src,
+    int16_t          *restrict dst,
+    const SQ16Params *restrict params)
+{
+#if GRIC_HAVE_AVX2_TARGET
+    if (gric_simd_level_fast() >= GRIC_SIMD_AVX2 && params->dim >= 16)
+    {
+        sq16_quantize_float_avx2(src, dst, params);
+        return;
+    }
+#endif
+    long dim = params->dim;
+    float min_val = params->min_val;
+    float inv_scale = params->inv_scale;
+    for (long i = 0; i < dim; i++)
+    {
+        dst[i] = clamp_sq16_f32((src[i] - min_val) * inv_scale + 0.5f);
+    }
+}
+
+/**
+ * sq16_quantize_double() - Quantize a double-precision frame to int16 [0, 32767].
+ */
+void sq16_quantize_double(
+    const double     *restrict src,
+    int16_t          *restrict dst,
+    const SQ16Params *restrict params)
+{
+#if GRIC_HAVE_AVX2_TARGET
+    if (gric_simd_level_fast() >= GRIC_SIMD_AVX2 && params->dim >= 8)
+    {
+        sq16_quantize_double_avx2(src, dst, params);
+        return;
+    }
+#endif
+    long dim = params->dim;
+    double min_val = (double)params->min_val;
+    double inv_scale = (double)params->inv_scale;
+    for (long i = 0; i < dim; i++)
+    {
+        dst[i] = clamp_sq16_f64((src[i] - min_val) * inv_scale + 0.5);
+    }
 }
 
 /**
  * sq16_quantize_float_perm() - Quantize float frame with spectral dimension permutation.
- * @src:      Pointer to source float vector [dim].
- * @dst:      Pointer to destination int16 vector [dim].
- * @params:   Pointer to initialized SQ16Params.
- * @perm_dim: Pointer to dimension permutation array [dim].
  */
 void sq16_quantize_float_perm(
     const float      *restrict src,
@@ -1370,80 +1361,20 @@ void sq16_quantize_float_perm(
 
     for (; i + 3 < dim; i += 4)
     {
-        long idx0 = perm_dim[i + 0];
-        long idx1 = perm_dim[i + 1];
-        long idx2 = perm_dim[i + 2];
-        long idx3 = perm_dim[i + 3];
-
-        float v0 = (src[idx0] - min_val) * inv_scale + 0.5f;
-        float v1 = (src[idx1] - min_val) * inv_scale + 0.5f;
-        float v2 = (src[idx2] - min_val) * inv_scale + 0.5f;
-        float v3 = (src[idx3] - min_val) * inv_scale + 0.5f;
-
-        if (v0 < 0.0f)
-        {
-            v0 = 0.0f;
-        }
-        else if (v0 > 32767.0f)
-        {
-            v0 = 32767.0f;
-        }
-
-        if (v1 < 0.0f)
-        {
-            v1 = 0.0f;
-        }
-        else if (v1 > 32767.0f)
-        {
-            v1 = 32767.0f;
-        }
-
-        if (v2 < 0.0f)
-        {
-            v2 = 0.0f;
-        }
-        else if (v2 > 32767.0f)
-        {
-            v2 = 32767.0f;
-        }
-
-        if (v3 < 0.0f)
-        {
-            v3 = 0.0f;
-        }
-        else if (v3 > 32767.0f)
-        {
-            v3 = 32767.0f;
-        }
-
-        dst[i + 0] = (int16_t)v0;
-        dst[i + 1] = (int16_t)v1;
-        dst[i + 2] = (int16_t)v2;
-        dst[i + 3] = (int16_t)v3;
-    } // for (; i + 3 < dim; i += 4)
+        dst[i + 0] = clamp_sq16_f32((src[perm_dim[i + 0]] - min_val) * inv_scale + 0.5f);
+        dst[i + 1] = clamp_sq16_f32((src[perm_dim[i + 1]] - min_val) * inv_scale + 0.5f);
+        dst[i + 2] = clamp_sq16_f32((src[perm_dim[i + 2]] - min_val) * inv_scale + 0.5f);
+        dst[i + 3] = clamp_sq16_f32((src[perm_dim[i + 3]] - min_val) * inv_scale + 0.5f);
+    }
 
     for (; i < dim; i++)
     {
-        long idx = perm_dim[i];
-        float val = (src[idx] - min_val) * inv_scale + 0.5f;
-        if (val < 0.0f)
-        {
-            val = 0.0f;
-        }
-        else if (val > 32767.0f)
-        {
-            val = 32767.0f;
-        }
-        dst[i] = (int16_t)val;
-    } // for (; i < dim; i++)
+        dst[i] = clamp_sq16_f32((src[perm_dim[i]] - min_val) * inv_scale + 0.5f);
+    }
 }
 
 /**
  * sq16_quantize_double_perm() - Quantize a double frame with spectral dimension permutation.
- * @src:      Pointer to source double vector [dim].
- * @dst:      Pointer to destination int16 vector [dim].
- * @params:   Pointer to initialized SQ16Params.
- * @perm_dim: Pointer to dimension permutation array [dim].
  */
 void sq16_quantize_double_perm(
     const double     *restrict src,
@@ -1458,72 +1389,16 @@ void sq16_quantize_double_perm(
 
     for (; i + 3 < dim; i += 4)
     {
-        long idx0 = perm_dim[i + 0];
-        long idx1 = perm_dim[i + 1];
-        long idx2 = perm_dim[i + 2];
-        long idx3 = perm_dim[i + 3];
-
-        double v0 = (src[idx0] - min_val) * inv_scale + 0.5;
-        double v1 = (src[idx1] - min_val) * inv_scale + 0.5;
-        double v2 = (src[idx2] - min_val) * inv_scale + 0.5;
-        double v3 = (src[idx3] - min_val) * inv_scale + 0.5;
-
-        if (v0 < 0.0)
-        {
-            v0 = 0.0;
-        }
-        else if (v0 > 32767.0)
-        {
-            v0 = 32767.0;
-        }
-
-        if (v1 < 0.0)
-        {
-            v1 = 0.0;
-        }
-        else if (v1 > 32767.0)
-        {
-            v1 = 32767.0;
-        }
-
-        if (v2 < 0.0)
-        {
-            v2 = 0.0;
-        }
-        else if (v2 > 32767.0)
-        {
-            v2 = 32767.0;
-        }
-
-        if (v3 < 0.0)
-        {
-            v3 = 0.0;
-        }
-        else if (v3 > 32767.0)
-        {
-            v3 = 32767.0;
-        }
-
-        dst[i + 0] = (int16_t)v0;
-        dst[i + 1] = (int16_t)v1;
-        dst[i + 2] = (int16_t)v2;
-        dst[i + 3] = (int16_t)v3;
-    } // for (; i + 3 < dim; i += 4)
+        dst[i + 0] = clamp_sq16_f64((src[perm_dim[i + 0]] - min_val) * inv_scale + 0.5);
+        dst[i + 1] = clamp_sq16_f64((src[perm_dim[i + 1]] - min_val) * inv_scale + 0.5);
+        dst[i + 2] = clamp_sq16_f64((src[perm_dim[i + 2]] - min_val) * inv_scale + 0.5);
+        dst[i + 3] = clamp_sq16_f64((src[perm_dim[i + 3]] - min_val) * inv_scale + 0.5);
+    }
 
     for (; i < dim; i++)
     {
-        long idx = perm_dim[i];
-        double val = (src[idx] - min_val) * inv_scale + 0.5;
-        if (val < 0.0)
-        {
-            val = 0.0;
-        }
-        else if (val > 32767.0)
-        {
-            val = 32767.0;
-        }
-        dst[i] = (int16_t)val;
-    } // for (; i < dim; i++)
+        dst[i] = clamp_sq16_f64((src[perm_dim[i]] - min_val) * inv_scale + 0.5);
+    }
 }
 
 /**
@@ -1576,7 +1451,7 @@ static uint64_t sq16_dist_squared_i16_avx512(
 }
 #endif
 
-#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#if GRIC_HAVE_AVX2_TARGET
 GRIC_TARGET_AVX2
 static uint64_t sq16_dist_squared_i16_avx2(
     const int16_t *restrict a,
@@ -1635,11 +1510,6 @@ static uint64_t sq16_dist_squared_i16_scalar(
 
 /**
  * sq16_dist_squared_i16() - Compute sum of squared differences between two int16 vectors.
- * @a:   Pointer to first int16 array [dim].
- * @b:   Pointer to second int16 array [dim].
- * @dim: Vector dimension.
- *
- * Return: Total sum of squared differences as uint64_t.
  */
 uint64_t sq16_dist_squared_i16(
     const int16_t *restrict a,
@@ -1652,7 +1522,7 @@ uint64_t sq16_dist_squared_i16(
         return sq16_dist_squared_i16_avx512(a, b, dim);
     }
 #endif
-#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#if GRIC_HAVE_AVX2_TARGET
     if (gric_simd_level_fast() >= GRIC_SIMD_AVX2 && dim >= 16)
     {
         return sq16_dist_squared_i16_avx2(a, b, dim);
@@ -1770,7 +1640,7 @@ static void sq16_dist_squared_batch_1x4_i16_avx512(
 }
 #endif
 
-#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#if GRIC_HAVE_AVX2_TARGET
 GRIC_TARGET_AVX2
 static void sq16_dist_squared_batch_1x4_i16_avx2(
     const int16_t *restrict        q,
@@ -1907,7 +1777,7 @@ void sq16_dist_squared_batch_1x4_i16(
         return;
     }
 #endif
-#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#if GRIC_HAVE_AVX2_TARGET
     if (gric_simd_level_fast() >= GRIC_SIMD_AVX2 && dim >= 16)
     {
         sq16_dist_squared_batch_1x4_i16_avx2(q, anchors, out_sq_dists, dim);
@@ -2010,7 +1880,9 @@ int sq16_save_sidecar(
     const int16_t    *data,
     long              num_frames)
 {
-    if (filepath == NULL || params == NULL || data == NULL || num_frames <= 0)
+    if (filepath == NULL || params == NULL || data == NULL ||
+        num_frames <= 0 || params->dim <= 0 ||
+        (size_t)num_frames > SIZE_MAX / ((size_t)params->dim * sizeof(int16_t)))
     {
         return -1;
     }
@@ -2060,12 +1932,6 @@ int sq16_save_sidecar(
 
 /**
  * sq16_load_sidecar() - Load quantized dataset buffer and parameters from a binary .sq16 file.
- * @filepath:   Path to source .sq16 file.
- * @params:     Pointer to SQ16Params to populate.
- * @data:       Pointer to output pointer, allocated with malloc().
- * @num_frames: Pointer to long to store loaded frame count.
- *
- * Return: 0 on success, -1 on I/O error.
  */
 int sq16_load_sidecar(
     const char  *filepath,
@@ -2099,7 +1965,9 @@ int sq16_load_sidecar(
     }
 
     int64_t meta_i[2];
-    if (fread(meta_i, sizeof(int64_t), 2, fp) != 2)
+    if (fread(meta_i, sizeof(int64_t), 2, fp) != 2 ||
+        meta_i[0] <= 0 || meta_i[1] <= 0 ||
+        (uint64_t)meta_i[1] > (uint64_t)(SIZE_MAX / ((size_t)meta_i[0] * sizeof(int16_t))))
     {
         fclose(fp);
         return -1;
@@ -2134,19 +2002,25 @@ int sq16_load_sidecar(
 }
 
 /**
- * sq16_get_simd_mode() - Query the build-selected FastScan implementation.
- *
- * Return: SQ16SimdMode indicating the compiled AVX-512, AVX2, or scalar path.
+ * sq16_get_simd_mode() - Query the runtime-selected FastScan implementation.
  */
 SQ16SimdMode sq16_get_simd_mode(void)
 {
-#if defined(__AVX512F__) && defined(__AVX512BW__)
-    return SQ16_SIMD_AVX512;
-#elif defined(__AVX2__)
-    return SQ16_SIMD_AVX2;
-#else
-    return SQ16_SIMD_SCALAR;
+    GricSimdLevel lvl = gric_get_simd_level();
+#if GRIC_HAVE_AVX512_TARGET
+    if (lvl >= GRIC_SIMD_AVX512)
+    {
+        return SQ16_SIMD_AVX512;
+    }
 #endif
+#if GRIC_HAVE_AVX2_TARGET
+    if (lvl >= GRIC_SIMD_AVX2)
+    {
+        return SQ16_SIMD_AVX2;
+    }
+#endif
+    (void)lvl;
+    return SQ16_SIMD_SCALAR;
 }
 
 /**

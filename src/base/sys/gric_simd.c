@@ -102,10 +102,10 @@ void gric_set_simd_level(
 {
     g_simd_override = level;
     g_cached_simd_level = level;
+    g_cached_has_avx512_vnni = -1;
+    g_cached_has_avx_vnni = -1;
     if (level == -1)
     {
-        g_cached_has_avx512_vnni = -1;
-        g_cached_has_avx_vnni = -1;
         gric_get_simd_level();
     }
     else
@@ -159,6 +159,11 @@ const char *gric_simd_level_to_string(
 
 bool gric_has_avx512_vnni(void)
 {
+    if (gric_get_simd_level() < GRIC_SIMD_AVX512)
+    {
+        return false;
+    }
+
     if (g_cached_has_avx512_vnni >= 0)
     {
         return (bool)g_cached_has_avx512_vnni;
@@ -190,6 +195,11 @@ bool gric_has_avx512_vnni(void)
  */
 bool gric_has_avx_vnni(void)
 {
+    if (gric_get_simd_level() < GRIC_SIMD_AVX2)
+    {
+        return false;
+    }
+
     if (g_cached_has_avx_vnni >= 0)
     {
         return (bool)g_cached_has_avx_vnni;

@@ -42,6 +42,8 @@ typedef struct
     void         *ascii_mmap_addr; /**< Mmap base address for ASCII files */
     size_t        ascii_mmap_size; /**< Mmap length in bytes for ASCII */
     int           ascii_fd;        /**< File descriptor for ASCII mmap */
+    void         *conv_scratch;    /**< Reusable type-conversion scratch buffer */
+    size_t        conv_scratch_cap; /**< Allocated byte capacity of conv_scratch */
 #ifdef USE_CFITSIO
     fitsfile     *fits_ptr;
 #endif

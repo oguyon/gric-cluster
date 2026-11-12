@@ -77,7 +77,7 @@ void knn_batch_flush(
     long frame_elem = model->frame_elements;
 
     double eps_factor = 1.0 + (double)config->epsilon;
-    double tau_thresh = (double)heap->tau / eps_factor;
+    double tau_thresh = knn_heap_peek_max_dist(heap) / eps_factor;
     if (config->rlim_cutoff > 0.0 && config->rlim_cutoff < tau_thresh)
     {
         tau_thresh = config->rlim_cutoff;
@@ -292,17 +292,15 @@ static void knn_eval_members_annular(
         double d_left = 1e30;
         if (left >= 0)
         {
-            float r_l = cl->members[left].r_anchor;
-            d_left = (d_anchor > (double)r_l) ? (d_anchor - (double)r_l) : 0.0;
+            double r_l = (double)cl->members[left].r_anchor;
+            d_left = (d_anchor > r_l) ? (d_anchor - r_l) : 0.0;
         }
-
         double d_right = 1e30;
         if (right < num_m)
         {
-            float r_r = cl->members[right].r_anchor;
-            d_right = ((double)r_r > d_anchor) ? ((double)r_r - d_anchor) : 0.0;
+            double r_r = (double)cl->members[right].r_anchor;
+            d_right = (r_r > d_anchor) ? (r_r - d_anchor) : 0.0;
         }
-
         double current_tau = knn_heap_peek_max_dist(heap);
         double tau_thresh = current_tau / eps_factor;
         if (config->rlim_cutoff > 0.0 && config->rlim_cutoff < tau_thresh)
@@ -356,34 +354,30 @@ static void knn_eval_members_annular(
             {
                 if (left >= 0)
                 {
-                    long pref_l = (long)cl->members[left].frame_id;
-                    const int8_t *p_l = model->rq8_dataset_buffer +
-                        (size_t)pref_l * (size_t)frame_elem;
-                    KNN_PREFETCH_T0(p_l);
+                    size_t off_l = (size_t)cl->members[left].frame_id * (size_t)frame_elem;
+                    KNN_PREFETCH_T0(model->rq8_dataset_buffer + off_l);
                 }
                 if (right < num_m)
                 {
-                    long pref_r = (long)cl->members[right].frame_id;
-                    const int8_t *p_r = model->rq8_dataset_buffer +
-                        (size_t)pref_r * (size_t)frame_elem;
-                    KNN_PREFETCH_T0(p_r);
+                    size_t off_r = (size_t)cl->members[right].frame_id * (size_t)frame_elem;
+                    KNN_PREFETCH_T0(model->rq8_dataset_buffer + off_r);
                 }
             }
 
             if (current_tau != last_tau)
             {
+                const RQ8Params *cl_rq8 = (cl->rq8_params.scale > 0.0f) ?
+                                          &cl->rq8_params : &model->rq8_params;
                 last_tau = current_tau;
                 if (config->use_rq8_adc && visited->query_rq8_adc != NULL)
                 {
-                    cached_cutoff_adc = compute_rq8_cutoff_thresh_adc_cluster(
-                        current_tau, &cl->rq8_params, config
-                    );
+                    cached_cutoff_adc =
+                        compute_rq8_cutoff_thresh_adc_cluster(current_tau, cl_rq8, config);
                 }
                 else
                 {
-                    cached_ssd_cutoff = compute_rq8_cutoff_thresh_cluster(
-                        current_tau, &cl->rq8_params, config
-                    );
+                    cached_ssd_cutoff =
+                        compute_rq8_cutoff_thresh_cluster(current_tau, cl_rq8, config);
                 }
             }
 
@@ -401,10 +395,9 @@ static void knn_eval_members_annular(
                     ? (cl->rq8_vectors + (size_t)m * (size_t)frame_elem)
                     : (model->rq8_dataset_buffer + (size_t)cand_id * (size_t)frame_elem);
                 telem->rq8_evaluations++;
-                uint64_t ssd = rq8_dist_squared_cutoff_i8(
-                    visited->query_rq8, cand_rq8, frame_elem, cached_ssd_cutoff
-                );
-                if (ssd > cached_ssd_cutoff)
+                if (rq8_dist_squared_cutoff_i8(
+                        visited->query_rq8, cand_rq8, frame_elem, cached_ssd_cutoff) >
+                    cached_ssd_cutoff)
                 {
                     telem->rq8_members_pruned++;
                     continue;
@@ -428,31 +421,41 @@ static void knn_eval_members_annular(
             {
                 if (left >= 0)
                 {
-                    long pref_l = (long)cl->members[left].frame_id;
-                    const int16_t *p_l = model->eq16_dataset_buffer +
-                        (size_t)pref_l * (size_t)frame_elem;
-                    KNN_PREFETCH_T0(p_l);
+                    size_t off_l = (size_t)cl->members[left].frame_id * (size_t)frame_elem;
+                    KNN_PREFETCH_T0(model->eq16_dataset_buffer + off_l);
                 }
                 if (right < num_m)
                 {
-                    long pref_r = (long)cl->members[right].frame_id;
-                    const int16_t *p_r = model->eq16_dataset_buffer +
-                        (size_t)pref_r * (size_t)frame_elem;
-                    KNN_PREFETCH_T0(p_r);
+                    size_t off_r = (size_t)cl->members[right].frame_id * (size_t)frame_elem;
+                    KNN_PREFETCH_T0(model->eq16_dataset_buffer + off_r);
                 }
             }
 
-            if (current_tau != last_tau)
+            if (config->use_eq16_adc && visited->query_eq16_adc != NULL)
             {
-                last_tau = current_tau;
-                cached_ssd_cutoff = compute_eq16_cutoff_thresh(current_tau, model, config);
+                if (current_tau != last_tau)
+                {
+                    last_tau = current_tau;
+                    cached_cutoff_adc = compute_eq16_adc_cutoff_sq(model, config, current_tau);
+                }
+                if (is_member_pruned_by_eq16_adc_cached(
+                        visited->query_eq16_adc, cand_id, cached_cutoff_adc, model, telem))
+                {
+                    continue;
+                }
             }
-
-            if (is_member_pruned_by_eq16_cached(
-                    visited->query_eq16, visited->query_eq16_adc,
-                    cand_id, cached_ssd_cutoff, model, telem))
+            else
             {
-                continue;
+                if (current_tau != last_tau)
+                {
+                    last_tau = current_tau;
+                    cached_ssd_cutoff = compute_eq16_cutoff_thresh(current_tau, model, config);
+                }
+                if (is_member_pruned_by_eq16_cached(
+                        visited->query_eq16, NULL, cand_id, cached_ssd_cutoff, model, telem))
+                {
+                    continue;
+                }
             }
         }
         else if (!config->use_rq8 && sq16_active)
@@ -477,10 +480,9 @@ static void knn_eval_members_annular(
             const int16_t *cand_sq16 = model->sq16_dataset_buffer +
                                        (size_t)cand_id * (size_t)frame_elem;
             telem->sq16_evaluations++;
-            uint64_t ssd = sq16_dist_squared_cutoff_i16(
-                visited->query_sq16, cand_sq16, frame_elem, cached_ssd_cutoff
-            );
-            if (ssd > cached_ssd_cutoff)
+            if (sq16_dist_squared_cutoff_i16(
+                    visited->query_sq16, cand_sq16, frame_elem, cached_ssd_cutoff) >
+                cached_ssd_cutoff)
             {
                 telem->sq16_members_pruned++;
                 continue;
@@ -496,24 +498,21 @@ static void knn_eval_members_annular(
         }
 
         if (!config->use_rq8 &&
-            is_member_pruned_by_sq8(visited->query_sq8, cand_id, current_tau,
-                                    model, config, telem))
+            is_member_pruned_by_sq8(visited->query_sq8, cand_id, current_tau, model, config, telem))
         {
             continue;
         }
 
         void *slot = (char *)cand_buffer + (size_t)batch->count * frame_bytes;
         const void *cand_ptr = knn_resolve_candidate_data(
-            cand_id, m, cl, model, reader, slot, frame_bytes
-        );
+            cand_id, m, cl, model, reader, slot, frame_bytes);
         if (cand_ptr == NULL)
         {
             continue;
         }
 
         knn_append_or_eval_candidate(
-            cand_id, cand_ptr, query_id, query_data, model, config,
-            heap, all_heaps,
+            cand_id, cand_ptr, query_id, query_data, model, config, heap, all_heaps,
 #ifdef _OPENMP
             bucket_locks,
 #endif
@@ -609,27 +608,25 @@ void knn_eval_cluster_members(
                        visited->query_sq16 != NULL);
     int rq8_active = (config->use_rq8 && model->rq8_dataset_buffer != NULL &&
                       ((config->use_rq8_adc && visited->query_rq8_adc != NULL) ||
-                       (visited->query_rq8 != NULL && !visited->query_rq8_clipped)));
+                       visited->query_rq8 != NULL));
 
     if (rq8_active)
     {
+        const RQ8Params *cl_rq8 = (cl->rq8_params.scale > 0.0f) ?
+                                  &cl->rq8_params : &model->rq8_params;
         if (config->use_rq8_adc && visited->query_rq8_adc != NULL)
         {
             if (model->is_double)
             {
                 rq8_prepare_query_residual_double(
-                    (const double *)query_data,
-                    (const double *)cl->anchor_data,
-                    visited->query_rq8_adc,
-                    &cl->rq8_params);
+                    (const double *)query_data, (const double *)cl->anchor_data,
+                    visited->query_rq8_adc, cl_rq8);
             }
             else
             {
                 rq8_prepare_query_residual_float(
-                    (const float *)query_data,
-                    (const float *)cl->anchor_data,
-                    visited->query_rq8_adc,
-                    &cl->rq8_params);
+                    (const float *)query_data, (const float *)cl->anchor_data,
+                    visited->query_rq8_adc, cl_rq8);
             }
             visited->query_rq8_clipped = 0;
         }
@@ -638,18 +635,14 @@ void knn_eval_cluster_members(
             if (model->is_double)
             {
                 visited->query_rq8_clipped = rq8_quantize_query_residual_double(
-                    (const double *)query_data,
-                    (const double *)cl->anchor_data,
-                    visited->query_rq8,
-                    &cl->rq8_params);
+                    (const double *)query_data, (const double *)cl->anchor_data,
+                    visited->query_rq8, cl_rq8);
             }
             else
             {
                 visited->query_rq8_clipped = rq8_quantize_query_residual_float(
-                    (const float *)query_data,
-                    (const float *)cl->anchor_data,
-                    visited->query_rq8,
-                    &cl->rq8_params);
+                    (const float *)query_data, (const float *)cl->anchor_data,
+                    visited->query_rq8, cl_rq8);
             }
             rq8_active = !visited->query_rq8_clipped;
         }

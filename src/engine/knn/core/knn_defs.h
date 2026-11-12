@@ -355,6 +355,7 @@ typedef struct
     RaBitQLookupTable  query_rabitq_lut;  /**< Precomputed query LUT for RaBitQ FastScan */
     int16_t           *sq16_scratch_block;/**< Thread-local on-demand scratchpad [dim * 32] */
     KnnSparseLruCache *sq16_lru_cache;    /**< Thread-local 16-block LRU Transposed Cache */
+    KnnMaxHeap        *local_heap;        /**< Thread-private query heap avoiding lock races */
     uint32_t          *rep_tags;   /**< Per-unique representative query epoch tracker */
     float             *rep_dists;  /**< Per-unique representative cached distance to query */
 } KnnVisitedTracker;

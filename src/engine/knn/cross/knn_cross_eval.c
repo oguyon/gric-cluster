@@ -464,15 +464,14 @@ void knn_cross_eval_inter_clusters(
                 double cutoff_sq = (heap->count >= heap->k || config->rlim_cutoff > 0.0)
                                  ? (tau_thresh * tau_thresh) : 0.0;
                 double d = compute_euclidean_distance_cutoff(
-                    query_data, cand_data, frame_elem, model->is_double, cutoff_sq
-                );
-                if (visited != NULL && visited->rep_tags != NULL)
-                {
-                    visited->rep_dists[rep_id] = (float)d;
-                    visited->rep_tags[rep_id] = visited->epoch;
-                }
+                    query_data, cand_data, frame_elem, model->is_double, cutoff_sq);
                 if (cutoff_sq <= 0.0 || d <= tau_thresh)
                 {
+                    if (visited != NULL && visited->rep_tags != NULL)
+                    {
+                        visited->rep_dists[rep_id] = (float)d;
+                        visited->rep_tags[rep_id] = visited->epoch;
+                    }
                     knn_heap_push(heap, (int)cand_id, d);
                 }
             }

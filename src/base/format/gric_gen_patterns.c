@@ -64,6 +64,10 @@ void gen_random_point(
     double *out,
     int     dim)
 {
+    if (out == NULL || dim <= 0)
+    {
+        return;
+    }
     if (dim == 3)
     {
         double r = cbrt(rand_double());
@@ -103,6 +107,10 @@ void gen_randexp_point(
     double *out,
     int     dim)
 {
+    if (out == NULL || dim <= 0)
+    {
+        return;
+    }
     if (dim == 3)
     {
         double sigma = 1.0 / sqrt(-2.0 * log(0.01));
@@ -142,6 +150,23 @@ void gen_randexp_point(
 } // gen_randexp_point
 
 /**
+ * rand_normal() - Sample a standard normal N(0, 1) variate via Box-Muller transform.
+ *
+ * Return: Standard normal variate with clamped uniform input u1 >= 1e-15.
+ */
+static double rand_normal(
+    void)
+{
+    double u1 = rand_double();
+    if (u1 < 1e-15)
+    {
+        u1 = 1e-15;
+    }
+    double u2 = rand_double();
+    return sqrt(-2.0 * log(u1)) * cos(2.0 * M_PI * u2);
+}
+
+/**
  * gen_sphere_point() - Generate a point on the surface of an N-dimensional unit sphere.
  * @out: Output coordinate array [dim].
  * @dim: Number of spatial dimensions.
@@ -154,6 +179,10 @@ void gen_sphere_point(
     double *out,
     int     dim)
 {
+    if (out == NULL || dim <= 0)
+    {
+        return;
+    }
     if (dim == 3)
     {
         double costheta = 1.0 - 2.0 * rand_double();
@@ -174,13 +203,11 @@ void gen_sphere_point(
         double sum_sq = 0.0;
         for (int d = 0; d < dim; d++)
         {
-            double u1 = rand_double();
-            double u2 = rand_double();
-            double z = sqrt(-2.0 * log(u1)) * cos(2.0 * M_PI * u2);
+            double z = rand_normal();
             out[d] = z;
             sum_sq += z * z;
         }
-        double norm = sqrt(sum_sq);
+        double norm = (sum_sq > 1e-30) ? sqrt(sum_sq) : 1.0;
         for (int d = 0; d < dim; d++)
         {
             out[d] /= norm;
@@ -205,13 +232,20 @@ void gen_circle_point(
     double  period,
     int     dim)
 {
+    if (out == NULL || dim <= 0)
+    {
+        return;
+    }
     if (period <= 0.0)
     {
         period = 1.0;
     }
     double theta = 2.0 * M_PI * (double)index / period;
     out[0] = cos(theta);
-    out[1] = sin(theta);
+    if (dim >= 2)
+    {
+        out[1] = sin(theta);
+    }
     for (int d = 2; d < dim; d++)
     {
         out[d] = 0.0;
@@ -237,7 +271,11 @@ void gen_spiral_point(
     double  loops,
     int     dim)
 {
-    double t = (double)index / (double)total_points;
+    if (out == NULL || dim <= 0)
+    {
+        return;
+    }
+    double t = (total_points > 0) ? ((double)index / (double)total_points) : 0.0;
     if (dim == 3)
     {
         double raw_x = 0.15 * t * cos(2.0 * M_PI * loops * t);
@@ -267,7 +305,10 @@ void gen_spiral_point(
         double r = t;
         double theta = 2.0 * M_PI * loops * t;
         out[0] = r * cos(theta);
-        out[1] = r * sin(theta);
+        if (dim >= 2)
+        {
+            out[1] = r * sin(theta);
+        }
         for (int d = 2; d < dim; d++)
         {
             out[d] = 0.0;
@@ -295,6 +336,10 @@ void gen_star_point(
     int     dim)
 {
     (void)total_points;
+    if (out == NULL || dim <= 0)
+    {
+        return;
+    }
     int num_spokes = (spokes > 0.0) ? (int)spokes : 20;
     int spoke_idx = (int)(index % num_spokes);
 
@@ -317,12 +362,15 @@ void gen_star_point(
     double R = 1.0 + 0.5 * (double)spoke_idx;
 
     out[0] = R * ux;
-    out[1] = R * uy;
+    if (dim >= 2)
+    {
+        out[1] = R * uy;
+    }
     if (dim >= 3)
     {
         out[2] = R * uz;
     }
-    for (int d = (dim >= 3 ? 3 : 2); d < dim; d++)
+    for (int d = 3; d < dim; d++)
     {
         out[d] = 0.0;
     }
@@ -348,6 +396,10 @@ void gen_concentric_point(
     int     dim)
 {
     (void)total_points;
+    if (out == NULL || dim <= 0)
+    {
+        return;
+    }
     int num_shells = (shells > 0.0) ? (int)shells : 5;
     int clusters_per_shell = 10;
     int total_clusters = num_shells * clusters_per_shell + 1;
@@ -370,12 +422,11 @@ void gen_concentric_point(
     double theta = 2.0 * M_PI * (double)in_shell_idx / (double)clusters_per_shell;
 
     out[0] = R * cos(theta);
-    out[1] = R * sin(theta);
-    if (dim >= 3)
+    if (dim >= 2)
     {
-        out[2] = 0.0;
+        out[1] = R * sin(theta);
     }
-    for (int d = (dim >= 3 ? 3 : 2); d < dim; d++)
+    for (int d = 2; d < dim; d++)
     {
         out[d] = 0.0;
     }
@@ -402,6 +453,11 @@ void gen_tree_point(
 {
     (void)total_points;
     (void)unused_param;
+    if (out == NULL || dim <= 0)
+    {
+        return;
+    }
+    int tree_dim = (dim < 5) ? dim : 5;
     if (index % 100 == 0)
     {
         int parent_idx = (int)((index / 100) % 31);
@@ -414,7 +470,7 @@ void gen_tree_point(
         }
         int path_val = parent_idx - level_start;
 
-        for (int d = 0; d < 5; d++)
+        for (int d = 0; d < tree_dim; d++)
         {
             if (d < L)
             {
@@ -434,7 +490,7 @@ void gen_tree_point(
     else
     {
         int leaf_idx = (int)(index % 32);
-        for (int d = 0; d < 5; d++)
+        for (int d = 0; d < tree_dim; d++)
         {
             int bit = (leaf_idx >> (4 - d)) & 1;
             out[d] = (bit == 0 ? -2.0 : 2.0);
@@ -467,6 +523,10 @@ void gen_concentric_dense_point(
     int     dim)
 {
     (void)total_points;
+    if (out == NULL || dim <= 0)
+    {
+        return;
+    }
     int num_shells = (shells > 0.0) ? (int)shells : 10;
     int clusters_per_shell = 30;
     int total_clusters = num_shells * clusters_per_shell + 1;
@@ -489,12 +549,11 @@ void gen_concentric_dense_point(
     double theta = 2.0 * M_PI * (double)in_shell_idx / (double)clusters_per_shell;
 
     out[0] = R * cos(theta);
-    out[1] = R * sin(theta);
-    if (dim >= 3)
+    if (dim >= 2)
     {
-        out[2] = 0.0;
+        out[1] = R * sin(theta);
     }
-    for (int d = (dim >= 3 ? 3 : 2); d < dim; d++)
+    for (int d = 2; d < dim; d++)
     {
         out[d] = 0.0;
     }
@@ -515,7 +574,13 @@ void gen_walk_point(
     double  step_size,
     int     dim)
 {
-    double *next = (double *)malloc((size_t)dim * sizeof(double));
+    if (current == NULL || dim <= 0)
+    {
+        return;
+    }
+
+    double cur_stack[256];
+    double *next = (dim <= 256) ? cur_stack : (double *)calloc((size_t)dim, sizeof(double));
     if (next == NULL)
     {
         return;
@@ -547,13 +612,11 @@ void gen_walk_point(
             double sum_sq = 0.0;
             for (int d = 0; d < dim; d++)
             {
-                double u1 = rand_double();
-                double u2 = rand_double();
-                double z = sqrt(-2.0 * log(u1)) * cos(2.0 * M_PI * u2);
+                double z = rand_normal();
                 next[d] = z;
                 sum_sq += z * z;
             }
-            double norm = sqrt(sum_sq);
+            double norm = (sum_sq > 1e-30) ? sqrt(sum_sq) : 1.0;
             for (int d = 0; d < dim; d++)
             {
                 next[d] = current[d] + (next[d] / norm) * step_size;
@@ -580,5 +643,8 @@ void gen_walk_point(
     }
 
     memcpy(current, next, (size_t)dim * sizeof(double));
-    free(next);
+    if (next != cur_stack)
+    {
+        free(next);
+    }
 } // gen_walk_point

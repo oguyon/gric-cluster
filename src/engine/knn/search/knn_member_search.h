@@ -285,7 +285,7 @@ static inline void knn_append_or_eval_candidate(
     {
         telem->framedist_calls++;
         double eps_factor = 1.0 + (double)config->epsilon;
-        double tau_thresh = (double)heap->tau / eps_factor;
+        double tau_thresh = knn_heap_peek_max_dist(heap) / eps_factor;
         if (config->rlim_cutoff > 0.0 && config->rlim_cutoff < tau_thresh)
         {
             tau_thresh = config->rlim_cutoff;

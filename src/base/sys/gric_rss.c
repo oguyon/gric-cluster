@@ -131,21 +131,23 @@ static uint64_t read_statm_rss_kb(void)
     unsigned long resident_pages = strtoul(p, NULL, 10);
     static long   s_page_size_kb = 0;
 
-    if (s_page_size_kb <= 0)
+    long page_kb = __atomic_load_n(&s_page_size_kb, __ATOMIC_RELAXED);
+    if (page_kb <= 0)
     {
         long page_size = sysconf(_SC_PAGESIZE);
         if (page_size <= 0)
         {
             page_size = 4096;
         }
-        s_page_size_kb = page_size / 1024;
-        if (s_page_size_kb <= 0)
+        page_kb = page_size / 1024;
+        if (page_kb <= 0)
         {
-            s_page_size_kb = 4;
+            page_kb = 4;
         }
+        __atomic_store_n(&s_page_size_kb, page_kb, __ATOMIC_RELAXED);
     }
 
-    return (uint64_t)resident_pages * (uint64_t)s_page_size_kb;
+    return (uint64_t)resident_pages * (uint64_t)page_kb;
 #endif
 }
 

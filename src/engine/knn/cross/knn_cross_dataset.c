@@ -54,6 +54,42 @@ static inline void knn_update_trajectory_tracker(
 }
 
 /**
+ * knn_cross_set_best_cluster() - Update best_c and recompute exact min_d_anchor.
+ * @new_c:        New target cluster ID.
+ * @query_data:   Query frame pixel buffer.
+ * @model:        Active KnnModel.
+ * @anchor_dists: Per-cluster anchor distance cache.
+ * @best_c:       In/out best cluster ID.
+ * @min_d_anchor: Out exact Euclidean distance from query to best_c anchor.
+ * @telem:        Thread-local telemetry counters.
+ */
+static inline void knn_cross_set_best_cluster(
+    int                    new_c,
+    const void *restrict   query_data,
+    const KnnModel        *model,
+    double     *restrict   anchor_dists,
+    int                   *best_c,
+    double                *min_d_anchor,
+    KnnTelemetry *restrict telem)
+{
+    if (new_c < 0 || new_c >= model->num_clusters)
+    {
+        return;
+    }
+    *best_c = new_c;
+    const void *anc = (model->clusters[new_c].anchor_data != NULL) ?
+                      model->clusters[new_c].anchor_data :
+                      ((model->anchor_ptrs != NULL) ? model->anchor_ptrs[new_c] : NULL);
+    if (anc != NULL)
+    {
+        telem->framedist_calls++;
+        *min_d_anchor = compute_euclidean_distance(
+            query_data, anc, model->frame_elements, model->is_double);
+        anchor_dists[new_c] = *min_d_anchor;
+    }
+}
+
+/**
  * knn_search_cross_dataset_frame() - Search single query frame against target dataset model.
  * @query_id:      Frame index of current query.
  * @query_data:    Raw pixel buffer of query frame.
@@ -176,7 +212,8 @@ void knn_search_cross_dataset_frame(
     min_d_anchor = loc_res.best_anchor_dist;
     if (best_c < 0)
     {
-        best_c = 0;
+        knn_cross_set_best_cluster(
+            0, query_data, model, anchor_dists, &best_c, &min_d_anchor, telem);
     }
 
     // Push evaluated anchor frames into heap and seed_pivot_ids
@@ -324,10 +361,12 @@ void knn_search_cross_dataset_frame(
                 if (prev_seed >= 0 && prev_seed < model->total_dataset_frames)
                 {
                     int prev_seed_c = model->frame_cluster_map[prev_seed];
-                    if (prev_seed_c >= 0 && prev_seed_c < M && d_prev < min_d_anchor)
+                    if (prev_seed_c >= 0 && prev_seed_c < M &&
+                        prev_seed_c != best_c && d_prev < min_d_anchor)
                     {
-                        best_c = prev_seed_c;
-                        min_d_anchor = d_prev;
+                        knn_cross_set_best_cluster(
+                            prev_seed_c, query_data, model, anchor_dists,
+                            &best_c, &min_d_anchor, telem);
                     }
                 }
             }
@@ -441,28 +480,25 @@ void knn_search_cross_dataset_frame(
     if (best_seed_id >= 0 && best_seed_id < model->total_dataset_frames)
     {
         int seed_c = model->frame_cluster_map[best_seed_id];
-        if (seed_c >= 0 && seed_c < M)
+        if (seed_c >= 0 && seed_c < M && seed_c != best_c)
         {
-            best_c = seed_c;
+            knn_cross_set_best_cluster(
+                seed_c, query_data, model, anchor_dists, &best_c, &min_d_anchor, telem);
         }
     }
-
     if (config->approx_mode && heap->count >= heap->k && best_seed_dist < 1e-5)
     {
         telem->level1_clusters_pruned += (uint64_t)M;
         knn_update_trajectory_tracker(
-            tracker, query_id, best_c, best_seed_id, best_seed_dist, heap
-        );
+            tracker, query_id, best_c, best_seed_id, best_seed_dist, heap);
         return;
     }
 
     // Inter-Cluster Search on surviving candidate clusters
     knn_cross_eval_inter_clusters(
-        &loc_res, best_c, min_d_anchor, num_seed_pivots,
-        seed_pivot_ids, seed_pivot_dists, query_data, model,
-        config, cand_reader, cand_buffer, anchor_dists,
-        scores_buffer, active_mask, heap, visited, telem
-    );
+        &loc_res, best_c, min_d_anchor, num_seed_pivots, seed_pivot_ids, seed_pivot_dists,
+        query_data, model, config, cand_reader, cand_buffer, anchor_dists,
+        scores_buffer, active_mask, heap, visited, telem);
 
     for (int j = 0; j < heap->count; j++)
     {
@@ -483,8 +519,6 @@ void knn_search_cross_dataset_frame(
         }
     }
 
-    knn_update_trajectory_tracker(
-        tracker, query_id, best_c, best_seed_id, best_seed_dist, heap
-    );
+    knn_update_trajectory_tracker(tracker, query_id, best_c, best_seed_id, best_seed_dist, heap);
 }
 

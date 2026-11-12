@@ -54,7 +54,7 @@
  */
 static inline void compute_query_mutual_dists(
     long              u,
-    long              N,
+    long              ref_frames,
     long              k,
     long              elem,
     size_t            elem_size,
@@ -63,6 +63,12 @@ static inline void compute_query_mutual_dists(
     const KnnResults *results,
     float            *out_slice)
 {
+    size_t m_pairs = ((size_t)k * (size_t)(k - 1)) / 2;
+    for (size_t p = 0; p < m_pairs; p++)
+    {
+        out_slice[p] = -1.0f;
+    }
+
     const void *cand_stack[KNN_WRITER_STACK_K];
     double dist_stack[KNN_WRITER_STACK_K];
     const void **cand_ptrs = (k <= KNN_WRITER_STACK_K) ?
@@ -89,7 +95,7 @@ static inline void compute_query_mutual_dists(
     for (int i = 0; i < (int)k; i++)
     {
         long id_i = (long)results->indices[u * k + i];
-        if (id_i < 0 || id_i >= N)
+        if (id_i < 0 || id_i >= ref_frames)
         {
             all_valid = 0;
             break;
@@ -107,18 +113,14 @@ static inline void compute_query_mutual_dists(
                 framedist_batch_double(
                     (const double *)cand_ptrs[i],
                     (const double *const *)(cand_ptrs + i + 1),
-                    n_targets,
-                    tmp_dists,
-                    elem);
+                    n_targets, tmp_dists, elem);
             }
             else
             {
                 framedist_batch_float(
                     (const float *)cand_ptrs[i],
                     (const float *const *)(cand_ptrs + i + 1),
-                    n_targets,
-                    tmp_dists,
-                    elem);
+                    n_targets, tmp_dists, elem);
             }
 
             long base_idx = (long)i * (long)k - ((long)i * (long)(i + 1)) / 2;
@@ -134,7 +136,7 @@ static inline void compute_query_mutual_dists(
         for (int i = 0; i < (int)k; i++)
         {
             long id_i = (long)results->indices[u * k + i];
-            if (id_i < 0 || id_i >= N)
+            if (id_i < 0 || id_i >= ref_frames)
             {
                 continue;
             }
@@ -144,7 +146,7 @@ static inline void compute_query_mutual_dists(
             for (int j = i + 1; j < (int)k; j++)
             {
                 long id_j = (long)results->indices[u * k + j];
-                if (id_j < 0 || id_j >= N)
+                if (id_j < 0 || id_j >= ref_frames)
                 {
                     continue;
                 }
@@ -285,14 +287,7 @@ static int write_bin_results(
         for (uint64_t i = 0; i < total_elems; i++)
         {
             double d = results->distances[i];
-            if (results->indices[i] < 0 || d < 0.0 || isnan(d))
-            {
-                f32_dst[i] = -1.0f;
-            }
-            else
-            {
-                f32_dst[i] = (float)d;
-            }
+            f32_dst[i] = (results->indices[i] < 0 || d < 0.0 || isnan(d)) ? -1.0f : (float)d;
         }
         if (write_bin_matrix(out_distances_path, GRIC_BIN_DTYPE_FLOAT32, (uint64_t)N,
                              (uint64_t)k, f32_dst, sizeof(float),
@@ -304,7 +299,8 @@ static int write_bin_results(
     }
 
     // 3. Write knn_mutual_dists.bin (FLOAT32 [N, k*(k-1)/2])
-    if (out_mutual_path != NULL && k >= 2 && model->total_dataset_frames > 0)
+    long ref_frames = (model->total_dataset_frames > 0) ? model->total_dataset_frames : N;
+    if (out_mutual_path != NULL && k >= 2 && ref_frames > 0)
     {
         uint64_t m_pairs = ((uint64_t)k * (uint64_t)(k - 1)) / 2;
         uint64_t total_mut = (uint64_t)N * m_pairs;
@@ -316,21 +312,27 @@ static int write_bin_results(
         if (frames == NULL && config->input_data_path != NULL && elem > 0)
         {
             KnnFrameReader rdr;
-            if (knn_reader_open(&rdr, config->input_data_path, N,
+            if (knn_reader_open(&rdr, config->input_data_path, ref_frames,
                                 model->frame_width, model->frame_height, model->is_double) == 0)
             {
-                size_t total_bytes = (size_t)N * (size_t)elem * elem_size;
+                size_t total_bytes = (size_t)ref_frames * (size_t)elem * elem_size;
                 if (total_bytes <= 1024ULL * 1024ULL * 1024ULL) // 1 GB allocation threshold
                 {
                     loaded_frames = malloc(total_bytes);
                     if (loaded_frames != NULL)
                     {
-                        for (long f = 0; f < N; f++)
+                        int read_ok = 1;
+                        for (long f = 0; f < ref_frames; f++)
                         {
-                            knn_reader_read_frame(&rdr, f,
-                                (char *)loaded_frames + (size_t)f * (size_t)elem * elem_size);
+                            if (knn_reader_read_frame(
+                                    &rdr, f, (char *)loaded_frames +
+                                                 (size_t)f * (size_t)elem * elem_size) != 0)
+                            {
+                                read_ok = 0;
+                                break;
+                            }
                         }
-                        frames = loaded_frames;
+                        frames = read_ok ? loaded_frames : NULL;
                     }
                 }
                 knn_reader_close(&rdr);
@@ -399,7 +401,8 @@ static int write_bin_results(
                         {
                             float *out_slice = &mut_dst[(size_t)u * m_pairs];
                             compute_query_mutual_dists(
-                                u, N, k, elem, elem_size, frames, model, results, out_slice);
+                                u, ref_frames, k, elem, elem_size, frames, model, results,
+                                out_slice);
                         }
 
                         msync(mmap_mut, total_file_bytes, MS_ASYNC);
@@ -407,11 +410,7 @@ static int write_bin_results(
                     }
                     else
                     {
-                        long chunk_max_queries = 8192;
-                        if (chunk_max_queries > N)
-                        {
-                            chunk_max_queries = N;
-                        }
+                        long chunk_max_queries = (N < 8192) ? N : 8192;
                         size_t chunk_elements = (size_t)chunk_max_queries * m_pairs;
                         float *chunk_buf = (float *)malloc(chunk_elements * sizeof(float));
                         if (chunk_buf != NULL)
@@ -432,8 +431,8 @@ static int write_bin_results(
                                     long u = u_base + c;
                                     float *out_slice = &chunk_buf[(size_t)c * m_pairs];
                                     compute_query_mutual_dists(
-                                        u, N, k, elem, elem_size, frames, model, results,
-                                        out_slice);
+                                        u, ref_frames, k, elem, elem_size, frames, model,
+                                        results, out_slice);
                                 } // for (long c = 0; ...)
 
                                 size_t n_chunk = (size_t)cur_chunk_n * m_pairs;

@@ -20,7 +20,7 @@ extern "C" {
 /**
  * Align-32 lookup table of single-lane 32-bit selection masks for 8 lanes.
  */
-static const uint32_t s_e8_lane_masks[8][8] GRIC_ALIGNED(32) = {
+static GRIC_ALIGNED(32) const uint32_t s_e8_lane_masks[8][8] = {
     {~0u, 0, 0, 0, 0, 0, 0, 0},
     {0, ~0u, 0, 0, 0, 0, 0, 0},
     {0, 0, ~0u, 0, 0, 0, 0, 0},
@@ -37,6 +37,7 @@ static const uint32_t s_e8_lane_masks[8][8] GRIC_ALIGNED(32) = {
  *
  * Return: Sum of all 8 elements.
  */
+GRIC_TARGET_AVX2
 static GRIC_ATTR_ALWAYS_INLINE GRIC_ATTR_CONST float hsum256_e8_ps(
     __m256 v)
 {
@@ -78,7 +79,7 @@ static GRIC_ATTR_ALWAYS_INLINE GRIC_ATTR_CONST __m256 d8_quantize_avx2(
         __m256 max8   = _mm256_broadcastss_ps(max1);
         __m256 is_max = _mm256_cmp_ps(verr, max8, _CMP_EQ_OQ);
         int mask = _mm256_movemask_ps(is_max);
-        int max_k = gric_ctz32((uint32_t)mask);
+        int max_k = (mask != 0) ? gric_ctz32((uint32_t)mask) : 0;
 
         __m256 ge = _mm256_cmp_ps(vx, vr, _CMP_GE_OQ);
         __m256 delta_all = _mm256_blendv_ps(_mm256_set1_ps(-1.0f), _mm256_set1_ps(1.0f), ge);

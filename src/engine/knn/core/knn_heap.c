@@ -114,12 +114,12 @@ static inline int knn_heap_push_simd_avx512(
     }
 
     __m512 vd = _mm512_set1_ps(fdist);
-    const __m512 *dists = (const __m512 *)heap->simd_dist;
-    int pos = heap->capacity - 1;
+    const float *dists = heap->simd_dist;
+    int pos = (heap->count < heap->k) ? heap->count : heap->capacity;
 
     for (int r = 0; r < num_regs; r++)
     {
-        __mmask16 cmp = _mm512_cmp_ps_mask(vd, _mm512_loadu_ps(&dists[r]), _CMP_LT_OQ);
+        __mmask16 cmp = _mm512_cmp_ps_mask(vd, _mm512_loadu_ps(&dists[r * 16]), _CMP_LT_OQ);
         if (cmp != 0)
         {
             pos = r * 16 + gric_ctz32((uint32_t)cmp);
@@ -127,7 +127,12 @@ static inline int knn_heap_push_simd_avx512(
         }
     }
 
-    if (pos >= heap->k && heap->count >= heap->k)
+    if (heap->count < heap->k && pos > heap->count)
+    {
+        pos = heap->count;
+    }
+
+    if (pos >= heap->k)
     {
         return 0;
     }
@@ -150,19 +155,15 @@ static inline int knn_heap_push_simd_avx512(
 }
 #endif // GRIC_HAVE_AVX512_TARGET
 
-#if defined(__AVX2__)
+#if GRIC_HAVE_AVX2_TARGET
 /**
  * simd_bitonic_cas() - Conditional compare-and-swap of 8 distance and ID lanes
  * @dist_a: Pointer to first distance vector.
  * @dist_b: Pointer to second distance vector.
  * @id_a:   Pointer to first ID vector.
  * @id_b:   Pointer to second ID vector.
- *
- * Compares two 8-element floating-point distance registers (dist_a and dist_b).
- * Computes element-wise minimum into dist_a and element-wise maximum into dist_b.
- * Permutes corresponding integer neighbor IDs (id_a and id_b) using the exact same
- * comparison bitmask, maintaining invariant mapping between candidates and distances.
  */
+GRIC_TARGET_AVX2
 static inline __attribute__((unused)) void simd_bitonic_cas(
     __m256  *restrict dist_a,
     __m256  *restrict dist_b,
@@ -186,23 +187,117 @@ static inline __attribute__((unused)) void simd_bitonic_cas(
     *id_a = _mm256_castps_si256(min_i);
     *id_b = _mm256_castps_si256(max_i);
 }
-#endif // __AVX2__
 
 /**
- * knn_heap_init() - Allocate and initialize a bounded heap / SIMD candidate tracker
- * @heap: Pointer to the KnnMaxHeap structure to initialize.
- * @k:    Capacity of the heap (number of nearest neighbors requested).
+ * knn_heap_contains_avx2() - Check if a frame_id is in heap using AVX2.
+ * @heap:     Pointer to the KnnMaxHeap structure.
+ * @frame_id: Frame index to look for.
  *
- * For small neighbor counts (k <= KNN_SIMD_HEAP_MAX, i.e., k <= 64), initializes a
- * contiguous SIMD array padded up to 16, 32, or 64 elements with sentinel distance
- * tau = 1e30, avoiding dynamic heap allocation. For larger k, dynamically allocates
- * an array of KnnNeighbor structures for a standard binary max-heap.
+ * Return: 1 if present, 0 otherwise.
+ */
+GRIC_TARGET_AVX2
+static inline int knn_heap_contains_avx2(
+    const KnnMaxHeap *heap,
+    int               frame_id)
+{
+    __m256i v_id = _mm256_set1_epi32(frame_id);
+    const __m256i *ids = (const __m256i *)heap->simd_id;
+    int num_regs = heap->capacity / 8;
+
+    for (int r = 0; r < num_regs; r++)
+    {
+        __m256i eq = _mm256_cmpeq_epi32(_mm256_loadu_si256(&ids[r]), v_id);
+        if (!_mm256_testz_si256(eq, eq))
+        {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/**
+ * knn_heap_push_simd_avx2() - Insert neighbor candidate using AVX2.
+ * @heap:     Pointer to the KnnMaxHeap structure.
+ * @frame_id: Candidate frame index.
+ * @fdist:    Computed candidate distance as float.
+ *
+ * Return: 1 on successful insertion, 0 if rejected or duplicate.
+ */
+GRIC_TARGET_AVX2
+static inline int knn_heap_push_simd_avx2(
+    KnnMaxHeap *heap,
+    int         frame_id,
+    float       fdist)
+{
+    __m256i v_id = _mm256_set1_epi32(frame_id);
+    const __m256i *ids = (const __m256i *)heap->simd_id;
+    int num_regs = heap->capacity / 8;
+
+    for (int r = 0; r < num_regs; r++)
+    {
+        __m256i eq = _mm256_cmpeq_epi32(_mm256_loadu_si256(&ids[r]), v_id);
+        if (!_mm256_testz_si256(eq, eq))
+        {
+            return 0;
+        }
+    }
+
+    __m256 vd = _mm256_set1_ps(fdist);
+    const float *dists = heap->simd_dist;
+    int pos = (heap->count < heap->k) ? heap->count : heap->capacity;
+
+    for (int r = 0; r < num_regs; r++)
+    {
+        __m256 cmp = _mm256_cmp_ps(vd, _mm256_loadu_ps(&dists[r * 8]), _CMP_LT_OQ);
+        uint32_t m = (uint32_t)_mm256_movemask_ps(cmp);
+        if (m != 0)
+        {
+            pos = r * 8 + gric_ctz32(m);
+            break;
+        }
+    }
+
+    if (heap->count < heap->k && pos > heap->count)
+    {
+        pos = heap->count;
+    }
+
+    if (pos >= heap->k)
+    {
+        return 0;
+    }
+
+    int cap = heap->capacity;
+    memmove(&heap->simd_dist[pos + 1], &heap->simd_dist[pos],
+            (size_t)(cap - 1 - pos) * sizeof(float));
+    memmove(&heap->simd_id[pos + 1], &heap->simd_id[pos],
+            (size_t)(cap - 1 - pos) * sizeof(int32_t));
+
+    heap->simd_dist[pos] = fdist;
+    heap->simd_id[pos] = frame_id;
+
+    if (heap->count < heap->k)
+    {
+        heap->count++;
+    }
+    heap->tau = heap->simd_dist[heap->k - 1];
+    return 1;
+}
+#endif // GRIC_HAVE_AVX2_TARGET
+
+/**
+ * knn_heap_init_ex() - Allocate and initialize a bounded heap with precision option
+ * @heap:         Pointer to the KnnMaxHeap structure to initialize.
+ * @k:            Capacity of the heap (number of nearest neighbors requested).
+ * @force_double: 1 to force double-precision binary heap storage even when k <= 64.
  *
  * Return: 0 on success, or -1 on allocation failure or invalid parameters.
  */
-int knn_heap_init(
+int knn_heap_init_ex(
     KnnMaxHeap *heap,
-    int         k)
+    int         k,
+    int         force_double)
 {
     if (heap == NULL || k <= 0)
     {
@@ -212,7 +307,7 @@ int knn_heap_init(
     heap->k = k;
     heap->count = 0;
 
-    if (k <= KNN_SIMD_HEAP_MAX)
+    if (!force_double && k <= KNN_SIMD_HEAP_MAX)
     {
         int cap = 16;
         if (k > 32)
@@ -224,12 +319,12 @@ int knn_heap_init(
             cap = 32;
         }
         heap->capacity = cap;
-        heap->tau = 1e30f;
+        heap->tau = HUGE_VALF;
         heap->data = NULL;
 
         for (int i = 0; i < cap; i++)
         {
-            heap->simd_dist[i] = 1e30f;
+            heap->simd_dist[i] = HUGE_VALF;
             heap->simd_id[i] = -1;
         }
 
@@ -237,7 +332,7 @@ int knn_heap_init(
     }
 
     heap->capacity = 0;
-    heap->tau = 1e30f;
+    heap->tau = HUGE_VALF;
     heap->data = (KnnNeighbor *)malloc((size_t)k * sizeof(KnnNeighbor));
     if (heap->data == NULL)
     {
@@ -245,6 +340,20 @@ int knn_heap_init(
     }
 
     return 0;
+}
+
+/**
+ * knn_heap_init() - Allocate and initialize a bounded heap / SIMD candidate tracker
+ * @heap: Pointer to the KnnMaxHeap structure to initialize.
+ * @k:    Capacity of the heap (number of nearest neighbors requested).
+ *
+ * Return: 0 on success, or -1 on allocation failure or invalid parameters.
+ */
+int knn_heap_init(
+    KnnMaxHeap *heap,
+    int         k)
+{
+    return knn_heap_init_ex(heap, k, 0);
 }
 
 /**
@@ -275,7 +384,7 @@ void knn_heap_free(
  * @heap: Pointer to the KnnMaxHeap structure.
  *
  * Resets candidate count to 0 and reinitializes SIMD registers with sentinel
- * values (-1 ID, 1e30 distance) and threshold tau to infinity. Enables per-query
+ * values (-1 ID, HUGE_VALF distance) and threshold tau to infinity. Enables per-query
  * reuse without heap reallocation.
  */
 void knn_heap_reset(
@@ -287,12 +396,12 @@ void knn_heap_reset(
     }
 
     heap->count = 0;
+    heap->tau = HUGE_VALF;
     if (heap->capacity > 0)
     {
-        heap->tau = 1e30f;
         for (int i = 0; i < heap->capacity; i++)
         {
-            heap->simd_dist[i] = 1e30f;
+            heap->simd_dist[i] = HUGE_VALF;
             heap->simd_id[i] = -1;
         }
     }
@@ -302,10 +411,6 @@ void knn_heap_reset(
  * knn_heap_contains() - Check if a frame_id is already in the heap
  * @heap:     Pointer to the KnnMaxHeap structure.
  * @frame_id: Frame index to look for.
- *
- * When using SIMD storage, broadcasts frame_id into an AVX2 256-bit integer register
- * and performs vectorized equality comparison across all active slots. For binary
- * heap fallback, performs a linear scan over registered neighbors.
  *
  * Return: 1 if present, 0 otherwise.
  */
@@ -320,28 +425,25 @@ int knn_heap_contains(
 
     if (heap->capacity > 0)
     {
+        if (frame_id >= 0)
+        {
+#if GRIC_HAVE_AVX512_TARGET || GRIC_HAVE_AVX2_TARGET
+            GricSimdLevel lvl = gric_simd_level_fast();
 #if GRIC_HAVE_AVX512_TARGET
-        if (gric_get_simd_level() >= GRIC_SIMD_AVX512)
-        {
-            return knn_heap_contains_avx512(heap, frame_id);
-        }
-#endif
-#if defined(__AVX2__)
-        __m256i v_id = _mm256_set1_epi32(frame_id);
-        const __m256i *ids = (const __m256i *)heap->simd_id;
-        int num_regs = heap->capacity / 8;
-
-        for (int r = 0; r < num_regs; r++)
-        {
-            __m256i eq = _mm256_cmpeq_epi32(_mm256_load_si256(&ids[r]), v_id);
-            if (!_mm256_testz_si256(eq, eq))
+            if (lvl >= GRIC_SIMD_AVX512)
             {
-                return 1;
+                return knn_heap_contains_avx512(heap, frame_id);
             }
+#endif
+#if GRIC_HAVE_AVX2_TARGET
+            if (lvl >= GRIC_SIMD_AVX2)
+            {
+                return knn_heap_contains_avx2(heap, frame_id);
+            }
+#endif
+#endif
         }
 
-        return 0;
-#else
         for (int i = 0; i < heap->count; i++)
         {
             if (heap->simd_id[i] == frame_id)
@@ -350,7 +452,6 @@ int knn_heap_contains(
             }
         }
         return 0;
-#endif
     }
 
     for (int i = 0; i < heap->count; i++)
@@ -369,22 +470,13 @@ int knn_heap_contains(
  * @heap:     Pointer to the KnnMaxHeap structure.
  * @frame_id: Candidate frame index.
  * @dist:     Computed distance between query and candidate.
- *
- * Evaluates candidate against current kth-neighbor distance threshold tau:
- * - If heap is full and dist >= tau, candidate is immediately pruned.
- * - In SIMD mode: rejects duplicates via vectorized equality check, finds sorted
- *   insertion index via AVX2 comparison and ctzll bitmask, shifts trailing elements
- *   using memmove, inserts candidate, and updates tau to simd_dist[k - 1].
- * - In binary max-heap mode: rejects duplicates, appends candidate with sift-up
- *   if count < k, or replaces root element (current maximum) and performs sift-down
- *   if dist < root->dist.
  */
 void knn_heap_push(
     KnnMaxHeap *heap,
     int         frame_id,
     double      dist)
 {
-    if (heap == NULL || heap->k <= 0)
+    if (heap == NULL || heap->k <= 0 || isnan(dist))
     {
         return;
     }
@@ -397,44 +489,27 @@ void knn_heap_push(
             return;
         }
 
+        if (frame_id >= 0)
+        {
+#if GRIC_HAVE_AVX512_TARGET || GRIC_HAVE_AVX2_TARGET
+            GricSimdLevel lvl = gric_simd_level_fast();
 #if GRIC_HAVE_AVX512_TARGET
-        if (gric_get_simd_level() >= GRIC_SIMD_AVX512)
-        {
-            knn_heap_push_simd_avx512(heap, frame_id, fdist);
-            return;
-        }
-#endif
-#if defined(__AVX2__)
-        __m256i v_id = _mm256_set1_epi32(frame_id);
-        const __m256i *ids = (const __m256i *)heap->simd_id;
-        int num_regs = heap->capacity / 8;
-
-        for (int r = 0; r < num_regs; r++)
-        {
-            __m256i eq = _mm256_cmpeq_epi32(_mm256_load_si256(&ids[r]), v_id);
-            if (!_mm256_testz_si256(eq, eq))
+            if (lvl >= GRIC_SIMD_AVX512)
             {
+                knn_heap_push_simd_avx512(heap, frame_id, fdist);
                 return;
             }
-        }
-
-        __m256 vd = _mm256_set1_ps(fdist);
-        const __m256 *dists = (const __m256 *)heap->simd_dist;
-        int pos = heap->capacity - 1;
-
-        for (int r = 0; r < num_regs; r++)
-        {
-            __m256 cmp = _mm256_cmp_ps(
-                vd, _mm256_load_ps((const float *)&dists[r]), _CMP_LT_OQ
-            );
-            uint32_t m = (uint32_t)_mm256_movemask_ps(cmp);
-            if (m != 0)
+#endif
+#if GRIC_HAVE_AVX2_TARGET
+            if (lvl >= GRIC_SIMD_AVX2)
             {
-                pos = r * 8 + gric_ctz32(m);
-                break;
+                knn_heap_push_simd_avx2(heap, frame_id, fdist);
+                return;
             }
+#endif
+#endif
         }
-#else
+
         for (int i = 0; i < heap->count; i++)
         {
             if (heap->simd_id[i] == frame_id)
@@ -452,9 +527,11 @@ void knn_heap_push(
                 break;
             }
         }
-#endif
-
-        if (pos >= heap->k && heap->count >= heap->k)
+        if (heap->count < heap->k && pos > heap->count)
+        {
+            pos = heap->count;
+        }
+        if (pos >= heap->k)
         {
             return;
         }
@@ -476,7 +553,7 @@ void knn_heap_push(
         return;
     }
 
-    // Binary heap fallback for k > KNN_SIMD_HEAP_MAX
+    // Binary heap fallback for k > KNN_SIMD_HEAP_MAX or double precision
     for (int i = 0; i < heap->count; i++)
     {
         if (heap->data[i].frame_id == frame_id)
@@ -488,25 +565,23 @@ void knn_heap_push(
     if (heap->count < heap->k)
     {
         int idx = heap->count;
-        heap->data[idx].frame_id = frame_id;
-        heap->data[idx].dist = dist;
-        heap->count++;
-
         while (idx > 0)
         {
             int parent = (idx - 1) / 2;
-            if (heap->data[idx].dist > heap->data[parent].dist)
-            {
-                KnnNeighbor tmp = heap->data[idx];
-                heap->data[idx] = heap->data[parent];
-                heap->data[parent] = tmp;
-                idx = parent;
-            }
-            else
+            if (dist <= heap->data[parent].dist)
             {
                 break;
             }
-        } // while (idx > 0)
+            heap->data[idx] = heap->data[parent];
+            idx = parent;
+        }
+        heap->data[idx].frame_id = frame_id;
+        heap->data[idx].dist = dist;
+        heap->count++;
+        if (heap->count == heap->k)
+        {
+            heap->tau = (float)heap->data[0].dist;
+        }
     }
     else
     {
@@ -515,38 +590,28 @@ void knn_heap_push(
             return;
         }
 
-        heap->data[0].frame_id = frame_id;
-        heap->data[0].dist = dist;
-
         int idx = 0;
         int n = heap->k;
         while (1)
         {
             int left = 2 * idx + 1;
-            int right = 2 * idx + 2;
-            int largest = idx;
-
-            if (left < n && heap->data[left].dist > heap->data[largest].dist)
-            {
-                largest = left;
-            }
-            if (right < n && heap->data[right].dist > heap->data[largest].dist)
-            {
-                largest = right;
-            }
-
-            if (largest != idx)
-            {
-                KnnNeighbor tmp = heap->data[idx];
-                heap->data[idx] = heap->data[largest];
-                heap->data[largest] = tmp;
-                idx = largest;
-            }
-            else
+            if (left >= n)
             {
                 break;
             }
-        } // while (1)
+            int right = left + 1;
+            int child = (right < n && heap->data[right].dist > heap->data[left].dist)
+                        ? right : left;
+            if (heap->data[child].dist <= dist)
+            {
+                break;
+            }
+            heap->data[idx] = heap->data[child];
+            idx = child;
+        }
+        heap->data[idx].frame_id = frame_id;
+        heap->data[idx].dist = dist;
+        heap->tau = (float)heap->data[0].dist;
     }
 }
 

@@ -112,8 +112,7 @@ static int reconstruct_anchors_from_input(
         fits_open_file(&fptr, input_data_path, READONLY, &status);
         if (status == 0 && fptr != NULL)
         {
-            int bitpix = 0;
-            int naxis = 0;
+            int bitpix = 0, naxis = 0;
             long naxes[3] = {0, 0, 0};
             fits_get_img_param(fptr, 3, &bitpix, &naxis, naxes, &status);
             if (status == 0 && naxis >= 2)
@@ -121,7 +120,6 @@ static int reconstruct_anchors_from_input(
                 model->frame_width = naxes[0];
                 model->frame_height = naxes[1];
                 model->frame_elements = model->frame_width * model->frame_height;
-
                 size_t elem_size = model->is_double ? sizeof(double) : sizeof(float);
                 int dtype = model->is_double ? TDOUBLE : TFLOAT;
                 for (int c = 0; c < model->num_clusters; c++)
@@ -135,6 +133,10 @@ static int reconstruct_anchors_from_input(
                     }
                     long f_anchor = (model->clusters[c].num_members > 0) ?
                                     (long)model->clusters[c].members[0].frame_id : 0;
+                    if (f_anchor < 0 || (naxis >= 3 && naxes[2] > 0 && f_anchor >= naxes[2]))
+                    {
+                        f_anchor = 0;
+                    }
                     long fpixel[3] = {1, 1, f_anchor + 1};
                     fits_read_pix(fptr, dtype, fpixel, model->frame_elements, NULL,
                                   model->clusters[c].anchor_data, NULL, &status);
@@ -146,13 +148,15 @@ static int reconstruct_anchors_from_input(
         }
     }
 #endif // USE_CFITSIO
-
+    if (model->total_dataset_frames <= 0)
+    {
+        return -1;
+    }
     FILE *f = fopen(input_data_path, "r");
     if (f == NULL)
     {
         return -1;
     }
-
     char line_buf[65536];
     long elements_detected = 0;
     while (fgets(line_buf, sizeof(line_buf), f) != NULL)
@@ -180,30 +184,24 @@ static int reconstruct_anchors_from_input(
         } // while (*ptr != '\0')
         break;
     } // while detecting dimension
-
     if (elements_detected <= 0)
     {
         fclose(f);
         return -1;
     }
-
     model->frame_width = elements_detected;
     model->frame_height = 1;
     model->frame_elements = elements_detected;
-
     rewind(f);
-    uint64_t *offsets =
-        (uint64_t *)malloc((size_t)model->total_dataset_frames * sizeof(uint64_t));
+    uint64_t *offsets = (uint64_t *)calloc((size_t)model->total_dataset_frames, sizeof(uint64_t));
     if (offsets == NULL)
     {
         fclose(f);
         return -1;
     }
-
     long frame_idx = 0;
     off_t cur_offset = ftello(f);
-    while (fgets(line_buf, sizeof(line_buf), f) != NULL
-           && frame_idx < model->total_dataset_frames)
+    while (frame_idx < model->total_dataset_frames && fgets(line_buf, sizeof(line_buf), f) != NULL)
     {
         if (line_buf[0] != '#' && line_buf[0] != '\n' && line_buf[0] != '\0')
         {
@@ -211,12 +209,10 @@ static int reconstruct_anchors_from_input(
         }
         cur_offset = ftello(f);
     }
-
     size_t elem_size = model->is_double ? sizeof(double) : sizeof(float);
     for (int c = 0; c < model->num_clusters; c++)
     {
-        model->clusters[c].anchor_data =
-            malloc((size_t)model->frame_elements * elem_size);
+        model->clusters[c].anchor_data = malloc((size_t)model->frame_elements * elem_size);
         if (model->clusters[c].anchor_data == NULL)
         {
             free(offsets);
@@ -225,6 +221,10 @@ static int reconstruct_anchors_from_input(
         }
         long f_anchor = (model->clusters[c].num_members > 0) ?
                         (long)model->clusters[c].members[0].frame_id : 0;
+        if (f_anchor < 0 || f_anchor >= model->total_dataset_frames || f_anchor >= frame_idx)
+        {
+            f_anchor = 0;
+        }
         fseeko(f, (off_t)offsets[f_anchor], SEEK_SET);
         if (model->is_double)
         {
@@ -249,7 +249,6 @@ static int reconstruct_anchors_from_input(
             }
         }
     } // for (int c = 0; ...)
-
     free(offsets);
     fclose(f);
     return 0;

@@ -50,6 +50,108 @@ int knn_compare_member_meta_radii(
 }
 
 /**
+ * knn_parse_membership_bin() - Attempt to parse binary UINT32 membership header/payload.
+ *
+ * Return: 1 on binary success, 0 if not a UINT32 binary file, -1 on corrupt/OOM error.
+ */
+static int knn_parse_membership_bin(
+    const char *path,
+    KnnModel   *model)
+{
+    FILE *f_bin = fopen(path, "rb");
+    if (f_bin == NULL)
+    {
+        return 0;
+    }
+    gric_bin_header_t hdr;
+    char *comment = NULL;
+    int rc = 0;
+    uint32_t *ubuf = NULL;
+    int *curr_m = NULL;
+
+    if (gric_bin_read_header(f_bin, &hdr, &comment) != 0 ||
+        hdr.data_type != GRIC_BIN_DTYPE_UINT32)
+    {
+        goto cleanup;
+    }
+    long nframes = (long)hdr.dims[0];
+    if (nframes <= 0)
+    {
+        rc = -1;
+        goto cleanup;
+    }
+    ubuf = (uint32_t *)malloc((size_t)nframes * sizeof(uint32_t));
+    if (ubuf == NULL || fread(ubuf, sizeof(uint32_t), (size_t)nframes, f_bin) != (size_t)nframes)
+    {
+        rc = (ubuf == NULL) ? -1 : 0;
+        goto cleanup;
+    }
+
+    int max_c = -1;
+    for (long i = 0; i < nframes; i++)
+    {
+        if (ubuf[i] > (uint32_t)(INT_MAX - 1))
+        {
+            fprintf(stderr, "Error: membership file '%s' contains out-of-range cluster IDs\n",
+                    path);
+            rc = -1;
+            goto cleanup;
+        }
+        if ((int)ubuf[i] > max_c)
+        {
+            max_c = (int)ubuf[i];
+        }
+    }
+    model->total_dataset_frames = nframes;
+    model->num_clusters = max_c + 1;
+    model->clusters = (KnnCluster *)calloc((size_t)model->num_clusters, sizeof(KnnCluster));
+    model->frame_cluster_map = (int *)malloc((size_t)nframes * sizeof(int));
+    model->frame_r_anchor = (float *)calloc((size_t)nframes, sizeof(float));
+    curr_m = (int *)calloc((size_t)model->num_clusters, sizeof(int));
+    if (model->clusters == NULL || model->frame_cluster_map == NULL ||
+        model->frame_r_anchor == NULL || curr_m == NULL)
+    {
+        rc = -1;
+        goto cleanup;
+    }
+    for (long i = 0; i < nframes; i++)
+    {
+        int c = (int)ubuf[i];
+        model->frame_cluster_map[i] = c;
+        model->clusters[c].num_members++;
+    }
+    for (int c = 0; c < model->num_clusters; c++)
+    {
+        model->clusters[c].cluster_id = c;
+        if (model->clusters[c].num_members > 0)
+        {
+            model->clusters[c].members = (MemberMeta *)malloc(
+                (size_t)model->clusters[c].num_members * sizeof(MemberMeta));
+            if (model->clusters[c].members == NULL)
+            {
+                rc = -1;
+                goto cleanup;
+            }
+        }
+    }
+    for (long i = 0; i < nframes; i++)
+    {
+        int c = model->frame_cluster_map[i];
+        int slot = curr_m[c]++;
+        model->clusters[c].members[slot].frame_id = (uint32_t)i;
+        model->clusters[c].members[slot].r_anchor = 0.0f;
+    }
+    rc = 1;
+
+cleanup:
+    free(curr_m);
+    free(ubuf);
+    free(comment);
+    fclose(f_bin);
+    return rc;
+}
+
+/**
  * knn_parse_membership_file() - Load frame membership and anchor distance metadata.
  * @path:  Path to frame_membership.txt.
  * @model: Pointer to KnnModel.
@@ -60,82 +162,10 @@ int knn_parse_membership_file(
     const char *path,
     KnnModel   *model)
 {
-    // Try binary format first
-    FILE *f_bin = fopen(path, "rb");
-    if (f_bin != NULL)
+    int bin_rc = knn_parse_membership_bin(path, model);
+    if (bin_rc != 0)
     {
-        gric_bin_header_t hdr;
-        char *comment = NULL;
-        if (gric_bin_read_header(f_bin, &hdr, &comment) == 0 &&
-            hdr.data_type == GRIC_BIN_DTYPE_UINT32)
-        {
-            long nframes = (long)hdr.dims[0];
-            uint32_t *ubuf = (uint32_t *)malloc((size_t)nframes * sizeof(uint32_t));
-            if (ubuf != NULL && fread(ubuf, sizeof(uint32_t), nframes, f_bin) == (size_t)nframes)
-            {
-                int max_c = -1;
-                for (long i = 0; i < nframes; i++)
-                {
-                    if (ubuf[i] > (uint32_t)INT_MAX)
-                    {
-                        fprintf(stderr,
-                                "Error: membership file '%s' contains out-of-range cluster IDs\n",
-                                path);
-                        free(ubuf);
-                        if (comment != NULL)
-                        {
-                            free(comment);
-                        }
-                        fclose(f_bin);
-                        return -1;
-                    }
-                    if ((int)ubuf[i] > max_c)
-                    {
-                        max_c = (int)ubuf[i];
-                    }
-                }
-                model->total_dataset_frames = nframes;
-                model->num_clusters = max_c + 1;
-                model->clusters =
-                    (KnnCluster *)calloc((size_t)model->num_clusters, sizeof(KnnCluster));
-                model->frame_cluster_map =
-                    (int *)malloc((size_t)nframes * sizeof(int));
-                model->frame_r_anchor =
-                    (float *)calloc((size_t)nframes, sizeof(float));
-
-                for (long i = 0; i < nframes; i++)
-                {
-                    int c = (int)ubuf[i];
-                    model->frame_cluster_map[i] = c;
-                    model->clusters[c].num_members++;
-                }
-                for (int c = 0; c < model->num_clusters; c++)
-                {
-                    if (model->clusters[c].num_members > 0)
-                    {
-                        model->clusters[c].members =
-                            (MemberMeta *)malloc((size_t)model->clusters[c].num_members *
-                                                 sizeof(MemberMeta));
-                    }
-                }
-                int *curr_m = (int *)calloc((size_t)model->num_clusters, sizeof(int));
-                for (long i = 0; i < nframes; i++)
-                {
-                    int c = model->frame_cluster_map[i];
-                    int slot = curr_m[c]++;
-                    model->clusters[c].members[slot].frame_id = i;
-                    model->clusters[c].members[slot].r_anchor = 0.0;
-                }
-                free(curr_m);
-                free(ubuf);
-                if (comment != NULL) free(comment);
-                fclose(f_bin);
-                return 0;
-            }
-            if (ubuf != NULL) free(ubuf);
-        }
-        if (comment != NULL) free(comment);
-        fclose(f_bin);
+        return (bin_rc > 0) ? 0 : -1;
     }
 
     FILE *f = fopen(path, "r");
@@ -159,7 +189,7 @@ int knn_parse_membership_file(
 
         long f_id = -1;
         int  c_id = -1;
-        if (sscanf(line, "%ld %d", &f_id, &c_id) >= 2)
+        if (sscanf(line, "%ld %d", &f_id, &c_id) >= 2 && c_id >= 0 && c_id < INT_MAX)
         {
             count++;
             if (c_id > max_cluster_id)
@@ -236,15 +266,16 @@ int knn_parse_membership_file(
                 KnnCluster *cl = &model->clusters[c_id];
                 if (cl->num_members >= cl->capacity)
                 {
-                    cl->capacity *= 2;
-                    cl->members = (MemberMeta *)realloc(
-                        cl->members,
-                        (size_t)cl->capacity * sizeof(MemberMeta));
-                    if (cl->members == NULL)
+                    int new_cap = cl->capacity * 2;
+                    MemberMeta *tmp = (MemberMeta *)realloc(
+                        cl->members, (size_t)new_cap * sizeof(MemberMeta));
+                    if (tmp == NULL)
                     {
                         fclose(f);
                         return -1;
                     }
+                    cl->members = tmp;
+                    cl->capacity = new_cap;
                 }
                 cl->members[cl->num_members].frame_id = (uint32_t)read_idx;
                 cl->members[cl->num_members].r_anchor = (float)r_anchor;
@@ -755,7 +786,7 @@ int knn_parse_dcc_file(
         model->dcc_sq16 = (uint16_t *)malloc((size_t)M * (size_t)M * sizeof(uint16_t));
         if (model->dcc_sq16 != NULL)
         {
-            for (int i = 0; i < M * M; i++)
+            for (size_t i = 0; i < (size_t)M * (size_t)M; i++)
             {
                 double d = model->dcc_matrix[i];
                 model->dcc_sq16[i] = (d <= 0.0) ? 0 :

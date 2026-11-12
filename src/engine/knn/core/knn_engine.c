@@ -93,6 +93,7 @@ static int knn_search_validate_and_alloc(
     if (results->indices == NULL || results->distances == NULL)
     {
         fprintf(stderr, "Error: Memory allocation failed for results buffer\n");
+        knn_results_free(results);
         return -1;
     }
 
@@ -113,7 +114,7 @@ static int knn_search_validate_and_alloc(
 
     for (long i = 0; i < N_query; i++)
     {
-        if (knn_heap_init(&all_heaps[i], search_k) != 0)
+        if (knn_heap_init_ex(&all_heaps[i], search_k, model->is_double) != 0)
         {
             fprintf(stderr, "Error: Failed to init heap %ld\n", i);
             for (long j = 0; j < i; j++)
@@ -548,6 +549,15 @@ int knn_run_search(
         thread_tracker.prev_best_seed = -1;
         thread_tracker.prev_best_dist = 1e20;
 
+        int search_k = (config->ef_search > 0) ? config->ef_search :
+                       (config->approx_mode ? 2 * config->k : config->k);
+        if (search_k < config->k)
+        {
+            search_k = config->k;
+        }
+        KnnMaxHeap local_heap;
+        int has_local_heap = (knn_heap_init_ex(&local_heap, search_k, model->is_double) == 0);
+
         KnnVisitedTracker visited;
         visited.tags = (uint32_t *)calloc((size_t)N_cand, sizeof(uint32_t));
         visited.epoch = 1;
@@ -579,6 +589,13 @@ int knn_run_search(
         {
             visited.rep_tags = (uint32_t *)calloc((size_t)N_cand, sizeof(uint32_t));
             visited.rep_dists = (float *)malloc((size_t)N_cand * sizeof(float));
+            if (visited.rep_tags == NULL || visited.rep_dists == NULL)
+            {
+                free(visited.rep_tags);
+                free(visited.rep_dists);
+                visited.rep_tags = NULL;
+                visited.rep_dists = NULL;
+            }
         }
 
         int16_t *sq16_scratch = NULL;
@@ -598,14 +615,8 @@ int knn_run_search(
                         sq16_lru->blocks[s].cl_id = -1;
                         sq16_lru->blocks[s].block_id = -1;
                         sq16_lru->blocks[s].access_seq = 0;
-                        if (sq16_lru->buffer_pool != NULL)
-                        {
-                            sq16_lru->blocks[s].data = sq16_lru->buffer_pool + s * blk_elems;
-                        }
-                        else
-                        {
-                            sq16_lru->blocks[s].data = NULL;
-                        }
+                        sq16_lru->blocks[s].data = (sq16_lru->buffer_pool != NULL)
+                            ? (sq16_lru->buffer_pool + s * blk_elems) : NULL;
                     }
                 }
             }
@@ -617,12 +628,26 @@ int knn_run_search(
         }
         visited.sq16_scratch_block = sq16_scratch;
         visited.sq16_lru_cache = sq16_lru;
+        visited.local_heap = has_local_heap ? &local_heap : NULL;
+
+        int ws_ok = (query_buffer != NULL && cand_buffer != NULL &&
+                     anchor_dists != NULL && scores_buf != NULL && visited.tags != NULL);
+        if (config->use_cluster_graph && model->cluster_graph_adj != NULL &&
+            (graph_scratch.pq == NULL || graph_scratch.enqueued_tags == NULL ||
+             graph_scratch.anchor_is_sq16 == NULL))
+        {
+            ws_ok = 0;
+        }
 
 #ifdef _OPENMP
 #pragma omp for schedule(guided, 16)
 #endif
         for (long i = 0; i < N_query; i++)
         {
+            if (!ws_ok)
+            {
+                continue;
+            }
             visited.epoch++;
             if (visited.epoch == 0)
             {
@@ -837,93 +862,31 @@ int knn_run_search(
         global_telem_two_hop_injected += thread_telem.two_hop_injected;
         global_telem_memo_hits += thread_telem.memo_hits;
 
-        if (visited.tags != NULL)
+        if (has_local_heap)
         {
-            free(visited.tags);
+            knn_heap_free(&local_heap);
         }
-
-        if (visited.rep_tags != NULL)
-        {
-            free(visited.rep_tags);
-        }
-
-        if (visited.rep_dists != NULL)
-        {
-            free(visited.rep_dists);
-        }
-
+        free(visited.tags);
+        free(visited.rep_tags);
+        free(visited.rep_dists);
         if (sq16_lru != NULL)
         {
-            if (sq16_lru->buffer_pool != NULL)
-            {
-                free(sq16_lru->buffer_pool);
-            }
+            free(sq16_lru->buffer_pool);
             free(sq16_lru);
         }
-
-        if (sq16_scratch != NULL)
-        {
-            free(sq16_scratch);
-        }
-
-        if (query_sq8 != NULL)
-        {
-            free(query_sq8);
-        }
-
-        if (query_sq16 != NULL)
-        {
-            free(query_sq16);
-        }
-
-        if (query_eq16 != NULL)
-        {
-            free(query_eq16);
-        }
-
-        if (query_eq16_adc != NULL)
-        {
-            free(query_eq16_adc);
-        }
-
-        if (query_rq8 != NULL)
-        {
-            free(query_rq8);
-        }
-
-        if (query_rq8_adc != NULL)
-        {
-            free(query_rq8_adc);
-        }
-
-        if (query_pq_lut != NULL)
-        {
-            free(query_pq_lut);
-        }
-
-        if (query_rabitq_rot != NULL)
-        {
-            free(query_rabitq_rot);
-        }
-
-        if (query_rabitq_lut_buf != NULL)
-        {
-            free(query_rabitq_lut_buf);
-        }
-
-        if (graph_scratch.pq != NULL)
-        {
-            free(graph_scratch.pq);
-        }
-        if (graph_scratch.enqueued_tags != NULL)
-        {
-            free(graph_scratch.enqueued_tags);
-        }
-        if (graph_scratch.anchor_is_sq16 != NULL)
-        {
-            free(graph_scratch.anchor_is_sq16);
-        }
-
+        free(sq16_scratch);
+        free(query_sq8);
+        free(query_sq16);
+        free(query_eq16);
+        free(query_eq16_adc);
+        free(query_rq8);
+        free(query_rq8_adc);
+        free(query_pq_lut);
+        free(query_rabitq_rot);
+        free(query_rabitq_lut_buf);
+        free(graph_scratch.pq);
+        free(graph_scratch.enqueued_tags);
+        free(graph_scratch.anchor_is_sq16);
         free(scores_buf);
         free(anchor_dists);
         free(cand_buffer);

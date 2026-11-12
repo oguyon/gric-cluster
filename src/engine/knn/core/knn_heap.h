@@ -26,6 +26,19 @@ int knn_heap_init(
     int         k);
 
 /**
+ * knn_heap_init_ex() - Allocate and initialize a bounded max-heap with precision option
+ * @heap:         Pointer to KnnMaxHeap structure to initialize.
+ * @k:            Capacity of the heap (number of nearest neighbors requested).
+ * @force_double: 1 to force double-precision binary heap storage even when k <= 64.
+ *
+ * Return: 0 on success, or -1 on allocation failure.
+ */
+int knn_heap_init_ex(
+    KnnMaxHeap *heap,
+    int         k,
+    int         force_double);
+
+/**
  * knn_heap_free() - Free heap resources and reset state
  * @heap: Pointer to KnnMaxHeap structure.
  *

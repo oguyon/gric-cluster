@@ -9,11 +9,13 @@
  */
 
 #include "knn_member_quant.h"
+#include "knn_pruning.h"
 #include "scalar_quant.h"
 #include "residual_quant.h"
 #include "product_quant.h"
 #include "rabit_quant.h"
 #include "eq16_quant.h"
+#include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -856,6 +858,7 @@ void knn_eval_members_eq16_blocks(
 
     double last_tau = -1.0;
     uint64_t cached_ssd_cutoff = UINT64_MAX;
+    float cached_adc_cutoff = FLT_MAX;
 
     int left_b = -1;
     int right_b = 0;
@@ -925,7 +928,14 @@ void knn_eval_members_eq16_blocks(
         if (current_tau != last_tau)
         {
             last_tau = current_tau;
-            cached_ssd_cutoff = compute_eq16_cutoff_thresh(current_tau, model, config);
+            if (config->use_eq16_adc && visited->query_eq16_adc != NULL)
+            {
+                cached_adc_cutoff = compute_eq16_adc_cutoff_sq(model, config, current_tau);
+            }
+            else
+            {
+                cached_ssd_cutoff = compute_eq16_cutoff_thresh(current_tau, model, config);
+            }
         }
 
         uint32_t pass_mask = 0;
@@ -938,14 +948,12 @@ void knn_eval_members_eq16_blocks(
             if (config->use_eq16_adc && visited->query_eq16_adc != NULL)
             {
                 pass_mask = eq16_fastscan_32x_adc(
-                    visited->query_eq16_adc, b_coords, frame_elem, (float)cached_ssd_cutoff
-                );
+                    visited->query_eq16_adc, b_coords, frame_elem, cached_adc_cutoff);
             }
             else if (visited->query_eq16 != NULL)
             {
                 pass_mask = eq16_fastscan_32x_i16(
-                    visited->query_eq16, b_coords, frame_elem, cached_ssd_cutoff
-                );
+                    visited->query_eq16, b_coords, frame_elem, cached_ssd_cutoff);
             }
 
             if (m_count < EQ16_FASTSCAN_BLOCK_SIZE)
@@ -969,69 +977,48 @@ void knn_eval_members_eq16_blocks(
                     {
                         const int16_t *cands[8];
                         const int16_t *p = cl_cands + (size_t)i * (size_t)frame_elem;
-                        cands[0] = p;
-                        cands[1] = p + frame_elem;
-                        cands[2] = p + 2 * frame_elem;
-                        cands[3] = p + 3 * frame_elem;
-                        cands[4] = p + 4 * frame_elem;
-                        cands[5] = p + 5 * frame_elem;
-                        cands[6] = p + 6 * frame_elem;
-                        cands[7] = p + 7 * frame_elem;
-
-                        float dsq[8];
-                        eq16_dist_asym_cutoff_batch_1x8(
-                            visited->query_eq16_adc, cands, frame_elem,
-                            (float)cached_ssd_cutoff, dsq
-                        );
                         for (int k = 0; k < 8; k++)
                         {
-                            if (dsq[k] <= (float)cached_ssd_cutoff)
+                            cands[k] = p + (size_t)k * (size_t)frame_elem;
+                        }
+                        float dsq[8];
+                        eq16_dist_asym_cutoff_batch_1x8(
+                            visited->query_eq16_adc, cands, frame_elem, cached_adc_cutoff, dsq);
+                        for (int k = 0; k < 8; k++)
+                        {
+                            if (dsq[k] <= cached_adc_cutoff)
                             {
                                 pass_mask |= (1U << (i + k));
                             }
                         }
-                    } // for (; i <= m_count - 8; i += 8)
+                    }
 
                     for (; i <= m_count - 4; i += 4)
                     {
                         const int16_t *cands[4];
                         const int16_t *p = cl_cands + (size_t)i * (size_t)frame_elem;
-                        cands[0] = p;
-                        cands[1] = p + frame_elem;
-                        cands[2] = p + 2 * frame_elem;
-                        cands[3] = p + 3 * frame_elem;
-
+                        for (int k = 0; k < 4; k++)
+                        {
+                            cands[k] = p + (size_t)k * (size_t)frame_elem;
+                        }
                         float dsq[4];
                         eq16_dist_asym_cutoff_batch_1x4(
-                            visited->query_eq16_adc, cands, frame_elem,
-                            (float)cached_ssd_cutoff, dsq
-                        );
-                        if (dsq[0] <= (float)cached_ssd_cutoff)
+                            visited->query_eq16_adc, cands, frame_elem, cached_adc_cutoff, dsq);
+                        for (int k = 0; k < 4; k++)
                         {
-                            pass_mask |= (1U << (i + 0));
+                            if (dsq[k] <= cached_adc_cutoff)
+                            {
+                                pass_mask |= (1U << (i + k));
+                            }
                         }
-                        if (dsq[1] <= (float)cached_ssd_cutoff)
-                        {
-                            pass_mask |= (1U << (i + 1));
-                        }
-                        if (dsq[2] <= (float)cached_ssd_cutoff)
-                        {
-                            pass_mask |= (1U << (i + 2));
-                        }
-                        if (dsq[3] <= (float)cached_ssd_cutoff)
-                        {
-                            pass_mask |= (1U << (i + 3));
-                        }
-                    } // for (; i <= m_count - 4; i += 4)
+                    }
 
                     for (; i < m_count; i++)
                     {
                         const int16_t *cand_eq16 = cl_cands + (size_t)i * (size_t)frame_elem;
                         float dist_sq = eq16_dist_asym_cutoff_f32(
-                            visited->query_eq16_adc, cand_eq16, frame_elem,
-                            (float)cached_ssd_cutoff
-                        );
-                        if (dist_sq <= (float)cached_ssd_cutoff)
+                            visited->query_eq16_adc, cand_eq16, frame_elem, cached_adc_cutoff);
+                        if (dist_sq <= cached_adc_cutoff)
                         {
                             pass_mask |= (1U << i);
                         }
@@ -1048,55 +1035,38 @@ void knn_eval_members_eq16_blocks(
                             cands[k] = model->eq16_dataset_buffer +
                                 (size_t)cid * (size_t)frame_elem;
                         }
-
                         float dsq[8];
                         eq16_dist_asym_cutoff_batch_1x8(
-                            visited->query_eq16_adc, cands, frame_elem,
-                            (float)cached_ssd_cutoff, dsq
-                        );
+                            visited->query_eq16_adc, cands, frame_elem, cached_adc_cutoff, dsq);
                         for (int k = 0; k < 8; k++)
                         {
-                            if (dsq[k] <= (float)cached_ssd_cutoff)
+                            if (dsq[k] <= cached_adc_cutoff)
                             {
                                 pass_mask |= (1U << (i + k));
                             }
                         }
-                    } // for (; i <= m_count - 8; i += 8)
+                    }
 
                     for (; i <= m_count - 4; i += 4)
                     {
                         const int16_t *cands[4];
-                        cands[0] = model->eq16_dataset_buffer +
-                            (size_t)cl->members[m_start + i + 0].frame_id * (size_t)frame_elem;
-                        cands[1] = model->eq16_dataset_buffer +
-                            (size_t)cl->members[m_start + i + 1].frame_id * (size_t)frame_elem;
-                        cands[2] = model->eq16_dataset_buffer +
-                            (size_t)cl->members[m_start + i + 2].frame_id * (size_t)frame_elem;
-                        cands[3] = model->eq16_dataset_buffer +
-                            (size_t)cl->members[m_start + i + 3].frame_id * (size_t)frame_elem;
-
+                        for (int k = 0; k < 4; k++)
+                        {
+                            long cid = (long)cl->members[m_start + i + k].frame_id;
+                            cands[k] = model->eq16_dataset_buffer +
+                                (size_t)cid * (size_t)frame_elem;
+                        }
                         float dsq[4];
                         eq16_dist_asym_cutoff_batch_1x4(
-                            visited->query_eq16_adc, cands, frame_elem,
-                            (float)cached_ssd_cutoff, dsq
-                        );
-                        if (dsq[0] <= (float)cached_ssd_cutoff)
+                            visited->query_eq16_adc, cands, frame_elem, cached_adc_cutoff, dsq);
+                        for (int k = 0; k < 4; k++)
                         {
-                            pass_mask |= (1U << (i + 0));
+                            if (dsq[k] <= cached_adc_cutoff)
+                            {
+                                pass_mask |= (1U << (i + k));
+                            }
                         }
-                        if (dsq[1] <= (float)cached_ssd_cutoff)
-                        {
-                            pass_mask |= (1U << (i + 1));
-                        }
-                        if (dsq[2] <= (float)cached_ssd_cutoff)
-                        {
-                            pass_mask |= (1U << (i + 2));
-                        }
-                        if (dsq[3] <= (float)cached_ssd_cutoff)
-                        {
-                            pass_mask |= (1U << (i + 3));
-                        }
-                    } // for (; i <= m_count - 4; i += 4)
+                    }
 
                     for (; i < m_count; i++)
                     {
@@ -1104,10 +1074,8 @@ void knn_eval_members_eq16_blocks(
                         const int16_t *cand_eq16 = model->eq16_dataset_buffer +
                             (size_t)cand_id * (size_t)frame_elem;
                         float dist_sq = eq16_dist_asym_cutoff_f32(
-                            visited->query_eq16_adc, cand_eq16, frame_elem,
-                            (float)cached_ssd_cutoff
-                        );
-                        if (dist_sq <= (float)cached_ssd_cutoff)
+                            visited->query_eq16_adc, cand_eq16, frame_elem, cached_adc_cutoff);
+                        if (dist_sq <= cached_adc_cutoff)
                         {
                             pass_mask |= (1U << i);
                         }

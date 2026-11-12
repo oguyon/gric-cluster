@@ -11,6 +11,7 @@
 
 #include "knn_pruning.h"
 #include "knn_engine_internal.h"
+#include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,24 +33,14 @@ int compare_cluster_scores(
 {
     const ClusterScore *ca = (const ClusterScore *)a;
     const ClusterScore *cb = (const ClusterScore *)b;
-
-    if (ca->lb < cb->lb)
+    if (ca->lb != cb->lb)
     {
-        return -1;
+        return (ca->lb < cb->lb) ? -1 : 1;
     }
-    if (ca->lb > cb->lb)
+    if (ca->dcc != cb->dcc)
     {
-        return 1;
+        return (ca->dcc < cb->dcc) ? -1 : 1;
     }
-    if (ca->dcc < cb->dcc)
-    {
-        return -1;
-    }
-    if (ca->dcc > cb->dcc)
-    {
-        return 1;
-    }
-
     return 0;
 }
 
@@ -314,17 +305,50 @@ uint64_t compute_eq16_cutoff_thresh(
                        2.0 * (double)model->eq16_params.err_radius;
     double raw_thresh = (cur_tau * (1.0 + eps) + err_slack) *
                         (2.0 * (double)model->eq16_params.inv_scale);
+    if (config->use_eq16_adc)
+    {
+        raw_thresh *= 1.00005;
+    }
     if (raw_thresh >= 4294967295.0)
     {
         return UINT64_MAX;
     }
 
-    if (config->use_eq16_adc)
-    {
-        raw_thresh *= 1.00005;
-    }
-
     return (raw_thresh > 0.0) ? (uint64_t)(raw_thresh * raw_thresh) : 0;
+}
+
+/**
+ * compute_eq16_adc_cutoff_sq() - Compute continuous float squared cutoff for EQ16 ADC.
+ * @model:       Active KnnModel.
+ * @config:      Active KnnConfig.
+ * @current_tau: Current search radius.
+ *
+ * Return: Continuous float squared cutoff threshold (clamped to FLT_MAX).
+ */
+float compute_eq16_adc_cutoff_sq(
+    const KnnModel  *model,
+    const KnnConfig *config,
+    double           current_tau)
+{
+    if (model == NULL || config == NULL || model->eq16_params.scale <= 0.0f)
+    {
+        return FLT_MAX;
+    }
+    if (config->rlim_cutoff > 0.0 && config->rlim_cutoff < current_tau)
+    {
+        current_tau = config->rlim_cutoff;
+    }
+    double eps = config->eq16_approx ? config->epsilon : 0.0;
+    double raw_thresh = (current_tau * (1.0 + eps) +
+                         (double)model->eq16_params.err_radius) *
+                        (2.0 * (double)model->eq16_params.inv_scale);
+    if (raw_thresh <= 0.0)
+    {
+        return 0.0f;
+    }
+    raw_thresh *= 1.00005;
+    double sq = raw_thresh * raw_thresh;
+    return (sq < (double)FLT_MAX) ? (float)sq : FLT_MAX;
 }
 
 /**
@@ -449,7 +473,7 @@ int is_member_pruned_by_rq8(
     if (model->frame_cluster_map != NULL && model->clusters != NULL)
     {
         int c = model->frame_cluster_map[cand_id];
-        if (c >= 0 && c < model->num_clusters)
+        if (c >= 0 && c < model->num_clusters && model->clusters[c].rq8_params.scale > 0.0f)
         {
             params = &model->clusters[c].rq8_params;
         }
@@ -458,9 +482,7 @@ int is_member_pruned_by_rq8(
     if (config->use_rq8_adc && query_rq8_adc != NULL)
     {
         float cutoff_f = compute_rq8_cutoff_thresh_adc_cluster(cur_tau, params, config);
-        return is_member_pruned_by_rq8_adc_cached(
-            query_rq8_adc, cand_id, cutoff_f, model, telem
-        );
+        return is_member_pruned_by_rq8_adc_cached(query_rq8_adc, cand_id, cutoff_f, model, telem);
     }
 
     if (query_rq8 == NULL)
@@ -524,29 +546,17 @@ int is_graph_pruned_by_sq16(
         return 0;
     }
 
-    if (config->rlim_cutoff > 0.0 && config->rlim_cutoff < cur_tau)
-    {
-        cur_tau = config->rlim_cutoff;
-    }
-
-    double eps = config->sq16_approx ? config->epsilon : 0.0;
-    double raw_thresh = (cur_tau * (1.0 + eps) +
-                        2.0 * (double)model->sq16_params.err_radius) *
-                        (double)model->sq16_params.inv_scale;
-    if (raw_thresh >= 4294967295.0)
+    uint64_t ssd_cutoff = compute_sq16_cutoff_thresh(cur_tau, model, config);
+    if (ssd_cutoff == UINT64_MAX)
     {
         return 0;
     }
-    uint64_t ssd_cutoff = (raw_thresh > 0.0) ? (uint64_t)(raw_thresh * raw_thresh) : 0;
 
     const int16_t *cand_sq16 = model->sq16_dataset_buffer +
                                (size_t)cand_id * (size_t)model->frame_elements;
     telem->sq16_evaluations++;
-    uint64_t ssd = sq16_dist_squared_cutoff_i16(
-        query_sq16, cand_sq16, model->frame_elements, ssd_cutoff
-    );
-
-    if (ssd > ssd_cutoff)
+    if (sq16_dist_squared_cutoff_i16(
+            query_sq16, cand_sq16, model->frame_elements, ssd_cutoff) > ssd_cutoff)
     {
         telem->sq16_graph_pruned++;
         return 1;
@@ -584,9 +594,16 @@ int is_member_pruned_by_eq16(
         return 0;
     }
 
+    if (config->use_eq16_adc && query_eq16_adc != NULL)
+    {
+        float cutoff_sq = compute_eq16_adc_cutoff_sq(model, config, cur_tau);
+        return is_member_pruned_by_eq16_adc_cached(
+            query_eq16_adc, cand_id, cutoff_sq, model, telem);
+    }
+
     uint64_t ssd_cutoff = compute_eq16_cutoff_thresh(cur_tau, model, config);
     return is_member_pruned_by_eq16_cached(
-        query_eq16, query_eq16_adc, cand_id, ssd_cutoff, model, telem);
+        query_eq16, NULL, cand_id, ssd_cutoff, model, telem);
 }
 
 /**
@@ -619,28 +636,22 @@ int is_graph_pruned_by_eq16(
         return 0;
     }
 
-    uint64_t ssd_cutoff = compute_eq16_cutoff_thresh(cur_tau, model, config);
-    if (ssd_cutoff == UINT64_MAX)
-    {
-        return 0;
-    }
-
-    size_t pos = (size_t)cand_id;
-    if (model->frame_to_cluster_pos != NULL)
-    {
-        pos = (size_t)model->frame_to_cluster_pos[cand_id];
-    }
-
+    size_t pos = (model->frame_to_cluster_pos != NULL)
+                 ? (size_t)model->frame_to_cluster_pos[cand_id]
+                 : (size_t)cand_id;
     const int16_t *cand_eq16 = model->eq16_dataset_buffer +
                                pos * (size_t)model->frame_elements;
-    telem->eq16_evaluations++;
 
     if (config->use_eq16_adc && query_eq16_adc != NULL)
     {
-        float cutoff_f = (float)ssd_cutoff;
+        float cutoff_f = compute_eq16_adc_cutoff_sq(model, config, cur_tau);
+        if (cutoff_f >= FLT_MAX)
+        {
+            return 0;
+        }
+        telem->eq16_evaluations++;
         float dist_sq = eq16_dist_asym_cutoff_f32(
-            query_eq16_adc, cand_eq16, model->frame_elements, cutoff_f
-        );
+            query_eq16_adc, cand_eq16, model->frame_elements, cutoff_f);
         if (dist_sq > cutoff_f)
         {
             telem->eq16_graph_pruned++;
@@ -649,16 +660,18 @@ int is_graph_pruned_by_eq16(
         return 0;
     }
 
-    if (query_eq16 != NULL)
+    uint64_t ssd_cutoff = compute_eq16_cutoff_thresh(cur_tau, model, config);
+    if (ssd_cutoff == UINT64_MAX || query_eq16 == NULL)
     {
-        uint64_t ssd = eq16_dist_squared_cutoff_i16(
-            query_eq16, cand_eq16, model->frame_elements, ssd_cutoff
-        );
-        if (ssd > ssd_cutoff)
-        {
-            telem->eq16_graph_pruned++;
-            return 1;
-        }
+        return 0;
+    }
+
+    telem->eq16_evaluations++;
+    if (eq16_dist_squared_cutoff_i16(
+            query_eq16, cand_eq16, model->frame_elements, ssd_cutoff) > ssd_cutoff)
+    {
+        telem->eq16_graph_pruned++;
+        return 1;
     }
 
     return 0;
@@ -743,44 +756,8 @@ int is_candidate_angular_pruned(
         return 0;
     }
 
-    double cos_th_i = (d0 * d0 + ri * ri - di * di) / (2.0 * d0 * ri);
-    if (cos_th_i > 1.0)
-    {
-        cos_th_i = 1.0;
-    }
-    else if (cos_th_i < -1.0)
-    {
-        cos_th_i = -1.0;
-    }
-
-    double cos_phi = (ri * ri + rj * rj - d_A_ij * d_A_ij) / (2.0 * ri * rj);
-    if (cos_phi > 1.0)
-    {
-        cos_phi = 1.0;
-    }
-    else if (cos_phi < -1.0)
-    {
-        cos_phi = -1.0;
-    }
-
-    double sin_th_i = sqrt(fmax(0.0, 1.0 - cos_th_i * cos_th_i));
-    double sin_phi = sqrt(fmax(0.0, 1.0 - cos_phi * cos_phi));
-
-    double cos_th_j_max = cos_th_i * cos_phi + sin_th_i * sin_phi;
-    if (cos_th_j_max > 1.0)
-    {
-        cos_th_j_max = 1.0;
-    }
-
-    double lb2 = d0 * d0 + rj * rj - 2.0 * d0 * rj * cos_th_j_max;
     double tau_target = (rlim > 0.0 && rlim < tau_eff) ? rlim : tau_eff;
-
-    if (lb2 >= tau_target * tau_target)
-    {
-        return 1;
-    }
-
-    return 0;
+    return compute_angular_lower_bound_sq(d0, ri, rj, di, d_A_ij) >= tau_target * tau_target;
 }
 
 /**
@@ -962,14 +939,21 @@ void knn_heap_push_locked(
     if (bucket_locks != NULL)
     {
         omp_set_lock(&bucket_locks[owner_id & KNN_BUCKET_LOCK_MASK]);
-        knn_heap_push(heap, (int)frame_id, dist);
+        if ((heap->count < heap->k || dist < knn_heap_peek_max_dist(heap)) &&
+            !knn_heap_contains(heap, (int)frame_id))
+        {
+            knn_heap_push(heap, (int)frame_id, dist);
+        }
         omp_unset_lock(&bucket_locks[owner_id & KNN_BUCKET_LOCK_MASK]);
         return;
     }
 #else
     (void)owner_id;
 #endif
-    knn_heap_push(heap, (int)frame_id, dist);
+    if (heap->count < heap->k || dist < knn_heap_peek_max_dist(heap))
+    {
+        knn_heap_push(heap, (int)frame_id, dist);
+    }
 }
 
 /**
@@ -1039,7 +1023,14 @@ void record_neighbor_and_reciprocal(
         return;
     }
 
-    if (heap->count < heap->k || (float)dist < heap->tau)
+    if (all_heaps == NULL || heap != &all_heaps[query_id])
+    {
+        if (heap->count < heap->k || dist < knn_heap_peek_max_dist(heap))
+        {
+            knn_heap_push(heap, (int)cand_id, dist);
+        }
+    }
+    else
     {
         knn_heap_push_locked(heap, cand_id, dist, query_id
 #ifdef _OPENMP
@@ -1052,14 +1043,24 @@ void record_neighbor_and_reciprocal(
         cand_id < model->total_dataset_frames && all_heaps != NULL)
     {
         KnnMaxHeap *target_heap = &all_heaps[cand_id];
-        if (target_heap->count < target_heap->k || dist < knn_heap_peek_max_dist(target_heap))
-        {
-            knn_heap_push_locked(target_heap, query_id, dist, cand_id
 #ifdef _OPENMP
-                                 , bucket_locks
-#endif
-                                );
+        if (bucket_locks != NULL)
+        {
+            omp_set_lock(&bucket_locks[cand_id & KNN_BUCKET_LOCK_MASK]);
         }
+#endif
+        if ((target_heap->count < target_heap->k ||
+             dist < knn_heap_peek_max_dist(target_heap)) &&
+            !knn_heap_contains(target_heap, (int)query_id))
+        {
+            knn_heap_push(target_heap, (int)query_id, dist);
+        }
+#ifdef _OPENMP
+        if (bucket_locks != NULL)
+        {
+            omp_unset_lock(&bucket_locks[cand_id & KNN_BUCKET_LOCK_MASK]);
+        }
+#endif
     } // if (config->use_reciprocal ...)
 }
 
@@ -1162,28 +1163,23 @@ double knn_compute_anchor_distance(
         if (config->use_eq16_adc && visited->query_eq16_adc != NULL)
         {
             float dist_sq = eq16_dist_asym_cutoff_f32(
-                visited->query_eq16_adc, anchor_eq16, frame_elem, 1e30f
-            );
+                visited->query_eq16_adc, anchor_eq16, frame_elem, 1e30f);
             *anchor_is_sq16 = 1;
             return sqrt((double)dist_sq) * ((double)model->eq16_params.scale * 0.5);
         }
         else if (visited->query_eq16 != NULL)
         {
-            uint64_t ssd = eq16_dist_squared_i16(
-                visited->query_eq16, anchor_eq16, frame_elem
-            );
+            uint64_t ssd = eq16_dist_squared_i16(visited->query_eq16, anchor_eq16, frame_elem);
             *anchor_is_sq16 = 1;
             return sqrt((double)ssd) * ((double)model->eq16_params.scale * 0.5);
         }
     }
     else if (config->use_sq16 && model->anchor_sq16_buffer != NULL && visited->query_sq16 != NULL)
     {
-        const int16_t *anchor_sq16 = model->anchor_sq16_buffer +
-                                     (size_t)c * (size_t)frame_elem;
+        const int16_t *anchor_sq16 = model->anchor_sq16_buffer + (size_t)c * (size_t)frame_elem;
         telem->sq16_evaluations++;
         uint64_t ssd = sq16_dist_squared_cutoff_i16(
-            visited->query_sq16, anchor_sq16, frame_elem, UINT64_MAX
-        );
+            visited->query_sq16, anchor_sq16, frame_elem, UINT64_MAX);
         *anchor_is_sq16 = 1;
         return sqrt((double)ssd) * (double)model->sq16_params.scale;
     }
@@ -1191,8 +1187,7 @@ double knn_compute_anchor_distance(
     *anchor_is_sq16 = 0;
     if (config->use_sq8 && model->anchor_sq8_buffer != NULL && visited->query_sq8 != NULL)
     {
-        const uint8_t *anchor_sq8 = model->anchor_sq8_buffer +
-                                    (size_t)c * (size_t)frame_elem;
+        const uint8_t *anchor_sq8 = model->anchor_sq8_buffer + (size_t)c * (size_t)frame_elem;
         telem->sq8_evaluations++;
         uint64_t ssd = sq8_dist_squared_u8(visited->query_sq8, anchor_sq8, frame_elem);
         return sqrt((double)ssd) * (double)model->sq8_params.scale;
@@ -1201,7 +1196,5 @@ double knn_compute_anchor_distance(
     const void *anchor_data = (model->anchor_ptrs != NULL) ?
                               model->anchor_ptrs[c] : model->clusters[c].anchor_data;
     telem->framedist_calls++;
-    return compute_euclidean_distance(
-        query_data, anchor_data, frame_elem, model->is_double
-    );
+    return compute_euclidean_distance(query_data, anchor_data, frame_elem, model->is_double);
 }

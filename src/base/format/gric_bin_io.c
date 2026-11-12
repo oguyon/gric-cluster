@@ -32,6 +32,10 @@ int gric_bin_write_header(
     local_hdr.endian = GRIC_BIN_ENDIAN_LITTLE;
 
     size_t comment_len = (comment != NULL) ? strlen(comment) : 0;
+    if (comment_len > 255)
+    {
+        comment_len = 255;
+    }
     size_t padded_comment_len = (comment_len > 0) ? ((comment_len + 7) & ~((size_t)7)) : 0;
     local_hdr.header_bytes = (uint16_t)(GRIC_BIN_HEADER_DEFAULT_SIZE + padded_comment_len);
 
@@ -46,8 +50,7 @@ int gric_bin_write_header(
         memset(pad_buf, 0, sizeof(pad_buf));
         if (comment_len > 0)
         {
-            size_t copy_len = (comment_len < sizeof(pad_buf)) ? comment_len : sizeof(pad_buf);
-            memcpy(pad_buf, comment, copy_len);
+            memcpy(pad_buf, comment, comment_len);
         }
         if (fwrite(pad_buf, 1, padded_comment_len, fp) != padded_comment_len)
         {
@@ -86,7 +89,9 @@ int gric_bin_read_header(
         return -1;
     }
 
-    if (memcmp(hdr->magic, GRIC_BIN_MAGIC, 4) != 0)
+    if (memcmp(hdr->magic, GRIC_BIN_MAGIC, 4) != 0 ||
+        hdr->ndim < 1 || hdr->ndim > 4 ||
+        hdr->header_bytes < GRIC_BIN_HEADER_DEFAULT_SIZE)
     {
         return -1;
     }

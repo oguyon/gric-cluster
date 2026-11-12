@@ -14,6 +14,7 @@
 #include "framedistance.h"
 #include "residual_quant.h"
 #include "scalar_quant.h"
+#include <float.h>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -203,12 +204,51 @@ static inline int is_member_pruned_by_sq16_cached(
 }
 
 /**
+ * is_member_pruned_by_eq16_adc_cached() - Evaluate EQ16 ADC using float squared cutoff.
+ * @query_eq16_adc: Pointer to normalized query float vector [dim].
+ * @cand_id:        Index of candidate dataset frame.
+ * @cutoff_sq:      Precomputed continuous float squared cutoff threshold.
+ * @model:          Active KnnModel.
+ * @telem:          Active KnnTelemetry.
+ *
+ * Return: 1 if pruned, 0 if candidate must be evaluated in full precision.
+ */
+static inline int is_member_pruned_by_eq16_adc_cached(
+    const float    *query_eq16_adc,
+    long            cand_id,
+    float           cutoff_sq,
+    const KnnModel *model,
+    KnnTelemetry   *telem)
+{
+    if (cutoff_sq >= FLT_MAX || query_eq16_adc == NULL || model->eq16_dataset_buffer == NULL)
+    {
+        return 0;
+    }
+
+    size_t pos = (model->frame_to_cluster_pos != NULL)
+                 ? (size_t)model->frame_to_cluster_pos[cand_id]
+                 : (size_t)cand_id;
+    const int16_t *cand_eq16 = model->eq16_dataset_buffer +
+                               pos * (size_t)model->frame_elements;
+    telem->eq16_evaluations++;
+    float dist_sq = eq16_dist_asym_cutoff_f32(
+        query_eq16_adc, cand_eq16, model->frame_elements, cutoff_sq);
+    if (dist_sq > cutoff_sq)
+    {
+        telem->eq16_members_pruned++;
+        return 1;
+    }
+    return 0;
+}
+
+/**
  * is_member_pruned_by_eq16_cached() - Evaluate EQ16 using precomputed SSD cutoff.
- * @query_eq16:  Pointer to quantized query vector [dim].
- * @cand_id:     Index of candidate dataset frame.
- * @ssd_cutoff:  Precomputed SSD cutoff threshold.
- * @model:       Active KnnModel.
- * @telem:       Active KnnTelemetry.
+ * @query_eq16:     Pointer to quantized query vector [dim].
+ * @query_eq16_adc: Pointer to normalized query vector [dim] (or NULL).
+ * @cand_id:        Index of candidate dataset frame.
+ * @ssd_cutoff:     Precomputed SSD cutoff threshold.
+ * @model:          Active KnnModel.
+ * @telem:          Active KnnTelemetry.
  *
  * Return: 1 if pruned, 0 if candidate must be evaluated in full precision.
  */
@@ -225,29 +265,10 @@ static inline int is_member_pruned_by_eq16_cached(
         return 0;
     }
 
-    size_t pos = (size_t)cand_id;
-    if (model->frame_to_cluster_pos != NULL)
-    {
-        pos = (size_t)model->frame_to_cluster_pos[cand_id];
-    }
-
     if (query_eq16_adc != NULL)
     {
-        const int16_t *cand_eq16 = model->eq16_dataset_buffer +
-                                   pos * (size_t)model->frame_elements;
-        telem->eq16_evaluations++;
-        float cutoff_f = (float)ssd_cutoff;
-        float dist_sq = eq16_dist_asym_cutoff_f32(
-            query_eq16_adc, cand_eq16, model->frame_elements, cutoff_f
-        );
-
-        if (dist_sq > cutoff_f)
-        {
-            telem->eq16_members_pruned++;
-            return 1;
-        }
-
-        return 0;
+        return is_member_pruned_by_eq16_adc_cached(
+            query_eq16_adc, cand_id, (float)ssd_cutoff, model, telem);
     }
 
     if (query_eq16 == NULL)
@@ -255,6 +276,9 @@ static inline int is_member_pruned_by_eq16_cached(
         return 0;
     }
 
+    size_t pos = (model->frame_to_cluster_pos != NULL)
+                 ? (size_t)model->frame_to_cluster_pos[cand_id]
+                 : (size_t)cand_id;
     const int16_t *cand_eq16 = model->eq16_dataset_buffer +
                                pos * (size_t)model->frame_elements;
     telem->eq16_evaluations++;
@@ -462,6 +486,19 @@ uint64_t compute_eq16_cutoff_thresh(
     double           cur_tau,
     const KnnModel  *model,
     const KnnConfig *config);
+
+/**
+ * compute_eq16_adc_cutoff_sq() - Compute continuous float squared cutoff for EQ16 ADC.
+ * @model:       Active KnnModel containing EQ16 scale factors.
+ * @config:      Active KnnConfig.
+ * @current_tau: Current search horizon distance.
+ *
+ * Return: Continuous float squared cutoff threshold (clamped to FLT_MAX).
+ */
+float compute_eq16_adc_cutoff_sq(
+    const KnnModel  *model,
+    const KnnConfig *config,
+    double           current_tau);
 
 /**
  * compute_rq8_cutoff_thresh() - Compute integer distance cutoff threshold for RQ8.

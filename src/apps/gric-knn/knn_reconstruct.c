@@ -12,11 +12,13 @@
 #include "knn_reader.h"
 #include "cli_colors.h"
 #include "gric_bin_io.h"
+#include "gric_omp.h"
 #include "gric_simd.h"
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
 #endif
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -95,6 +97,65 @@ static float knn_calc_dist_sq_avx512(
     return dist_sq;
 }
 #endif // GRIC_HAVE_AVX512_TARGET
+
+#if GRIC_HAVE_AVX2_TARGET
+/**
+ * knn_accum_weighted_frame_avx2() - Accumulate weighted neighbor frame using AVX2.
+ */
+GRIC_TARGET_AVX2
+static void knn_accum_weighted_frame_avx2(
+    float       *restrict out_d,
+    const float *restrict neighbor_b,
+    float                 w,
+    uint64_t              b_dim)
+{
+    uint64_t d = 0;
+    __m256 vw = _mm256_set1_ps(w);
+    for (; d + 7 < b_dim; d += 8)
+    {
+        __m256 vnb = _mm256_loadu_ps(neighbor_b + d);
+        __m256 vout = _mm256_loadu_ps(out_d + d);
+        vout = _mm256_fmadd_ps(vw, vnb, vout);
+        _mm256_storeu_ps(out_d + d, vout);
+    }
+    for (; d < b_dim; d++)
+    {
+        out_d[d] += w * neighbor_b[d];
+    }
+}
+
+/**
+ * knn_calc_dist_sq_avx2() - Compute squared distance between frames using AVX2.
+ */
+GRIC_TARGET_AVX2
+static float knn_calc_dist_sq_avx2(
+    const float *restrict out_d,
+    const float *restrict neighbor_b,
+    uint64_t              b_dim)
+{
+    uint64_t d = 0;
+    __m256 vsum = _mm256_setzero_ps();
+    for (; d + 7 < b_dim; d += 8)
+    {
+        __m256 vnb = _mm256_loadu_ps(neighbor_b + d);
+        __m256 vout = _mm256_loadu_ps(out_d + d);
+        __m256 diff = _mm256_sub_ps(vnb, vout);
+        vsum = _mm256_fmadd_ps(diff, diff, vsum);
+    }
+    __m128 vlow = _mm256_castps256_ps128(vsum);
+    __m128 vhigh = _mm256_extractf128_ps(vsum, 1);
+    __m128 vsum128 = _mm_add_ps(vlow, vhigh);
+    vsum128 = _mm_hadd_ps(vsum128, vsum128);
+    vsum128 = _mm_hadd_ps(vsum128, vsum128);
+    float dist_sq = _mm_cvtss_f32(vsum128);
+    for (; d < b_dim; d++)
+    {
+        float diff = neighbor_b[d] - out_d[d];
+        dist_sq += diff * diff;
+    }
+    return dist_sq;
+}
+#endif // GRIC_HAVE_AVX2_TARGET
 
 /**
  * print_usage() - Print command-line usage synopsis for knn_reconstruct.
@@ -228,12 +289,23 @@ static int recon_load_knn_results(
 
     uint64_t N = hdr_idx.dims[0];
     uint64_t k = hdr_idx.dims[1];
+    if (N == 0 || k == 0 ||
+        hdr_dist.dims[0] != N || hdr_dist.dims[1] != k ||
+        N > SIZE_MAX / k || (size_t)(N * k) > SIZE_MAX / sizeof(float))
+    {
+        fprintf(stderr, "Error: mismatched or invalid k-NN dimensions (%llu x %llu)\n",
+                (unsigned long long)N, (unsigned long long)k);
+        fclose(fp_idx);
+        fclose(fp_dist);
+        return -1;
+    }
 
     fseek(fp_idx, (long)hdr_idx.header_bytes, SEEK_SET);
     fseek(fp_dist, (long)hdr_dist.header_bytes, SEEK_SET);
 
-    uint32_t *indices = (uint32_t *)malloc((size_t)(N * k * sizeof(uint32_t)));
-    float *distances = (float *)malloc((size_t)(N * k * sizeof(float)));
+    size_t total = (size_t)(N * k);
+    uint32_t *indices = (uint32_t *)malloc(total * sizeof(uint32_t));
+    float *distances = (float *)malloc(total * sizeof(float));
 
     if (indices == NULL || distances == NULL)
     {
@@ -245,7 +317,6 @@ static int recon_load_knn_results(
         return -1;
     }
 
-    size_t total = (size_t)(N * k);
     if (fread(indices, sizeof(uint32_t), total, fp_idx) != total ||
         fread(distances, sizeof(float), total, fp_dist) != total)
     {
@@ -283,7 +354,8 @@ static int recon_load_dataset_b(
     uint64_t   *out_b_dim)
 {
     long b_n = 0, b_w = 0, b_h = 0;
-    if (knn_reader_inspect(data_b_path, &b_n, &b_w, &b_h) != 0)
+    if (knn_reader_inspect(data_b_path, &b_n, &b_w, &b_h) != 0 ||
+        b_n <= 0 || b_w <= 0 || b_h <= 0)
     {
         fprintf(stderr, "Error: failed to inspect %s\n", data_b_path);
         return -1;
@@ -325,70 +397,91 @@ static int recon_load_dataset_b(
 
 /**
  * recon_compute_weights() - Compute neighbor weights (exact, uniform, or IDW).
+ * @idx:     Array of k neighbor indices.
  * @dist:    Array of k distances.
  * @k:       Neighbor count.
+ * @b_n:     Total reference frames in dataset B.
  * @use_idw: Flag to enable inverse distance weighting.
  * @alpha:   IDW exponent.
  * @weights: Output array of k normalized weights.
+ *
+ * Return: Number of valid neighbors found.
  */
-static void recon_compute_weights(
-    const float *dist,
-    uint64_t     k,
-    int          use_idw,
-    float        alpha,
-    float       *weights)
+static uint64_t recon_compute_weights(
+    const uint32_t *restrict idx,
+    const float    *restrict dist,
+    uint64_t                 k,
+    uint32_t                 b_n,
+    int                      use_idw,
+    float                    alpha,
+    float          *restrict weights)
 {
     int exact_match = -1;
+    uint64_t valid_count = 0;
     for (uint64_t jj = 0; jj < k; jj++)
     {
-        if (dist[jj] < 1e-9f)
+        weights[jj] = 0.0f;
+        if (idx[jj] >= b_n || dist[jj] < 0.0f || !isfinite(dist[jj]))
+        {
+            continue;
+        }
+        valid_count++;
+        if (dist[jj] <= 1e-12f && exact_match < 0)
         {
             exact_match = (int)jj;
-            break;
         }
+    }
+
+    if (valid_count == 0)
+    {
+        return 0;
     }
 
     if (exact_match >= 0)
     {
-        for (uint64_t jj = 0; jj < k; jj++)
-        {
-            weights[jj] = 0.0f;
-        }
         weights[exact_match] = 1.0f;
-        return;
+        return 1;
     }
 
     if (!use_idw)
     {
-        float inv_k = 1.0f / (float)k;
+        float inv_v = 1.0f / (float)valid_count;
         for (uint64_t jj = 0; jj < k; jj++)
         {
-            weights[jj] = inv_k;
+            if (idx[jj] < b_n && dist[jj] >= 0.0f && isfinite(dist[jj]))
+            {
+                weights[jj] = inv_v;
+            }
         }
-        return;
+        return valid_count;
     }
 
     float sum_w = 0.0f;
     for (uint64_t jj = 0; jj < k; jj++)
     {
+        if (idx[jj] >= b_n || dist[jj] < 0.0f || !isfinite(dist[jj]))
+        {
+            continue;
+        }
         float dd = fmaxf(dist[jj], 1e-7f);
-        weights[jj] = powf(1.0f / dd, alpha);
-        sum_w += weights[jj];
+        float w = (alpha == 1.0f) ? (1.0f / dd) :
+                  (alpha == 2.0f) ? (1.0f / (dd * dd)) : powf(1.0f / dd, alpha);
+        weights[jj] = w;
+        sum_w += w;
     }
-    for (uint64_t jj = 0; jj < k; jj++)
+    if (sum_w > 0.0f)
     {
-        weights[jj] /= sum_w;
+        float inv_sum = 1.0f / sum_w;
+        for (uint64_t jj = 0; jj < k; jj++)
+        {
+            weights[jj] *= inv_sum;
+        }
     }
+    return valid_count;
 }
 
 /**
  * recon_accumulate_frame() - Accumulate weighted neighbor frames into target output.
- * @out_d:      Destination output frame buffer.
- * @data_b:     Dataset B resident frame buffer.
- * @idx:        Array of k neighbor indices.
- * @weights:    Array of k normalized weights.
- * @k:          Neighbor count.
- * @b_dim:      Dimension of each frame.
  */
 static void recon_accumulate_frame(
     float          *restrict out_d,
@@ -396,33 +489,35 @@ static void recon_accumulate_frame(
     const uint32_t *restrict idx,
     const float    *restrict weights,
     uint64_t                 k,
-    uint64_t                 b_dim)
+    uint32_t                 b_n,
+    uint64_t                 b_dim,
+    GricSimdLevel            simd_level)
 {
     for (uint64_t jj = 0; jj < k; jj++)
     {
         uint32_t neighbor_idx = idx[jj];
         float ww = weights[jj];
-        const float *restrict neighbor_b = data_b + neighbor_idx * b_dim;
+        if (ww <= 0.0f || neighbor_idx >= b_n)
+        {
+            continue;
+        }
+        const float *restrict neighbor_b = data_b + (size_t)neighbor_idx * (size_t)b_dim;
 
 #if GRIC_HAVE_AVX512_TARGET
-        if (gric_get_simd_level() >= GRIC_SIMD_AVX512)
+        if (simd_level >= GRIC_SIMD_AVX512)
         {
             knn_accum_weighted_frame_avx512(out_d, neighbor_b, ww, b_dim);
             continue;
         }
 #endif
-        uint64_t dd = 0;
-#ifdef __AVX2__
-        __m256 vw = _mm256_set1_ps(ww);
-        for (; dd + 7 < b_dim; dd += 8)
+#if GRIC_HAVE_AVX2_TARGET
+        if (simd_level >= GRIC_SIMD_AVX2)
         {
-            __m256 vnb = _mm256_loadu_ps(neighbor_b + dd);
-            __m256 vout = _mm256_loadu_ps(out_d + dd);
-            vout = _mm256_fmadd_ps(vw, vnb, vout);
-            _mm256_storeu_ps(out_d + dd, vout);
+            knn_accum_weighted_frame_avx2(out_d, neighbor_b, ww, b_dim);
+            continue;
         }
 #endif
-        for (; dd < b_dim; dd++)
+        for (uint64_t dd = 0; dd < b_dim; dd++)
         {
             out_d[dd] += ww * neighbor_b[dd];
         }
@@ -431,14 +526,6 @@ static void recon_accumulate_frame(
 
 /**
  * recon_compute_variance() - Compute weighted reconstruction variance for a frame.
- * @out_d:   Reconstructed frame buffer.
- * @data_b:  Dataset B resident frame buffer.
- * @idx:     Array of k neighbor indices.
- * @weights: Array of k normalized weights.
- * @k:       Neighbor count.
- * @b_dim:   Dimension of each frame.
- *
- * Return: Weighted variance sum of squared differences.
  */
 static float recon_compute_variance(
     const float    *restrict out_d,
@@ -446,42 +533,39 @@ static float recon_compute_variance(
     const uint32_t *restrict idx,
     const float    *restrict weights,
     uint64_t                 k,
-    uint64_t                 b_dim)
+    uint32_t                 b_n,
+    uint64_t                 b_dim,
+    GricSimdLevel            simd_level)
 {
     float variance = 0.0f;
     for (uint64_t jj = 0; jj < k; jj++)
     {
         uint32_t neighbor_idx = idx[jj];
         float ww = weights[jj];
-        const float *restrict neighbor_b = data_b + neighbor_idx * b_dim;
+        if (ww <= 0.0f || neighbor_idx >= b_n)
+        {
+            continue;
+        }
+        const float *restrict neighbor_b = data_b + (size_t)neighbor_idx * (size_t)b_dim;
 
         float dist_sq = 0.0f;
 #if GRIC_HAVE_AVX512_TARGET
-        if (gric_get_simd_level() >= GRIC_SIMD_AVX512)
+        if (simd_level >= GRIC_SIMD_AVX512)
         {
             dist_sq = knn_calc_dist_sq_avx512(out_d, neighbor_b, b_dim);
             variance += ww * dist_sq;
             continue;
         }
 #endif
-        uint64_t dd = 0;
-#ifdef __AVX2__
-        __m256 vsum = _mm256_setzero_ps();
-        for (; dd + 7 < b_dim; dd += 8)
+#if GRIC_HAVE_AVX2_TARGET
+        if (simd_level >= GRIC_SIMD_AVX2)
         {
-            __m256 vnb = _mm256_loadu_ps(neighbor_b + dd);
-            __m256 vout = _mm256_loadu_ps(out_d + dd);
-            __m256 diff = _mm256_sub_ps(vnb, vout);
-            vsum = _mm256_fmadd_ps(diff, diff, vsum);
+            dist_sq = knn_calc_dist_sq_avx2(out_d, neighbor_b, b_dim);
+            variance += ww * dist_sq;
+            continue;
         }
-        __m128 vlow = _mm256_castps256_ps128(vsum);
-        __m128 vhigh = _mm256_extractf128_ps(vsum, 1);
-        __m128 vsum128 = _mm_add_ps(vlow, vhigh);
-        vsum128 = _mm_hadd_ps(vsum128, vsum128);
-        vsum128 = _mm_hadd_ps(vsum128, vsum128);
-        dist_sq = _mm_cvtss_f32(vsum128);
 #endif
-        for (; dd < b_dim; dd++)
+        for (uint64_t dd = 0; dd < b_dim; dd++)
         {
             float diff = neighbor_b[dd] - out_d[dd];
             dist_sq += diff * diff;
@@ -528,11 +612,14 @@ static int recon_save_outputs(
     hdr_out.num_elements = n_queries * b_dim;
     hdr_out.data_bytes = hdr_out.num_elements * sizeof(float);
 
-    if (gric_bin_write_header(fp_out, &hdr_out, "knn_reconstruct output D") != 0)
+    size_t out_elems = (size_t)(n_queries * b_dim);
+    if (gric_bin_write_header(fp_out, &hdr_out, "knn_reconstruct output D") != 0 ||
+        fwrite(d_out, sizeof(float), out_elems, fp_out) != out_elems)
     {
-        fprintf(stderr, "Error writing header to %s\n", out_path);
+        fprintf(stderr, "Error writing output to %s\n", out_path);
+        fclose(fp_out);
+        return -1;
     }
-    fwrite(d_out, sizeof(float), (size_t)(n_queries * b_dim), fp_out);
     fclose(fp_out);
 
     FILE *fp_qual = fopen(qual_path, "wb");
@@ -553,11 +640,14 @@ static int recon_save_outputs(
     hdr_qual.num_elements = n_queries * 2;
     hdr_qual.data_bytes = hdr_qual.num_elements * sizeof(float);
 
-    if (gric_bin_write_header(fp_qual, &hdr_qual, "knn_reconstruct output quality") != 0)
+    size_t qual_elems = (size_t)(n_queries * 2);
+    if (gric_bin_write_header(fp_qual, &hdr_qual, "knn_reconstruct output quality") != 0 ||
+        fwrite(qual, sizeof(float), qual_elems, fp_qual) != qual_elems)
     {
-        fprintf(stderr, "Error writing header to %s\n", qual_path);
+        fprintf(stderr, "Error writing quality output to %s\n", qual_path);
+        fclose(fp_qual);
+        return -1;
     }
-    fwrite(qual, sizeof(float), (size_t)(n_queries * 2), fp_qual);
     fclose(fp_qual);
 
     return 0;
@@ -632,14 +722,12 @@ static int recon_run_pipeline(
 
     float *d_out = (float *)calloc((size_t)N * (size_t)b_dim, sizeof(float));
     float *qual = (float *)calloc((size_t)N * 2, sizeof(float));
-    float *weights = (float *)malloc((size_t)k * sizeof(float));
 
-    if (d_out == NULL || qual == NULL || weights == NULL)
+    if (d_out == NULL || qual == NULL)
     {
-        fprintf(stderr, "Error: out of memory for D/qual/weights\n");
+        fprintf(stderr, "Error: out of memory for D/qual\n");
         free(d_out);
         free(qual);
-        free(weights);
         free(indices);
         free(distances);
         free(data_b);
@@ -648,39 +736,71 @@ static int recon_run_pipeline(
 
     double total_kth_dist = 0.0;
     double total_variance = 0.0;
+    GricSimdLevel simd_level = gric_get_simd_level();
+    uint32_t b_n_u32 = (uint32_t)b_n;
+    int alloc_failed = 0;
 
-    for (uint64_t ii = 0; ii < N; ii++)
+    #pragma omp parallel reduction(+:total_kth_dist, total_variance) \
+        if((long)(N * k * b_dim) >= GRIC_OMP_MIN_WORK)
     {
-        uint32_t *restrict idx = indices + ii * k;
-        float *restrict dist = distances + ii * k;
+        float weights_stack[64];
+        float *weights = (k <= 64) ? weights_stack : (float *)malloc((size_t)k * sizeof(float));
+        if (weights == NULL)
+        {
+            __atomic_store_n(&alloc_failed, 1, __ATOMIC_RELAXED);
+        }
+        else
+        {
+            #pragma omp for schedule(static)
+            for (uint64_t ii = 0; ii < N; ii++)
+            {
+                const uint32_t *restrict idx = indices + (size_t)ii * (size_t)k;
+                const float *restrict dist = distances + (size_t)ii * (size_t)k;
+                float *restrict out_frame = d_out + (size_t)ii * (size_t)b_dim;
 
-        recon_compute_weights(dist, k, cfg->use_idw, cfg->alpha, weights);
-        recon_accumulate_frame(d_out + ii * b_dim, data_b, idx, weights, k, b_dim);
-        float variance = recon_compute_variance(d_out + ii * b_dim, data_b, idx,
-                                                weights, k, b_dim);
+                uint64_t n_valid = recon_compute_weights(
+                    idx, dist, k, b_n_u32, cfg->use_idw, cfg->alpha, weights);
+                float variance = 0.0f;
+                if (n_valid > 0)
+                {
+                    recon_accumulate_frame(out_frame, data_b, idx, weights, k,
+                                           b_n_u32, b_dim, simd_level);
+                    variance = recon_compute_variance(out_frame, data_b, idx, weights, k,
+                                                      b_n_u32, b_dim, simd_level);
+                }
 
-        qual[ii * 2 + 0] = dist[k - 1];
-        qual[ii * 2 + 1] = variance;
+                float kth_d = (dist[k - 1] >= 0.0f && isfinite(dist[k - 1])) ? dist[k - 1] : 0.0f;
+                qual[ii * 2 + 0] = kth_d;
+                qual[ii * 2 + 1] = variance;
 
-        total_kth_dist += (double)dist[k - 1];
-        total_variance += (double)variance;
+                total_kth_dist += (double)kth_d;
+                total_variance += (double)variance;
+            }
+            if (weights != weights_stack)
+            {
+                free(weights);
+            }
+        }
     }
 
-    int save_rc = recon_save_outputs(cfg->out_path, cfg->qual_path, d_out, qual, N, b_dim);
+    int save_rc = alloc_failed ? -1 :
+                  recon_save_outputs(cfg->out_path, cfg->qual_path, d_out, qual, N, b_dim);
 
     struct timespec t_end;
     clock_gettime(CLOCK_MONOTONIC, &t_end);
     double wall_time = (t_end.tv_sec - t_start.tv_sec) +
                        (t_end.tv_nsec - t_start.tv_nsec) / 1e9;
 
-    recon_print_summary(cfg, N, k, b_dim, total_kth_dist, total_variance, wall_time);
+    if (!alloc_failed)
+    {
+        recon_print_summary(cfg, N, k, b_dim, total_kth_dist, total_variance, wall_time);
+    }
 
     free(indices);
     free(distances);
     free(data_b);
     free(d_out);
     free(qual);
-    free(weights);
 
     return (save_rc == 0) ? 0 : 1;
 }

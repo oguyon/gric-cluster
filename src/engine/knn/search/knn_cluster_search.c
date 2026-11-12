@@ -65,42 +65,92 @@ static void knn_search_intra_cluster(
     knn_batch_init(&batch);
 
     knn_eval_cluster_members(
-        home_cluster_id,
-        r_home,
-        home_cluster_id,
-        r_home,
-        0, /* anchor_is_sq16 */
-        query_id,
-        query_data,
-        model,
-        config,
-        reader,
-        cand_buffer,
-        heap,
-        all_heaps,
+        home_cluster_id, r_home, home_cluster_id, r_home, 0,
+        query_id, query_data, model, config, reader, cand_buffer, heap, all_heaps,
 #ifdef _OPENMP
         bucket_locks,
 #endif
-        NULL,
-        0,
-        visited,
-        &batch,
-        telem
-    );
+        NULL, 0, visited, &batch, telem);
 
     knn_batch_flush(
-        &batch,
-        query_id,
-        query_data,
-        model,
-        config,
-        heap,
-        all_heaps,
+        &batch, query_id, query_data, model, config, heap, all_heaps,
 #ifdef _OPENMP
         bucket_locks,
 #endif
-        telem
-    );
+        telem);
+}
+
+/**
+ * knn_find_warm_clusters_for_home() - Find up to 8 closest non-empty clusters to home cluster.
+ * @model:        Active KnnModel.
+ * @h:            Home cluster index.
+ * @use_sq16:     1 to use dcc_sq16, 0 to use dcc_matrix.
+ * @visited_warm: Output buffer of length 8 receiving cluster IDs sorted by DCC.
+ *
+ * Return: Number of warm-start clusters populated in visited_warm [0..8].
+ */
+static int knn_find_warm_clusters_for_home(
+    const KnnModel *model,
+    int             h,
+    int             use_sq16,
+    int            *visited_warm)
+{
+    int M = model->num_clusters;
+    int num_warm = 0;
+
+    if (use_sq16 && model->dcc_sq16 != NULL)
+    {
+        uint16_t        warm_dcc_q[8];
+        const uint16_t *home_dcc_sq16 = &model->dcc_sq16[(size_t)h * (size_t)M];
+        for (int c = 0; c < M; c++)
+        {
+            if (c == h || model->clusters[c].num_members == 0 || home_dcc_sq16[c] == 0)
+            {
+                continue;
+            }
+            uint16_t dcc_q = home_dcc_sq16[c];
+            if (num_warm >= 8 && dcc_q >= warm_dcc_q[7])
+            {
+                continue;
+            }
+            int pos = (num_warm < 8) ? num_warm++ : 7;
+            while (pos > 0 && warm_dcc_q[pos - 1] > dcc_q)
+            {
+                warm_dcc_q[pos] = warm_dcc_q[pos - 1];
+                visited_warm[pos] = visited_warm[pos - 1];
+                pos--;
+            }
+            warm_dcc_q[pos] = dcc_q;
+            visited_warm[pos] = c;
+        }
+    }
+    else if (model->dcc_matrix != NULL)
+    {
+        double        warm_dcc[8];
+        const double *home_dcc = &model->dcc_matrix[(size_t)h * (size_t)M];
+        for (int c = 0; c < M; c++)
+        {
+            if (c == h || model->clusters[c].num_members == 0 || home_dcc[c] <= 0.0)
+            {
+                continue;
+            }
+            double dcc = home_dcc[c];
+            if (num_warm >= 8 && dcc >= warm_dcc[7])
+            {
+                continue;
+            }
+            int pos = (num_warm < 8) ? num_warm++ : 7;
+            while (pos > 0 && warm_dcc[pos - 1] > dcc)
+            {
+                warm_dcc[pos] = warm_dcc[pos - 1];
+                visited_warm[pos] = visited_warm[pos - 1];
+                pos--;
+            }
+            warm_dcc[pos] = dcc;
+            visited_warm[pos] = c;
+        }
+    }
+    return num_warm;
 }
 
 /**
@@ -156,100 +206,9 @@ void knn_model_precompute_warm_start(
 #endif
     for (int h = 0; h < M; h++)
     {
-        int *visited_warm = &model->warm_ids[(size_t)h * 8];
-        int  num_warm = 0;
-
-        if (use_sq16)
-        {
-            uint16_t        warm_dcc_q[8];
-            const uint16_t *home_dcc_sq16 = &model->dcc_sq16[(size_t)h * (size_t)M];
-            for (int c = 0; c < M; c++)
-            {
-                if (c == h || model->clusters[c].num_members == 0)
-                {
-                    continue;
-                }
-
-                uint16_t dcc_q = home_dcc_sq16[c];
-                if (dcc_q == 0)
-                {
-                    continue;
-                }
-
-                if (num_warm < 8)
-                {
-                    int pos = num_warm;
-                    while (pos > 0 && warm_dcc_q[pos - 1] > dcc_q)
-                    {
-                        warm_dcc_q[pos]   = warm_dcc_q[pos - 1];
-                        visited_warm[pos] = visited_warm[pos - 1];
-                        pos--;
-                    }
-                    warm_dcc_q[pos]   = dcc_q;
-                    visited_warm[pos] = c;
-                    num_warm++;
-                }
-                else if (dcc_q < warm_dcc_q[7])
-                {
-                    int pos = 7;
-                    while (pos > 0 && warm_dcc_q[pos - 1] > dcc_q)
-                    {
-                        warm_dcc_q[pos]   = warm_dcc_q[pos - 1];
-                        visited_warm[pos] = visited_warm[pos - 1];
-                        pos--;
-                    }
-                    warm_dcc_q[pos]   = dcc_q;
-                    visited_warm[pos] = c;
-                }
-            } // for (int c = 0; c < M; c++)
-        }
-        else
-        {
-            double        warm_dcc[8];
-            const double *home_dcc = &model->dcc_matrix[(size_t)h * (size_t)M];
-            for (int c = 0; c < M; c++)
-            {
-                if (c == h || model->clusters[c].num_members == 0)
-                {
-                    continue;
-                }
-
-                double dcc = home_dcc[c];
-                if (dcc <= 0.0)
-                {
-                    continue;
-                }
-
-                if (num_warm < 8)
-                {
-                    int pos = num_warm;
-                    while (pos > 0 && warm_dcc[pos - 1] > dcc)
-                    {
-                        warm_dcc[pos]     = warm_dcc[pos - 1];
-                        visited_warm[pos] = visited_warm[pos - 1];
-                        pos--;
-                    }
-                    warm_dcc[pos]     = dcc;
-                    visited_warm[pos] = c;
-                    num_warm++;
-                }
-                else if (dcc < warm_dcc[7])
-                {
-                    int pos = 7;
-                    while (pos > 0 && warm_dcc[pos - 1] > dcc)
-                    {
-                        warm_dcc[pos]     = warm_dcc[pos - 1];
-                        visited_warm[pos] = visited_warm[pos - 1];
-                        pos--;
-                    }
-                    warm_dcc[pos]     = dcc;
-                    visited_warm[pos] = c;
-                }
-            } // for (int c = 0; c < M; c++)
-        }
-
-        model->warm_cnt[h] = num_warm;
-    } // for (int h = 0; h < M; h++)
+        model->warm_cnt[h] = knn_find_warm_clusters_for_home(
+            model, h, use_sq16, &model->warm_ids[(size_t)h * 8]);
+    }
 }
 
 /**
@@ -303,6 +262,10 @@ static int knn_warm_start_nearest_cluster(
     {
         return -1;
     }
+#ifdef _OPENMP
+    omp_lock_t *self_locks =
+        (all_heaps != NULL && heap == &all_heaps[query_id]) ? bucket_locks : NULL;
+#endif
 
     /* Fast Graph Warm-Start (if precomputed k-NN graph is resident) */
     if (model->has_knn_graph && model->graph_indices != NULL &&
@@ -347,10 +310,9 @@ static int knn_warm_start_nearest_cluster(
                         if (d >= 0.0)
                         {
                             knn_visited_check_and_mark(visited, nb);
-                            /* Other threads may push reciprocal neighbors into this heap. */
                             knn_heap_push_locked(heap, nb, d, query_id
 #ifdef _OPENMP
-                                                 , bucket_locks
+                                                 , self_locks
 #endif
                                                 );
                         }
@@ -358,26 +320,17 @@ static int knn_warm_start_nearest_cluster(
                 }
             } // if (nb >= 0 ...)
         } // for (int j = 0; j < g_k; j++)
-        if (knn_heap_is_full_locked(heap, query_id
-#ifdef _OPENMP
-                                    , bucket_locks
-#endif
-        ))
-        {
-            return -1;
-        }
     } // if (model->has_knn_graph ...)
 
     if (knn_heap_is_full_locked(heap, query_id
 #ifdef _OPENMP
-                                , bucket_locks
+                                , self_locks
 #endif
     ))
     {
         return -1;
     }
 
-    int        M = model->num_clusters;
     int        visited_warm[8];
     const int *warm_ptr = NULL;
     int        num_warm_found = 0;
@@ -392,105 +345,16 @@ static int knn_warm_start_nearest_cluster(
     else
     {
         warm_ptr = visited_warm;
-        if (config->use_dcc_sq16 && model->dcc_sq16 != NULL)
-        {
-            uint16_t        warm_dcc_q[8];
-            const uint16_t *home_dcc_sq16 =
-                &model->dcc_sq16[(size_t)home_cluster_id * (size_t)M];
-            for (int c = 0; c < M; c++)
-            {
-                if (c == home_cluster_id || model->clusters[c].num_members == 0)
-                {
-                    continue;
-                }
-
-                uint16_t dcc_q = home_dcc_sq16[c];
-                if (dcc_q == 0)
-                {
-                    continue;
-                }
-
-                /* Maintain up to 8 closest clusters in sorted order using integer comparison */
-                if (num_warm_found < 8)
-                {
-                    int pos = num_warm_found;
-                    while (pos > 0 && warm_dcc_q[pos - 1] > dcc_q)
-                    {
-                        warm_dcc_q[pos]   = warm_dcc_q[pos - 1];
-                        visited_warm[pos] = visited_warm[pos - 1];
-                        pos--;
-                    }
-                    warm_dcc_q[pos]   = dcc_q;
-                    visited_warm[pos] = c;
-                    num_warm_found++;
-                }
-                else if (dcc_q < warm_dcc_q[7])
-                {
-                    int pos = 7;
-                    while (pos > 0 && warm_dcc_q[pos - 1] > dcc_q)
-                    {
-                        warm_dcc_q[pos]   = warm_dcc_q[pos - 1];
-                        visited_warm[pos] = visited_warm[pos - 1];
-                        pos--;
-                    }
-                    warm_dcc_q[pos]   = dcc_q;
-                    visited_warm[pos] = c;
-                }
-            } // for (int c = 0; c < M; c++)
-        }
-        else if (model->dcc_matrix != NULL)
-        {
-            double        warm_dcc[8];
-            const double *home_dcc =
-                &model->dcc_matrix[(size_t)home_cluster_id * (size_t)M];
-            for (int c = 0; c < M; c++)
-            {
-                if (c == home_cluster_id || model->clusters[c].num_members == 0)
-                {
-                    continue;
-                }
-
-                double dcc = home_dcc[c];
-                if (dcc <= 0.0)
-                {
-                    continue;
-                }
-
-                /* Maintain up to 8 closest clusters in sorted order */
-                if (num_warm_found < 8)
-                {
-                    int pos = num_warm_found;
-                    while (pos > 0 && warm_dcc[pos - 1] > dcc)
-                    {
-                        warm_dcc[pos]     = warm_dcc[pos - 1];
-                        visited_warm[pos] = visited_warm[pos - 1];
-                        pos--;
-                    }
-                    warm_dcc[pos]     = dcc;
-                    visited_warm[pos] = c;
-                    num_warm_found++;
-                }
-                else if (dcc < warm_dcc[7])
-                {
-                    int pos = 7;
-                    while (pos > 0 && warm_dcc[pos - 1] > dcc)
-                    {
-                        warm_dcc[pos]     = warm_dcc[pos - 1];
-                        visited_warm[pos] = visited_warm[pos - 1];
-                        pos--;
-                    }
-                    warm_dcc[pos]     = dcc;
-                    visited_warm[pos] = c;
-                }
-            } // for (int c = 0; c < M; c++)
-        }
+        num_warm_found = knn_find_warm_clusters_for_home(
+            model, home_cluster_id, (config->use_dcc_sq16 && model->dcc_sq16 != NULL),
+            visited_warm);
     }
 
     for (int w = 0; w < num_warm_found; w++)
     {
         if (knn_heap_is_full_locked(heap, query_id
 #ifdef _OPENMP
-                                    , bucket_locks
+                                    , self_locks
 #endif
         ))
         {
@@ -518,23 +382,21 @@ static int knn_warm_start_nearest_cluster(
 
         if (config->use_rq8 && model->rq8_dataset_buffer != NULL)
         {
+            const RQ8Params *warm_rq8 = (warm_cl->rq8_params.scale > 0.0f)
+                                        ? &warm_cl->rq8_params : &model->rq8_params;
             if (config->use_rq8_adc && visited->query_rq8_adc != NULL)
             {
                 if (model->is_double)
                 {
                     rq8_prepare_query_residual_double(
-                        (const double *)query_data,
-                        (const double *)warm_cl->anchor_data,
-                        visited->query_rq8_adc,
-                        &model->rq8_params);
+                        (const double *)query_data, (const double *)warm_cl->anchor_data,
+                        visited->query_rq8_adc, warm_rq8);
                 }
                 else
                 {
                     rq8_prepare_query_residual_float(
-                        (const float *)query_data,
-                        (const float *)warm_cl->anchor_data,
-                        visited->query_rq8_adc,
-                        &model->rq8_params);
+                        (const float *)query_data, (const float *)warm_cl->anchor_data,
+                        visited->query_rq8_adc, warm_rq8);
                 }
                 visited->query_rq8_clipped = 0;
             }
@@ -543,18 +405,14 @@ static int knn_warm_start_nearest_cluster(
                 if (model->is_double)
                 {
                     visited->query_rq8_clipped = rq8_quantize_query_residual_double(
-                        (const double *)query_data,
-                        (const double *)warm_cl->anchor_data,
-                        visited->query_rq8,
-                        &model->rq8_params);
+                        (const double *)query_data, (const double *)warm_cl->anchor_data,
+                        visited->query_rq8, warm_rq8);
                 }
                 else
                 {
                     visited->query_rq8_clipped = rq8_quantize_query_residual_float(
-                        (const float *)query_data,
-                        (const float *)warm_cl->anchor_data,
-                        visited->query_rq8,
-                        &model->rq8_params);
+                        (const float *)query_data, (const float *)warm_cl->anchor_data,
+                        visited->query_rq8, warm_rq8);
                 }
             }
         }
@@ -713,9 +571,11 @@ static void knn_inject_two_hop_candidates(
     int    num_seeds = 0;
 
 #ifdef _OPENMP
-    if (bucket_locks != NULL)
+    omp_lock_t *self_locks =
+        (all_heaps != NULL && heap == &all_heaps[query_id]) ? bucket_locks : NULL;
+    if (self_locks != NULL)
     {
-        omp_set_lock(&bucket_locks[query_id & KNN_BUCKET_LOCK_MASK]);
+        omp_set_lock(&self_locks[query_id & KNN_BUCKET_LOCK_MASK]);
     }
 #endif
     if (max_seeds > heap->count)
@@ -749,9 +609,9 @@ static void knn_inject_two_hop_candidates(
         }
     } // for (int j = 0; j < heap->count; j++)
 #ifdef _OPENMP
-    if (bucket_locks != NULL)
+    if (self_locks != NULL)
     {
-        omp_unset_lock(&bucket_locks[query_id & KNN_BUCKET_LOCK_MASK]);
+        omp_unset_lock(&self_locks[query_id & KNN_BUCKET_LOCK_MASK]);
     }
 #endif
 
@@ -834,8 +694,7 @@ static void knn_inject_two_hop_candidates(
                     telem->framedist_calls++;
                     hop2_evals++;
                     double d = compute_euclidean_distance(
-                        query_data, cand_data, frame_elem, model->is_double
-                    );
+                        query_data, cand_data, frame_elem, model->is_double);
                     record_neighbor_and_reciprocal(
                         query_id, nb, d, config, model, heap, all_heaps
 #ifdef _OPENMP
@@ -871,11 +730,9 @@ static void knn_inject_two_hop_candidates(
                         visited->query_eq16, visited->query_eq16_adc,
                         nb, cur_tau, model, config, telem) ||
                     is_member_pruned_by_sq16(
-                        visited->query_sq16, nb, cur_tau, model, config, telem))
-                {
-                    continue;
-                }
-                if (is_member_pruned_by_sq8(visited->query_sq8, nb, cur_tau, model, config, telem))
+                        visited->query_sq16, nb, cur_tau, model, config, telem) ||
+                    is_member_pruned_by_sq8(
+                        visited->query_sq8, nb, cur_tau, model, config, telem))
                 {
                     continue;
                 }
@@ -896,8 +753,7 @@ static void knn_inject_two_hop_candidates(
                     telem->framedist_calls++;
                     hop2_evals++;
                     double d = compute_euclidean_distance(
-                        query_data, cand_data, frame_elem, model->is_double
-                    );
+                        query_data, cand_data, frame_elem, model->is_double);
                     record_neighbor_and_reciprocal(
                         query_id, nb, d, config, model, heap, all_heaps
 #ifdef _OPENMP
@@ -1289,7 +1145,23 @@ static void knn_search_inter_clusters(
 
         if (!anchor_is_sq16)
         {
-            if (config->use_multi_pivot)
+            int in_pivots = 0;
+            if (num_pivots != NULL)
+            {
+                if (is_in_pivots(q, pivots, *num_pivots))
+                {
+                    in_pivots = 1;
+                }
+                else if (*num_pivots < MAX_MEASURED_PIVOTS)
+                {
+                    pivots[*num_pivots].cluster_id = q;
+                    pivots[*num_pivots].d_anchor = d_anchor;
+                    (*num_pivots)++;
+                    in_pivots = 1;
+                }
+            }
+
+            if (config->use_multi_pivot && !in_pivots)
             {
                 for (int j = idx + 1; j < num_cand_clusters; j++)
                 {
@@ -1297,32 +1169,12 @@ static void knn_search_inter_clusters(
                     double dcc_pivot = model->dcc_matrix[(size_t)q * (size_t)M + (size_t)other_q];
                     if (dcc_pivot > 0.0)
                     {
-                        double r_other = model->clusters[other_q].radius;
-                        double lb_pivot = dcc_pivot - d_anchor - r_other;
+                        double lb_pivot = dcc_pivot - d_anchor - model->clusters[other_q].radius;
                         if (lb_pivot > scores_buffer[j].lb)
                         {
                             scores_buffer[j].lb = lb_pivot;
                         }
                     }
-                } // for (int j = idx + 1; ...)
-            }
-
-            if (num_pivots != NULL && *num_pivots < MAX_MEASURED_PIVOTS)
-            {
-                int already_present = 0;
-                for (int p = 0; p < *num_pivots; p++)
-                {
-                    if (pivots[p].cluster_id == q)
-                    {
-                        already_present = 1;
-                        break;
-                    }
-                }
-                if (!already_present)
-                {
-                    pivots[*num_pivots].cluster_id = q;
-                    pivots[*num_pivots].d_anchor = d_anchor;
-                    (*num_pivots)++;
                 }
             }
         } // if (!anchor_is_sq16)
@@ -1498,19 +1350,8 @@ static void knn_search_cluster_graph(
                           ? model->avg_cluster_size : 50.0;
         int c_needed = (int)ceil((double)config->k / avg_size);
         int target = 4 * c_needed;
-        if (target < 12)
-        {
-            target = 12;
-        }
-        if (target > 48)
-        {
-            target = 48;
-        }
-        if (target > M)
-        {
-            target = M;
-        }
-        ef_limit = target;
+        target = (target < 12) ? 12 : ((target > 48) ? 48 : target);
+        ef_limit = (target > M) ? M : target;
     }
     else if (ef_limit > M)
     {
@@ -1555,24 +1396,26 @@ static void knn_search_cluster_graph(
         }
 
         /* Early termination: if heap is full and anchor distance is beyond tau + rlim */
+#ifdef _OPENMP
+        omp_lock_t *self_locks =
+            (all_heaps != NULL && heap == &all_heaps[query_id]) ? bucket_locks : NULL;
+#endif
         if (knn_heap_is_full_locked(heap, query_id
 #ifdef _OPENMP
-                                    , bucket_locks
+                                    , self_locks
 #endif
         ) && d_anchor - sq_err > current_tau / eps_factor + rlim)
         {
             break;
         }
 
-        /* Record measured anchor pivot if useful */
-        if (num_pivots != NULL && *num_pivots < MAX_MEASURED_PIVOTS)
+        /* Record measured anchor pivot only when anchor distance is exact */
+        if (!anchor_is_sq16 && num_pivots != NULL && *num_pivots < MAX_MEASURED_PIVOTS &&
+            !is_in_pivots(c, pivots, *num_pivots))
         {
-            if (!is_in_pivots(c, pivots, *num_pivots))
-            {
-                pivots[*num_pivots].cluster_id = c;
-                pivots[*num_pivots].d_anchor = d_anchor;
-                (*num_pivots)++;
-            }
+            pivots[*num_pivots].cluster_id = c;
+            pivots[*num_pivots].d_anchor = d_anchor;
+            (*num_pivots)++;
         }
 
         if (lb_anchor >= current_tau / eps_factor)
@@ -1639,6 +1482,119 @@ static void knn_search_cluster_graph(
 }
 
 /**
+ * knn_sync_local_heap_init() - Copy reciprocal seeds into thread-local heap and mark visited.
+ * @query_id:     Index of query frame being searched.
+ * @config:       Active KnnConfig.
+ * @shared_heap:  Shared heap in all_heaps[query_id].
+ * @heap:         Active thread-local heap (or shared_heap when local_heap is NULL).
+ * @bucket_locks: OpenMP bucket locks array (or NULL).
+ * @visited:      Per-query visited tracker.
+ */
+static void knn_sync_local_heap_init(
+    long               query_id,
+    const KnnConfig   *config,
+    const KnnMaxHeap  *shared_heap,
+    KnnMaxHeap        *heap,
+#ifdef _OPENMP
+    omp_lock_t        *bucket_locks,
+#endif
+    KnnVisitedTracker *visited)
+{
+    if (heap != shared_heap)
+    {
+        knn_heap_reset(heap);
+        if (config->use_reciprocal)
+        {
+#ifdef _OPENMP
+            if (bucket_locks != NULL)
+            {
+                omp_set_lock(&bucket_locks[query_id & KNN_BUCKET_LOCK_MASK]);
+            }
+#endif
+            for (int h = 0; h < shared_heap->count; h++)
+            {
+                knn_heap_push(heap, knn_heap_get_id(shared_heap, h),
+                              knn_heap_get_dist(shared_heap, h));
+            }
+#ifdef _OPENMP
+            if (bucket_locks != NULL)
+            {
+                omp_unset_lock(&bucket_locks[query_id & KNN_BUCKET_LOCK_MASK]);
+            }
+#endif
+            for (int h = 0; h < heap->count; h++)
+            {
+                knn_visited_check_and_mark(visited, (long)knn_heap_get_id(heap, h));
+            }
+        }
+        return;
+    }
+
+#ifdef _OPENMP
+    if (bucket_locks != NULL)
+    {
+        omp_set_lock(&bucket_locks[query_id & KNN_BUCKET_LOCK_MASK]);
+    }
+#endif
+    for (int h = 0; h < heap->count; h++)
+    {
+        knn_visited_check_and_mark(visited, (long)knn_heap_get_id(heap, h));
+    }
+#ifdef _OPENMP
+    if (bucket_locks != NULL)
+    {
+        omp_unset_lock(&bucket_locks[query_id & KNN_BUCKET_LOCK_MASK]);
+    }
+#endif
+}
+
+/**
+ * knn_sync_local_heap_merge() - Merge thread-local query heap back into shared all_heaps[query_id].
+ * @query_id:     Index of query frame being searched.
+ * @shared_heap:  Shared heap in all_heaps[query_id].
+ * @heap:         Active thread-local heap (or shared_heap when local_heap is NULL).
+ * @bucket_locks: OpenMP bucket locks array (or NULL).
+ */
+static void knn_sync_local_heap_merge(
+    long              query_id,
+    KnnMaxHeap       *shared_heap,
+    const KnnMaxHeap *heap
+#ifdef _OPENMP
+    , omp_lock_t     *bucket_locks
+#endif
+)
+{
+    if (heap == shared_heap)
+    {
+        return;
+    }
+
+#ifdef _OPENMP
+    if (bucket_locks != NULL)
+    {
+        omp_set_lock(&bucket_locks[query_id & KNN_BUCKET_LOCK_MASK]);
+    }
+#endif
+    for (int h = 0; h < heap->count; h++)
+    {
+        int    id = knn_heap_get_id(heap, h);
+        double d = knn_heap_get_dist(heap, h);
+        if ((shared_heap->count < shared_heap->k ||
+             d < knn_heap_peek_max_dist(shared_heap)) &&
+            !knn_heap_contains(shared_heap, id))
+        {
+            knn_heap_push(shared_heap, id, d);
+        }
+    }
+#ifdef _OPENMP
+    if (bucket_locks != NULL)
+    {
+        omp_unset_lock(&bucket_locks[query_id & KNN_BUCKET_LOCK_MASK]);
+    }
+#endif
+}
+
+/**
  * knn_search_single_frame() - Execute multi-level metric pruned search for one query frame.
  * @query_id:       Index of query frame being searched.
  * @query_data:     Raw pixel buffer of query frame.
@@ -1686,28 +1642,18 @@ void knn_search_single_frame(
     KnnVisitedTracker      *visited,
     KnnTelemetry  *restrict telem)
 {
-    KnnMaxHeap *heap = &all_heaps[query_id];
+    KnnMaxHeap *shared_heap = &all_heaps[query_id];
+    KnnMaxHeap *heap = (visited != NULL && visited->local_heap != NULL) ?
+                       visited->local_heap : shared_heap;
     int home_cluster_id = model->frame_cluster_map[query_id];
     double r_home = (double)model->frame_r_anchor[query_id];
     int M = model->num_clusters;
 
-    /* Pre-seed visited tracker with frames already in heap (from reciprocal pushes) */
+    knn_sync_local_heap_init(query_id, config, shared_heap, heap,
 #ifdef _OPENMP
-    if (bucket_locks != NULL)
-    {
-        omp_set_lock(&bucket_locks[query_id & KNN_BUCKET_LOCK_MASK]);
-    }
+                             bucket_locks,
 #endif
-    for (int h = 0; h < heap->count; h++)
-    {
-        knn_visited_check_and_mark(visited, (long)knn_heap_get_id(heap, h));
-    }
-#ifdef _OPENMP
-    if (bucket_locks != NULL)
-    {
-        omp_unset_lock(&bucket_locks[query_id & KNN_BUCKET_LOCK_MASK]);
-    }
-#endif
+                             visited);
 
     MeasuredPivot pivots[MAX_MEASURED_PIVOTS];
     int           num_pivots = 0;
@@ -1718,7 +1664,6 @@ void knn_search_single_frame(
         num_pivots++;
     }
 
-    /* Fast Graph Warm-Start: if precomputed k-NN graph is resident, load it first */
     if (model->has_knn_graph && model->graph_indices != NULL)
     {
         knn_warm_start_nearest_cluster(
@@ -1727,11 +1672,9 @@ void knn_search_single_frame(
 #ifdef _OPENMP
             bucket_locks,
 #endif
-            pivots, &num_pivots, visited, telem
-        );
+            pivots, &num_pivots, visited, telem);
     }
 
-    // Step 1: Intra-Cluster Search (Home cluster c_p)
     if (home_cluster_id >= 0 && home_cluster_id < M)
     {
         knn_search_intra_cluster(
@@ -1740,14 +1683,15 @@ void knn_search_single_frame(
 #ifdef _OPENMP
             bucket_locks,
 #endif
-            visited, telem
-        );
+            visited, telem);
     }
 
-    /* If heap is still not full, search nearest neighbor clusters */
+#ifdef _OPENMP
+    omp_lock_t *self_locks = (heap == shared_heap) ? bucket_locks : NULL;
+#endif
     if (!knn_heap_is_full_locked(heap, query_id
 #ifdef _OPENMP
-                                 , bucket_locks
+                                 , self_locks
 #endif
     ))
     {
@@ -1757,11 +1701,9 @@ void knn_search_single_frame(
 #ifdef _OPENMP
             bucket_locks,
 #endif
-            pivots, &num_pivots, visited, telem
-        );
+            pivots, &num_pivots, visited, telem);
     }
 
-    // 2-Hop Candidate Injection: Expand neighbors of top seeds to collapse tau early
     if (config->use_two_hop)
     {
         knn_inject_two_hop_candidates(
@@ -1770,19 +1712,15 @@ void knn_search_single_frame(
 #ifdef _OPENMP
             bucket_locks,
 #endif
-            visited, telem
-        );
+            visited, telem);
     }
 
     if (config->approx_mode)
     {
         telem->level1_clusters_pruned += (uint64_t)M;
-        return;
     }
-
-    // Step 2: Search remaining clusters (graph-guided routing or linear inter-cluster scan)
-    if (config->use_cluster_graph && model->cluster_graph_adj != NULL &&
-        model->cluster_graph_k > 0 && home_cluster_id >= 0 && home_cluster_id < M)
+    else if (config->use_cluster_graph && model->cluster_graph_adj != NULL &&
+             model->cluster_graph_k > 0 && home_cluster_id >= 0 && home_cluster_id < M)
     {
         knn_search_cluster_graph(
             query_id, query_data, home_cluster_id, r_home, model, config,
@@ -1790,15 +1728,13 @@ void knn_search_single_frame(
 #ifdef _OPENMP
             bucket_locks,
 #endif
-            pivots, &num_pivots, visited, telem
-        );
+            pivots, &num_pivots, visited, telem);
     }
     else
     {
         int num_cand_clusters = knn_score_candidate_clusters(
             home_cluster_id, pivots, num_pivots, r_home, model, config,
-            heap, scores_buffer, telem
-        );
+            heap, scores_buffer, telem);
 
         knn_search_inter_clusters(
             query_id, query_data, home_cluster_id, r_home, num_cand_clusters,
@@ -1806,7 +1742,12 @@ void knn_search_single_frame(
 #ifdef _OPENMP
             bucket_locks,
 #endif
-            pivots, &num_pivots, visited, telem
-        );
+            pivots, &num_pivots, visited, telem);
     }
+
+    knn_sync_local_heap_merge(query_id, shared_heap, heap
+#ifdef _OPENMP
+                              , bucket_locks
+#endif
+                             );
 }

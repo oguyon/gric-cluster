@@ -250,6 +250,135 @@ static inline void rq8_prepare_query_residual_double(
     }
 }
 
+#if !defined(__CUDACC__) && GRIC_HAVE_AVX2_TARGET
+GRIC_TARGET_AVX2
+static GRIC_ATTR_ALWAYS_INLINE float rq8_hsum256_ps(
+    __m256 v)
+{
+    __m128 sum4 = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    sum4 = _mm_add_ps(sum4, _mm_movehl_ps(sum4, sum4));
+    sum4 = _mm_add_ss(sum4, _mm_shuffle_ps(sum4, sum4, 1));
+    return _mm_cvtss_f32(sum4);
+}
+
+GRIC_TARGET_AVX2
+static inline uint64_t rq8_dist_squared_cutoff_i8_avx2(
+    const int16_t *restrict q_res,
+    const int8_t  *restrict cand_res,
+    long                    dim,
+    uint64_t                ssd_cutoff,
+    long                   *out_i)
+{
+    long i = 0;
+    __m256i acc64 = _mm256_setzero_si256();
+    for (; i <= dim - 8; i += 8)
+    {
+        __m128i c8 = _mm_loadl_epi64((const __m128i *)&cand_res[i]);
+        __m256i diff = _mm256_sub_epi32(
+            _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)&q_res[i])),
+            _mm256_cvtepi8_epi32(c8));
+        __m256i p32 = _mm256_mullo_epi32(diff, diff);
+        __m256i sq64_lo = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(p32));
+        __m256i sq64_hi = _mm256_cvtepu32_epi64(_mm256_extracti128_si256(p32, 1));
+        acc64 = _mm256_add_epi64(acc64, _mm256_add_epi64(sq64_lo, sq64_hi));
+        if ((i & 31) == 24 || i == dim - 8)
+        {
+            uint64_t partial = (uint64_t)_mm256_extract_epi64(acc64, 0) +
+                               (uint64_t)_mm256_extract_epi64(acc64, 1) +
+                               (uint64_t)_mm256_extract_epi64(acc64, 2) +
+                               (uint64_t)_mm256_extract_epi64(acc64, 3);
+            if (partial > ssd_cutoff)
+            {
+                *out_i = dim;
+                return ssd_cutoff + 1;
+            }
+        }
+    }
+    *out_i = i;
+    return (uint64_t)_mm256_extract_epi64(acc64, 0) +
+           (uint64_t)_mm256_extract_epi64(acc64, 1) +
+           (uint64_t)_mm256_extract_epi64(acc64, 2) +
+           (uint64_t)_mm256_extract_epi64(acc64, 3);
+}
+
+GRIC_TARGET_AVX2
+static inline float rq8_dist_asym_cutoff_f32_avx2(
+    const float  *restrict q_res,
+    const int8_t *restrict cand_res,
+    long                   dim,
+    float                  cutoff_f,
+    long                  *out_i)
+{
+    long i = 0;
+    __m256 acc = _mm256_setzero_ps();
+    for (; i <= dim - 8; i += 8)
+    {
+        __m128i c8 = _mm_loadl_epi64((const __m128i *)(const void *)&cand_res[i]);
+        __m256 c256 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c8));
+        __m256 diff = _mm256_sub_ps(_mm256_loadu_ps(&q_res[i]), c256);
+        acc = _mm256_fmadd_ps(diff, diff, acc);
+        if ((i & 31) == 24 || i == dim - 8)
+        {
+            if (rq8_hsum256_ps(acc) > cutoff_f)
+            {
+                *out_i = dim;
+                return cutoff_f + 1.0f;
+            }
+        }
+    }
+    *out_i = i;
+    return rq8_hsum256_ps(acc);
+}
+
+GRIC_TARGET_AVX2
+static inline long rq8_dist_asym_cutoff_batch_1x4_avx2(
+    const float         *restrict q_res,
+    const int8_t *const *restrict cands,
+    long                          dim,
+    float                         cutoff_f,
+    float                         out_dist_sq[4])
+{
+    long i = 0;
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    __m256 acc2 = _mm256_setzero_ps();
+    __m256 acc3 = _mm256_setzero_ps();
+
+    for (; i <= dim - 8; i += 8)
+    {
+        __m256 q = _mm256_loadu_ps(&q_res[i]);
+        __m256 d0 = _mm256_sub_ps(q, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+            _mm_loadl_epi64((const __m128i *)(const void *)&cands[0][i]))));
+        __m256 d1 = _mm256_sub_ps(q, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+            _mm_loadl_epi64((const __m128i *)(const void *)&cands[1][i]))));
+        __m256 d2 = _mm256_sub_ps(q, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+            _mm_loadl_epi64((const __m128i *)(const void *)&cands[2][i]))));
+        __m256 d3 = _mm256_sub_ps(q, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+            _mm_loadl_epi64((const __m128i *)(const void *)&cands[3][i]))));
+        acc0 = _mm256_fmadd_ps(d0, d0, acc0);
+        acc1 = _mm256_fmadd_ps(d1, d1, acc1);
+        acc2 = _mm256_fmadd_ps(d2, d2, acc2);
+        acc3 = _mm256_fmadd_ps(d3, d3, acc3);
+
+        if ((i & 63) == 56 || i == dim - 8)
+        {
+            if (rq8_hsum256_ps(acc0) > cutoff_f && rq8_hsum256_ps(acc1) > cutoff_f &&
+                rq8_hsum256_ps(acc2) > cutoff_f && rq8_hsum256_ps(acc3) > cutoff_f)
+            {
+                out_dist_sq[0] = out_dist_sq[1] = cutoff_f + 1.0f;
+                out_dist_sq[2] = out_dist_sq[3] = cutoff_f + 1.0f;
+                return dim;
+            }
+        }
+    }
+    out_dist_sq[0] = rq8_hsum256_ps(acc0);
+    out_dist_sq[1] = rq8_hsum256_ps(acc1);
+    out_dist_sq[2] = rq8_hsum256_ps(acc2);
+    out_dist_sq[3] = rq8_hsum256_ps(acc3);
+    return i;
+}
+#endif // GRIC_HAVE_AVX2_TARGET
+
 /**
  * @brief Compute sum of squared differences between int16 query residual and int8 candidate.
  */
@@ -261,42 +390,16 @@ static inline uint64_t rq8_dist_squared_cutoff_i8(
 {
     uint64_t total = 0;
     long i = 0;
-
-#if defined(__AVX2__) && !defined(__CUDACC__)
-    if (dim >= 8)
+#if !defined(__CUDACC__) && GRIC_HAVE_AVX2_TARGET
+    if (dim >= 8 && gric_get_simd_level() >= GRIC_SIMD_AVX2)
     {
-        __m256i acc64 = _mm256_setzero_si256();
-        for (; i <= dim - 8; i += 8)
+        total = rq8_dist_squared_cutoff_i8_avx2(q_res, cand_res, dim, ssd_cutoff, &i);
+        if (total > ssd_cutoff)
         {
-            __m128i c8 = _mm_loadl_epi64((const __m128i *)&cand_res[i]);
-            __m256i c256 = _mm256_cvtepi8_epi32(c8);
-            __m128i q8 = _mm_loadu_si128((const __m128i *)&q_res[i]);
-            __m256i q256 = _mm256_cvtepi16_epi32(q8);
-            __m256i diff = _mm256_sub_epi32(q256, c256);
-            __m256i p32 = _mm256_mullo_epi32(diff, diff);
-            __m256i sq64_lo = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(p32));
-            __m256i sq64_hi = _mm256_cvtepu32_epi64(_mm256_extracti128_si256(p32, 1));
-            acc64 = _mm256_add_epi64(acc64, _mm256_add_epi64(sq64_lo, sq64_hi));
-
-            if ((i & 31) == 24 || i == dim - 8)
-            {
-                uint64_t partial = (uint64_t)_mm256_extract_epi64(acc64, 0) +
-                                   (uint64_t)_mm256_extract_epi64(acc64, 1) +
-                                   (uint64_t)_mm256_extract_epi64(acc64, 2) +
-                                   (uint64_t)_mm256_extract_epi64(acc64, 3);
-                if (partial > ssd_cutoff)
-                {
-                    return ssd_cutoff + 1;
-                }
-            }
+            return total;
         }
-        total = (uint64_t)_mm256_extract_epi64(acc64, 0) +
-                (uint64_t)_mm256_extract_epi64(acc64, 1) +
-                (uint64_t)_mm256_extract_epi64(acc64, 2) +
-                (uint64_t)_mm256_extract_epi64(acc64, 3);
     }
 #endif
-
     for (; i < dim; i++)
     {
         int64_t diff = (int64_t)q_res[i] - (int64_t)cand_res[i];
@@ -305,8 +408,7 @@ static inline uint64_t rq8_dist_squared_cutoff_i8(
         {
             return ssd_cutoff + 1;
         }
-    } // for (; i < dim; i++)
-
+    }
     return total;
 }
 
@@ -321,41 +423,16 @@ static inline float rq8_dist_asym_cutoff_f32(
 {
     float total = 0.0f;
     long i = 0;
-
-#if defined(__AVX2__) && !defined(__CUDACC__)
-    if (dim >= 8)
+#if !defined(__CUDACC__) && GRIC_HAVE_AVX2_TARGET
+    if (dim >= 8 && gric_get_simd_level() >= GRIC_SIMD_AVX2)
     {
-        __m256 acc = _mm256_setzero_ps();
-        for (; i <= dim - 8; i += 8)
+        total = rq8_dist_asym_cutoff_f32_avx2(q_res, cand_res, dim, cutoff_f, &i);
+        if (total > cutoff_f)
         {
-            __m128i c8 = _mm_loadl_epi64((const __m128i *)(const void *)&cand_res[i]);
-            __m256 c256 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c8));
-            __m256 q256 = _mm256_loadu_ps(&q_res[i]);
-            __m256 diff = _mm256_sub_ps(q256, c256);
-            acc = _mm256_fmadd_ps(diff, diff, acc);
-
-            if ((i & 31) == 24 || i == dim - 8)
-            {
-                __m128 lo = _mm256_castps256_ps128(acc);
-                __m128 hi = _mm256_extractf128_ps(acc, 1);
-                __m128 sum4 = _mm_add_ps(lo, hi);
-                sum4 = _mm_hadd_ps(sum4, sum4);
-                sum4 = _mm_hadd_ps(sum4, sum4);
-                if (_mm_cvtss_f32(sum4) > cutoff_f)
-                {
-                    return cutoff_f + 1.0f;
-                }
-            }
+            return total;
         }
-        __m128 lo = _mm256_castps256_ps128(acc);
-        __m128 hi = _mm256_extractf128_ps(acc, 1);
-        __m128 sum4 = _mm_add_ps(lo, hi);
-        sum4 = _mm_hadd_ps(sum4, sum4);
-        sum4 = _mm_hadd_ps(sum4, sum4);
-        total = _mm_cvtss_f32(sum4);
     }
 #endif
-
     for (; i < dim; i++)
     {
         float diff = q_res[i] - (float)cand_res[i];
@@ -372,106 +449,22 @@ static inline float rq8_dist_asym_cutoff_f32(
  * @brief Batched 1x4 evaluation of query residual against 4 int8 candidates with early cutoff.
  */
 static inline void rq8_dist_asym_cutoff_batch_1x4(
-    const float        *restrict q_res,
+    const float         *restrict q_res,
     const int8_t *const *restrict cands,
-    long                         dim,
-    float                        cutoff_f,
-    float                        out_dist_sq[4])
+    long                          dim,
+    float                         cutoff_f,
+    float                         out_dist_sq[4])
 {
     out_dist_sq[0] = out_dist_sq[1] = out_dist_sq[2] = out_dist_sq[3] = 0.0f;
-    (void)cutoff_f;
-
     long i = 0;
-
-#if defined(__AVX2__) && !defined(__CUDACC__)
-    __m256 acc0 = _mm256_setzero_ps();
-    __m256 acc1 = _mm256_setzero_ps();
-    __m256 acc2 = _mm256_setzero_ps();
-    __m256 acc3 = _mm256_setzero_ps();
-
-    for (; i <= dim - 8; i += 8)
+#if !defined(__CUDACC__) && GRIC_HAVE_AVX2_TARGET
+    if (dim >= 8 && gric_get_simd_level() >= GRIC_SIMD_AVX2)
     {
-        __m256 q = _mm256_loadu_ps(&q_res[i]);
-
-        __m128i c0_8 = _mm_loadl_epi64((const __m128i *)(const void *)&cands[0][i]);
-        __m256 c0_ps = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c0_8));
-        __m256 diff0 = _mm256_sub_ps(q, c0_ps);
-        acc0 = _mm256_fmadd_ps(diff0, diff0, acc0);
-
-        __m128i c1_8 = _mm_loadl_epi64((const __m128i *)(const void *)&cands[1][i]);
-        __m256 c1_ps = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c1_8));
-        __m256 diff1 = _mm256_sub_ps(q, c1_ps);
-        acc1 = _mm256_fmadd_ps(diff1, diff1, acc1);
-
-        __m128i c2_8 = _mm_loadl_epi64((const __m128i *)(const void *)&cands[2][i]);
-        __m256 c2_ps = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c2_8));
-        __m256 diff2 = _mm256_sub_ps(q, c2_ps);
-        acc2 = _mm256_fmadd_ps(diff2, diff2, acc2);
-
-        __m128i c3_8 = _mm_loadl_epi64((const __m128i *)(const void *)&cands[3][i]);
-        __m256 c3_ps = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c3_8));
-        __m256 diff3 = _mm256_sub_ps(q, c3_ps);
-        acc3 = _mm256_fmadd_ps(diff3, diff3, acc3);
-
-        if ((i & 63) == 56 || i == dim - 8)
-        {
-            __m128 sum0 = _mm_add_ps(
-                _mm256_castps256_ps128(acc0), _mm256_extractf128_ps(acc0, 1)
-            );
-            sum0 = _mm_hadd_ps(sum0, sum0);
-            sum0 = _mm_hadd_ps(sum0, sum0);
-
-            __m128 sum1 = _mm_add_ps(
-                _mm256_castps256_ps128(acc1), _mm256_extractf128_ps(acc1, 1)
-            );
-            sum1 = _mm_hadd_ps(sum1, sum1);
-            sum1 = _mm_hadd_ps(sum1, sum1);
-
-            __m128 sum2 = _mm_add_ps(
-                _mm256_castps256_ps128(acc2), _mm256_extractf128_ps(acc2, 1)
-            );
-            sum2 = _mm_hadd_ps(sum2, sum2);
-            sum2 = _mm_hadd_ps(sum2, sum2);
-
-            __m128 sum3 = _mm_add_ps(
-                _mm256_castps256_ps128(acc3), _mm256_extractf128_ps(acc3, 1)
-            );
-            sum3 = _mm_hadd_ps(sum3, sum3);
-            sum3 = _mm_hadd_ps(sum3, sum3);
-
-            if (_mm_cvtss_f32(sum0) > cutoff_f && _mm_cvtss_f32(sum1) > cutoff_f &&
-                _mm_cvtss_f32(sum2) > cutoff_f && _mm_cvtss_f32(sum3) > cutoff_f)
-            {
-                out_dist_sq[0] = cutoff_f + 1.0f;
-                out_dist_sq[1] = cutoff_f + 1.0f;
-                out_dist_sq[2] = cutoff_f + 1.0f;
-                out_dist_sq[3] = cutoff_f + 1.0f;
-                return;
-            }
-        }
-    } // for (; i <= dim - 8; i += 8)
-
-    __m128 s0 = _mm_add_ps(_mm256_castps256_ps128(acc0), _mm256_extractf128_ps(acc0, 1));
-    s0 = _mm_hadd_ps(s0, s0);
-    s0 = _mm_hadd_ps(s0, s0);
-    out_dist_sq[0] = _mm_cvtss_f32(s0);
-
-    __m128 s1 = _mm_add_ps(_mm256_castps256_ps128(acc1), _mm256_extractf128_ps(acc1, 1));
-    s1 = _mm_hadd_ps(s1, s1);
-    s1 = _mm_hadd_ps(s1, s1);
-    out_dist_sq[1] = _mm_cvtss_f32(s1);
-
-    __m128 s2 = _mm_add_ps(_mm256_castps256_ps128(acc2), _mm256_extractf128_ps(acc2, 1));
-    s2 = _mm_hadd_ps(s2, s2);
-    s2 = _mm_hadd_ps(s2, s2);
-    out_dist_sq[2] = _mm_cvtss_f32(s2);
-
-    __m128 s3 = _mm_add_ps(_mm256_castps256_ps128(acc3), _mm256_extractf128_ps(acc3, 1));
-    s3 = _mm_hadd_ps(s3, s3);
-    s3 = _mm_hadd_ps(s3, s3);
-    out_dist_sq[3] = _mm_cvtss_f32(s3);
+        i = rq8_dist_asym_cutoff_batch_1x4_avx2(q_res, cands, dim, cutoff_f, out_dist_sq);
+    }
+#else
+    (void)cutoff_f;
 #endif
-
     for (; i < dim; i++)
     {
         float q = q_res[i];
@@ -648,6 +641,41 @@ static inline uint32_t rq8_fastscan_32x_3d_avx2(
     return mask0 | (mask1 << 8) | (mask2 << 16) | (mask3 << 24);
 }
 
+GRIC_TARGET_AVX2
+static GRIC_ATTR_ALWAYS_INLINE __m256i rq8_adds_epu32_avx2(
+    __m256i a,
+    __m256i b)
+{
+    return _mm256_add_epi32(a, _mm256_min_epu32(b, _mm256_xor_si256(a, _mm256_set1_epi32(-1))));
+}
+
+GRIC_TARGET_AVX2
+static inline int rq8_query_in_i16_range_avx2(
+    const int16_t *restrict query_res,
+    long                    dim)
+{
+    __m256i v_bound = _mm256_set1_epi16(32639);
+    __m256i v_nbound = _mm256_set1_epi16(-32639);
+    long d_check = 0;
+    for (; d_check <= dim - 16; d_check += 16)
+    {
+        __m256i q = _mm256_loadu_si256((const __m256i *)(const void *)(query_res + d_check));
+        if (!_mm256_testz_si256(_mm256_cmpgt_epi16(q, v_bound), _mm256_set1_epi32(-1)) ||
+            !_mm256_testz_si256(_mm256_cmpgt_epi16(v_nbound, q), _mm256_set1_epi32(-1)))
+        {
+            return 0;
+        }
+    }
+    for (; d_check < dim; d_check++)
+    {
+        if (query_res[d_check] > 32639 || query_res[d_check] < -32639)
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /**
  * @brief AVX2 256-bit SIMD kernel for 32 D-dim candidates in transposed layout.
  */
@@ -662,33 +690,10 @@ static inline uint32_t rq8_fastscan_32x_generic_avx2(
     {
         return 0xFFFFFFFFU;
     }
-
-    if (ssd_cutoff >= 0xFFFFFFFFULL)
+    if (ssd_cutoff >= 0xFFFFFFFFULL || !rq8_query_in_i16_range_avx2(query_res, dim))
     {
         return rq8_fastscan_32x_generic_scalar(query_res, block_coords, dim, ssd_cutoff);
     }
-
-    __m256i v_bound = _mm256_set1_epi16(32640);
-    __m256i v_nbound = _mm256_set1_epi16(-32640);
-    long d_check = 0;
-    for (; d_check <= dim - 16; d_check += 16)
-    {
-        __m256i q = _mm256_loadu_si256((const __m256i *)(const void *)(query_res + d_check));
-        __m256i gt = _mm256_cmpgt_epi16(q, v_bound);
-        __m256i lt = _mm256_cmpgt_epi16(v_nbound, q);
-        if (!_mm256_testz_si256(gt, gt) || !_mm256_testz_si256(lt, lt))
-        {
-            return rq8_fastscan_32x_generic_scalar(query_res, block_coords, dim, ssd_cutoff);
-        }
-    } // for (; d_check <= dim - 16; d_check += 16)
-
-    for (; d_check < dim; d_check++)
-    {
-        if (query_res[d_check] > 32640 || query_res[d_check] < -32640)
-        {
-            return rq8_fastscan_32x_generic_scalar(query_res, block_coords, dim, ssd_cutoff);
-        }
-    } // for (; d_check < dim; d_check++)
 
     __m256i acc0 = _mm256_setzero_si256();
     __m256i acc1 = _mm256_setzero_si256();
@@ -699,28 +704,19 @@ static inline uint32_t rq8_fastscan_32x_generic_avx2(
     for (; d <= dim - 2; d += 2)
     {
         __m256i v_d0 = _mm256_loadu_si256(
-            (const __m256i *)(const void *)(block_coords + d * 32)
-        );
+            (const __m256i *)(const void *)(block_coords + d * 32));
         __m256i v_d1 = _mm256_loadu_si256(
-            (const __m256i *)(const void *)(block_coords + (d + 1) * 32)
-        );
-
+            (const __m256i *)(const void *)(block_coords + (d + 1) * 32));
         __m256i pair_lo = _mm256_unpacklo_epi8(v_d0, v_d1);
         __m256i pair_hi = _mm256_unpackhi_epi8(v_d0, v_d1);
 
-        __m128i plo0 = _mm256_castsi256_si128(pair_lo);
-        __m128i plo1 = _mm256_extracti128_si256(pair_lo, 1);
-        __m128i phi0 = _mm256_castsi256_si128(pair_hi);
-        __m128i phi1 = _mm256_extracti128_si256(pair_hi, 1);
+        __m256i c_0_7 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(pair_lo));
+        __m256i c_16_23 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(pair_lo, 1));
+        __m256i c_8_15 = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(pair_hi));
+        __m256i c_24_31 = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(pair_hi, 1));
 
-        __m256i c_0_7 = _mm256_cvtepi8_epi16(plo0);
-        __m256i c_16_23 = _mm256_cvtepi8_epi16(plo1);
-        __m256i c_8_15 = _mm256_cvtepi8_epi16(phi0);
-        __m256i c_24_31 = _mm256_cvtepi8_epi16(phi1);
-
-        int16_t q0 = query_res[d];
-        int16_t q1 = query_res[d + 1];
-        int32_t q_pair = (int32_t)((uint16_t)q0 | ((uint32_t)(uint16_t)q1 << 16));
+        int32_t q_pair = (int32_t)((uint16_t)query_res[d] |
+                                   ((uint32_t)(uint16_t)query_res[d + 1] << 16));
         __m256i vq = _mm256_set1_epi32(q_pair);
 
         __m256i diff0 = _mm256_sub_epi16(vq, c_0_7);
@@ -728,10 +724,10 @@ static inline uint32_t rq8_fastscan_32x_generic_avx2(
         __m256i diff2 = _mm256_sub_epi16(vq, c_16_23);
         __m256i diff3 = _mm256_sub_epi16(vq, c_24_31);
 
-        acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(diff0, diff0));
-        acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(diff1, diff1));
-        acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(diff2, diff2));
-        acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(diff3, diff3));
+        acc0 = rq8_adds_epu32_avx2(acc0, _mm256_madd_epi16(diff0, diff0));
+        acc1 = rq8_adds_epu32_avx2(acc1, _mm256_madd_epi16(diff1, diff1));
+        acc2 = rq8_adds_epu32_avx2(acc2, _mm256_madd_epi16(diff2, diff2));
+        acc3 = rq8_adds_epu32_avx2(acc3, _mm256_madd_epi16(diff3, diff3));
 
         if (d == 30 || d == 62 || d == 126 || d == 254)
         {
@@ -740,42 +736,30 @@ static inline uint32_t rq8_fastscan_32x_generic_avx2(
             __m256i m1 = _mm256_cmpeq_epi32(_mm256_min_epu32(acc1, vcut), acc1);
             __m256i m2 = _mm256_cmpeq_epi32(_mm256_min_epu32(acc2, vcut), acc2);
             __m256i m3 = _mm256_cmpeq_epi32(_mm256_min_epu32(acc3, vcut), acc3);
-
-            __m256i any_pass = _mm256_or_si256(
-                _mm256_or_si256(m0, m1),
-                _mm256_or_si256(m2, m3)
-            );
+            __m256i any_pass = _mm256_or_si256(_mm256_or_si256(m0, m1), _mm256_or_si256(m2, m3));
             if (_mm256_testz_si256(any_pass, any_pass))
             {
                 return 0;
             }
         }
-    } // for (; d <= dim - 2; d += 2)
+    }
 
     if (d < dim)
     {
         __m256i v_d0 = _mm256_loadu_si256(
-            (const __m256i *)(const void *)(block_coords + d * 32)
-        );
+            (const __m256i *)(const void *)(block_coords + d * 32));
         __m128i b0 = _mm256_castsi256_si128(v_d0);
         __m128i b1 = _mm256_extracti128_si256(v_d0, 1);
-
-        __m256i c0 = _mm256_cvtepi8_epi32(b0);
-        __m256i c1 = _mm256_cvtepi8_epi32(_mm_srli_si128(b0, 8));
-        __m256i c2 = _mm256_cvtepi8_epi32(b1);
-        __m256i c3 = _mm256_cvtepi8_epi32(_mm_srli_si128(b1, 8));
-
         __m256i vq = _mm256_set1_epi32((int32_t)query_res[d]);
-        __m256i d0 = _mm256_sub_epi32(vq, c0);
-        __m256i d1 = _mm256_sub_epi32(vq, c1);
-        __m256i d2 = _mm256_sub_epi32(vq, c2);
-        __m256i d3 = _mm256_sub_epi32(vq, c3);
-
-        acc0 = _mm256_add_epi32(acc0, _mm256_mullo_epi32(d0, d0));
-        acc1 = _mm256_add_epi32(acc1, _mm256_mullo_epi32(d1, d1));
-        acc2 = _mm256_add_epi32(acc2, _mm256_mullo_epi32(d2, d2));
-        acc3 = _mm256_add_epi32(acc3, _mm256_mullo_epi32(d3, d3));
-    } // if (d < dim)
+        __m256i d0 = _mm256_sub_epi32(vq, _mm256_cvtepi8_epi32(b0));
+        __m256i d1 = _mm256_sub_epi32(vq, _mm256_cvtepi8_epi32(_mm_srli_si128(b0, 8)));
+        __m256i d2 = _mm256_sub_epi32(vq, _mm256_cvtepi8_epi32(b1));
+        __m256i d3 = _mm256_sub_epi32(vq, _mm256_cvtepi8_epi32(_mm_srli_si128(b1, 8)));
+        acc0 = rq8_adds_epu32_avx2(acc0, _mm256_mullo_epi32(d0, d0));
+        acc1 = rq8_adds_epu32_avx2(acc1, _mm256_mullo_epi32(d1, d1));
+        acc2 = rq8_adds_epu32_avx2(acc2, _mm256_mullo_epi32(d2, d2));
+        acc3 = rq8_adds_epu32_avx2(acc3, _mm256_mullo_epi32(d3, d3));
+    }
 
     __m256i vcut = _mm256_set1_epi32((int32_t)(uint32_t)ssd_cutoff);
     __m256i m0 = _mm256_cmpeq_epi32(_mm256_min_epu32(acc0, vcut), acc0);
@@ -847,6 +831,14 @@ static inline uint32_t rq8_fastscan_32x_3d_avx512(
     return (uint32_t)m0 | ((uint32_t)m1 << 16);
 }
 
+GRIC_TARGET_AVX512
+static GRIC_ATTR_ALWAYS_INLINE __m512i rq8_adds_epu32_avx512(
+    __m512i a,
+    __m512i b)
+{
+    return _mm512_add_epi32(a, _mm512_min_epu32(b, _mm512_xor_si512(a, _mm512_set1_epi32(-1))));
+}
+
 /**
  * @brief AVX-512 512-bit SIMD kernel for 32 D-dim candidates in transposed layout.
  */
@@ -861,6 +853,10 @@ static inline uint32_t rq8_fastscan_32x_generic_avx512(
     {
         return 0xFFFFFFFFU;
     }
+    if (ssd_cutoff >= 0xFFFFFFFFULL || !rq8_query_in_i16_range_avx2(query_res, dim))
+    {
+        return rq8_fastscan_32x_generic_scalar(query_res, block_coords, dim, ssd_cutoff);
+    }
 
     __m512i acc0 = _mm512_setzero_si512();
     __m512i acc1 = _mm512_setzero_si512();
@@ -869,62 +865,47 @@ static inline uint32_t rq8_fastscan_32x_generic_avx512(
     for (; d <= dim - 2; d += 2)
     {
         __m256i v_d0 = _mm256_loadu_si256(
-            (const __m256i *)(const void *)(block_coords + d * 32)
-        );
+            (const __m256i *)(const void *)(block_coords + d * 32));
         __m256i v_d1 = _mm256_loadu_si256(
-            (const __m256i *)(const void *)(block_coords + (d + 1) * 32)
-        );
-
+            (const __m256i *)(const void *)(block_coords + (d + 1) * 32));
         __m256i pair_lo = _mm256_unpacklo_epi8(v_d0, v_d1);
         __m256i pair_hi = _mm256_unpackhi_epi8(v_d0, v_d1);
 
-        __m256i p0 = _mm256_permute2x128_si256(pair_lo, pair_hi, 0x20);
-        __m256i p1 = _mm256_permute2x128_si256(pair_lo, pair_hi, 0x31);
+        __m512i cand0_15 = _mm512_cvtepi8_epi16(_mm256_permute2x128_si256(pair_lo, pair_hi, 0x20));
+        __m512i cand16_31 = _mm512_cvtepi8_epi16(_mm256_permute2x128_si256(pair_lo, pair_hi, 0x31));
 
-        __m512i cand0_15 = _mm512_cvtepi8_epi16(p0);
-        __m512i cand16_31 = _mm512_cvtepi8_epi16(p1);
-
-        int16_t q0 = query_res[d];
-        int16_t q1 = query_res[d + 1];
-        int32_t q_pair = (int32_t)((uint16_t)q0 | ((uint32_t)(uint16_t)q1 << 16));
+        int32_t q_pair = (int32_t)((uint16_t)query_res[d] |
+                                   ((uint32_t)(uint16_t)query_res[d + 1] << 16));
         __m512i vq = _mm512_set1_epi32(q_pair);
 
         __m512i diff0 = _mm512_sub_epi16(vq, cand0_15);
         __m512i diff1 = _mm512_sub_epi16(vq, cand16_31);
 
-        acc0 = _mm512_add_epi32(acc0, _mm512_madd_epi16(diff0, diff0));
-        acc1 = _mm512_add_epi32(acc1, _mm512_madd_epi16(diff1, diff1));
+        acc0 = rq8_adds_epu32_avx512(acc0, _mm512_madd_epi16(diff0, diff0));
+        acc1 = rq8_adds_epu32_avx512(acc1, _mm512_madd_epi16(diff1, diff1));
 
         if (d == 30 || d == 62 || d == 126 || d == 254)
         {
             __m512i vcut = _mm512_set1_epi32((int32_t)(uint32_t)ssd_cutoff);
-            __mmask16 m0 = _mm512_cmple_epu32_mask(acc0, vcut);
-            __mmask16 m1 = _mm512_cmple_epu32_mask(acc1, vcut);
-            if ((m0 | m1) == 0)
+            if ((_mm512_cmple_epu32_mask(acc0, vcut) | _mm512_cmple_epu32_mask(acc1, vcut)) == 0)
             {
                 return 0;
             }
         }
-    } // for (; d <= dim - 2; d += 2)
+    }
 
     if (d < dim)
     {
         __m256i v_d0 = _mm256_loadu_si256(
-            (const __m256i *)(const void *)(block_coords + d * 32)
-        );
-        __m128i b0 = _mm256_castsi256_si128(v_d0);
-        __m128i b1 = _mm256_extracti128_si256(v_d0, 1);
-
-        __m512i c0 = _mm512_cvtepi8_epi32(b0);
-        __m512i c1 = _mm512_cvtepi8_epi32(b1);
-
+            (const __m256i *)(const void *)(block_coords + d * 32));
+        __m512i c0 = _mm512_cvtepi8_epi32(_mm256_castsi256_si128(v_d0));
+        __m512i c1 = _mm512_cvtepi8_epi32(_mm256_extracti128_si256(v_d0, 1));
         __m512i vq = _mm512_set1_epi32((int32_t)query_res[d]);
         __m512i diff0 = _mm512_sub_epi32(vq, c0);
         __m512i diff1 = _mm512_sub_epi32(vq, c1);
-
-        acc0 = _mm512_add_epi32(acc0, _mm512_mullo_epi32(diff0, diff0));
-        acc1 = _mm512_add_epi32(acc1, _mm512_mullo_epi32(diff1, diff1));
-    } // if (d < dim)
+        acc0 = rq8_adds_epu32_avx512(acc0, _mm512_mullo_epi32(diff0, diff0));
+        acc1 = rq8_adds_epu32_avx512(acc1, _mm512_mullo_epi32(diff1, diff1));
+    }
 
     __m512i vcut = _mm512_set1_epi32((int32_t)(uint32_t)ssd_cutoff);
     __mmask16 m0 = _mm512_cmple_epu32_mask(acc0, vcut);

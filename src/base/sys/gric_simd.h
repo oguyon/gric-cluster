@@ -15,18 +15,20 @@ extern "C" {
 
 #if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && \
     (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__)
-#define GRIC_TARGET_AVX512      __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl")))
+#define GRIC_TARGET_AVX512      __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,fma")))
 #define GRIC_TARGET_AVX512_VNNI \
-    __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,avx512vnni")))
+    __attribute__((target("avx512f,avx512dq,avx512bw,avx512vl,avx512vnni,fma")))
 #define GRIC_TARGET_AVX2        __attribute__((target("avx2,fma")))
 #define GRIC_TARGET_AVX_VNNI    __attribute__((target("avx2,fma,avxvnni")))
 #define GRIC_HAVE_AVX512_TARGET 1
+#define GRIC_HAVE_AVX2_TARGET   1
 #else
 #define GRIC_TARGET_AVX512
 #define GRIC_TARGET_AVX512_VNNI
 #define GRIC_TARGET_AVX2
 #define GRIC_TARGET_AVX_VNNI
 #define GRIC_HAVE_AVX512_TARGET 0
+#define GRIC_HAVE_AVX2_TARGET   0
 #endif
 
 /**

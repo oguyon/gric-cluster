@@ -17,6 +17,7 @@
 #include "rabit_quant.h"
 #include "gric_bin_io.h"
 #include "gric_hash.h"
+#include "gric_simd.h"
 #include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
@@ -29,16 +30,114 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
-#if defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64))
+#if GRIC_HAVE_AVX2_TARGET
 #include <immintrin.h>
+#endif
+
+#if GRIC_HAVE_AVX2_TARGET
+/**
+ * calc_minmax_float_avx2() - AVX2 vector loop for float min/max reduction.
+ */
+GRIC_TARGET_AVX2
+static size_t calc_minmax_float_avx2(
+    const float *restrict arr,
+    size_t                n,
+    float *restrict       io_min,
+    float *restrict       io_max)
+{
+    size_t i = 0;
+    __m256 vmin0 = _mm256_set1_ps(*io_min);
+    __m256 vmin1 = vmin0;
+    __m256 vmax0 = _mm256_set1_ps(*io_max);
+    __m256 vmax1 = vmax0;
+    for (; i + 15 < n; i += 16)
+    {
+        __m256 v0 = _mm256_loadu_ps(&arr[i]);
+        __m256 v1 = _mm256_loadu_ps(&arr[i + 8]);
+        vmin0 = _mm256_min_ps(vmin0, v0);
+        vmin1 = _mm256_min_ps(vmin1, v1);
+        vmax0 = _mm256_max_ps(vmax0, v0);
+        vmax1 = _mm256_max_ps(vmax1, v1);
+    }
+    __m256 vmin = _mm256_min_ps(vmin0, vmin1);
+    __m256 vmax = _mm256_max_ps(vmax0, vmax1);
+    for (; i + 7 < n; i += 8)
+    {
+        __m256 v = _mm256_loadu_ps(&arr[i]);
+        vmin = _mm256_min_ps(vmin, v);
+        vmax = _mm256_max_ps(vmax, v);
+    }
+    __m128 vmin128 = _mm_min_ps(_mm256_castps256_ps128(vmin), _mm256_extractf128_ps(vmin, 1));
+    vmin128 = _mm_min_ps(vmin128, _mm_movehl_ps(vmin128, vmin128));
+    vmin128 = _mm_min_ss(vmin128, _mm_shuffle_ps(vmin128, vmin128, 1));
+    __m128 vmax128 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+    vmax128 = _mm_max_ps(vmax128, _mm_movehl_ps(vmax128, vmax128));
+    vmax128 = _mm_max_ss(vmax128, _mm_shuffle_ps(vmax128, vmax128, 1));
+    float fmin = _mm_cvtss_f32(vmin128);
+    float fmax = _mm_cvtss_f32(vmax128);
+    if (fmin < *io_min)
+    {
+        *io_min = fmin;
+    }
+    if (fmax > *io_max)
+    {
+        *io_max = fmax;
+    }
+    return i;
+}
+
+/**
+ * calc_minmax_double_avx2() - AVX2 vector loop for double-to-float min/max reduction.
+ */
+GRIC_TARGET_AVX2
+static size_t calc_minmax_double_avx2(
+    const double *restrict arr,
+    size_t                 n,
+    float *restrict        io_min,
+    float *restrict        io_max)
+{
+    size_t i = 0;
+    __m128 vmin0 = _mm_set1_ps(*io_min);
+    __m128 vmin1 = vmin0;
+    __m128 vmax0 = _mm_set1_ps(*io_max);
+    __m128 vmax1 = vmax0;
+    for (; i + 7 < n; i += 8)
+    {
+        __m128 vf0 = _mm256_cvtpd_ps(_mm256_loadu_pd(&arr[i]));
+        __m128 vf1 = _mm256_cvtpd_ps(_mm256_loadu_pd(&arr[i + 4]));
+        vmin0 = _mm_min_ps(vmin0, vf0);
+        vmin1 = _mm_min_ps(vmin1, vf1);
+        vmax0 = _mm_max_ps(vmax0, vf0);
+        vmax1 = _mm_max_ps(vmax1, vf1);
+    }
+    __m128 vmin = _mm_min_ps(vmin0, vmin1);
+    __m128 vmax = _mm_max_ps(vmax0, vmax1);
+    for (; i + 3 < n; i += 4)
+    {
+        __m128 vf = _mm256_cvtpd_ps(_mm256_loadu_pd(&arr[i]));
+        vmin = _mm_min_ps(vmin, vf);
+        vmax = _mm_max_ps(vmax, vf);
+    }
+    vmin = _mm_min_ps(vmin, _mm_movehl_ps(vmin, vmin));
+    vmin = _mm_min_ss(vmin, _mm_shuffle_ps(vmin, vmin, 1));
+    vmax = _mm_max_ps(vmax, _mm_movehl_ps(vmax, vmax));
+    vmax = _mm_max_ss(vmax, _mm_shuffle_ps(vmax, vmax, 1));
+    float fmin = _mm_cvtss_f32(vmin);
+    float fmax = _mm_cvtss_f32(vmax);
+    if (fmin < *io_min)
+    {
+        *io_min = fmin;
+    }
+    if (fmax > *io_max)
+    {
+        *io_max = fmax;
+    }
+    return i;
+}
 #endif
 
 /**
  * calc_minmax_float() - Compute min and max of a float array using AVX2 when available.
- * @arr:     Pointer to float array.
- * @n:       Number of elements in array.
- * @out_min: In/Out pointer to current minimum value.
- * @out_max: In/Out pointer to current maximum value.
  */
 static void calc_minmax_float(
     const float *restrict arr,
@@ -49,62 +148,12 @@ static void calc_minmax_float(
     float lmin = *out_min;
     float lmax = *out_max;
     size_t i = 0;
-
-#if defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64))
-    if (n >= 16)
+#if GRIC_HAVE_AVX2_TARGET
+    if (n >= 16 && gric_simd_level_fast() >= GRIC_SIMD_AVX2)
     {
-        __m256 vmin0 = _mm256_set1_ps(lmin);
-        __m256 vmin1 = _mm256_set1_ps(lmin);
-        __m256 vmax0 = _mm256_set1_ps(lmax);
-        __m256 vmax1 = _mm256_set1_ps(lmax);
-
-        for (; i + 15 < n; i += 16)
-        {
-            __m256 v0 = _mm256_loadu_ps(&arr[i]);
-            __m256 v1 = _mm256_loadu_ps(&arr[i + 8]);
-            vmin0 = _mm256_min_ps(vmin0, v0);
-            vmin1 = _mm256_min_ps(vmin1, v1);
-            vmax0 = _mm256_max_ps(vmax0, v0);
-            vmax1 = _mm256_max_ps(vmax1, v1);
-        }
-
-        __m256 vmin = _mm256_min_ps(vmin0, vmin1);
-        __m256 vmax = _mm256_max_ps(vmax0, vmax1);
-
-        for (; i + 7 < n; i += 8)
-        {
-            __m256 v = _mm256_loadu_ps(&arr[i]);
-            vmin = _mm256_min_ps(vmin, v);
-            vmax = _mm256_max_ps(vmax, v);
-        }
-
-        /* Horizontal min across 256-bit vector */
-        __m128 vmin_low = _mm256_castps256_ps128(vmin);
-        __m128 vmin_high = _mm256_extractf128_ps(vmin, 1);
-        __m128 vmin128 = _mm_min_ps(vmin_low, vmin_high);
-        vmin128 = _mm_min_ps(vmin128, _mm_movehl_ps(vmin128, vmin128));
-        vmin128 = _mm_min_ss(vmin128, _mm_shuffle_ps(vmin128, vmin128, 1));
-        float fmin = _mm_cvtss_f32(vmin128);
-
-        /* Horizontal max across 256-bit vector */
-        __m128 vmax_low = _mm256_castps256_ps128(vmax);
-        __m128 vmax_high = _mm256_extractf128_ps(vmax, 1);
-        __m128 vmax128 = _mm_max_ps(vmax_low, vmax_high);
-        vmax128 = _mm_max_ps(vmax128, _mm_movehl_ps(vmax128, vmax128));
-        vmax128 = _mm_max_ss(vmax128, _mm_shuffle_ps(vmax128, vmax128, 1));
-        float fmax = _mm_cvtss_f32(vmax128);
-
-        if (fmin < lmin)
-        {
-            lmin = fmin;
-        }
-        if (fmax > lmax)
-        {
-            lmax = fmax;
-        }
+        i = calc_minmax_float_avx2(arr, n, &lmin, &lmax);
     }
 #endif
-
     for (; i < n; i++)
     {
         float v = arr[i];
@@ -117,17 +166,12 @@ static void calc_minmax_float(
             lmax = v;
         }
     }
-
     *out_min = lmin;
     *out_max = lmax;
 }
 
 /**
  * calc_minmax_double() - Compute min and max of a double array converting to float.
- * @arr:     Pointer to double array.
- * @n:       Number of elements in array.
- * @out_min: In/Out pointer to current minimum value.
- * @out_max: In/Out pointer to current maximum value.
  */
 static void calc_minmax_double(
     const double *restrict arr,
@@ -138,59 +182,12 @@ static void calc_minmax_double(
     float lmin = *out_min;
     float lmax = *out_max;
     size_t i = 0;
-
-#if defined(__AVX2__) && (defined(__x86_64__) || defined(_M_X64))
-    if (n >= 8)
+#if GRIC_HAVE_AVX2_TARGET
+    if (n >= 8 && gric_simd_level_fast() >= GRIC_SIMD_AVX2)
     {
-        __m128 vmin0 = _mm_set1_ps(lmin);
-        __m128 vmin1 = _mm_set1_ps(lmin);
-        __m128 vmax0 = _mm_set1_ps(lmax);
-        __m128 vmax1 = _mm_set1_ps(lmax);
-
-        for (; i + 7 < n; i += 8)
-        {
-            __m256d vd0 = _mm256_loadu_pd(&arr[i]);
-            __m256d vd1 = _mm256_loadu_pd(&arr[i + 4]);
-            __m128 vf0 = _mm256_cvtpd_ps(vd0);
-            __m128 vf1 = _mm256_cvtpd_ps(vd1);
-            vmin0 = _mm_min_ps(vmin0, vf0);
-            vmin1 = _mm_min_ps(vmin1, vf1);
-            vmax0 = _mm_max_ps(vmax0, vf0);
-            vmax1 = _mm_max_ps(vmax1, vf1);
-        }
-
-        __m128 vmin = _mm_min_ps(vmin0, vmin1);
-        __m128 vmax = _mm_max_ps(vmax0, vmax1);
-
-        for (; i + 3 < n; i += 4)
-        {
-            __m256d vd = _mm256_loadu_pd(&arr[i]);
-            __m128 vf = _mm256_cvtpd_ps(vd);
-            vmin = _mm_min_ps(vmin, vf);
-            vmax = _mm_max_ps(vmax, vf);
-        }
-
-        /* Horizontal min */
-        vmin = _mm_min_ps(vmin, _mm_movehl_ps(vmin, vmin));
-        vmin = _mm_min_ss(vmin, _mm_shuffle_ps(vmin, vmin, 1));
-        float fmin = _mm_cvtss_f32(vmin);
-
-        /* Horizontal max */
-        vmax = _mm_max_ps(vmax, _mm_movehl_ps(vmax, vmax));
-        vmax = _mm_max_ss(vmax, _mm_shuffle_ps(vmax, vmax, 1));
-        float fmax = _mm_cvtss_f32(vmax);
-
-        if (fmin < lmin)
-        {
-            lmin = fmin;
-        }
-        if (fmax > lmax)
-        {
-            lmax = fmax;
-        }
+        i = calc_minmax_double_avx2(arr, n, &lmin, &lmax);
     }
 #endif
-
     for (; i < n; i++)
     {
         float v = (float)arr[i];
@@ -203,7 +200,6 @@ static void calc_minmax_double(
             lmax = v;
         }
     }
-
     *out_min = lmin;
     *out_max = lmax;
 }
@@ -1505,12 +1501,10 @@ int knn_model_build_or_load_rq8(
         if (loaded_frames != N || model->rq8_params.dim != dim ||
             loaded_fingerprint != expected_fingerprint)
         {
-            fprintf(stderr,
-                    "Error: RQ8 sidecar mismatch (loaded %ld frames, dim %ld, "
+            fprintf(stderr, "Error: RQ8 sidecar mismatch (loaded %ld frames, dim %ld, "
                     "fingerprint 0x%016llx; expected %ld, %ld, 0x%016llx)\n",
-                    loaded_frames, model->rq8_params.dim,
-                    (unsigned long long)loaded_fingerprint, N, dim,
-                    (unsigned long long)expected_fingerprint);
+                    loaded_frames, model->rq8_params.dim, (unsigned long long)loaded_fingerprint,
+                    N, dim, (unsigned long long)expected_fingerprint);
             free(model->rq8_dataset_buffer);
             model->rq8_dataset_buffer = NULL;
             return -1;
@@ -1520,8 +1514,8 @@ int knn_model_build_or_load_rq8(
             printf("Loaded RQ8 dataset sidecar: %ld frames, rlim: %.4f, scale: %.6f\n",
                    N, model->rq8_params.rlim, model->rq8_params.scale);
         }
-
-        if (knn_model_build_transposed_rq8(model, config) != 0)
+        if (knn_model_build_rq8_cluster_layout(model, config) != 0 ||
+            knn_model_build_transposed_rq8(model, config) != 0)
         {
             return -1;
         }
@@ -1817,7 +1811,6 @@ int knn_model_build_or_load_pq(
     {
         return 0;
     }
-
     long N = model->total_dataset_frames;
     long dim = model->frame_elements;
     if (N <= 0 || dim <= 0)
@@ -1835,14 +1828,16 @@ int knn_model_build_or_load_pq(
             fprintf(stderr, "Error: Failed to load PQ sidecar '%s'\n", config->pq_load_path);
             return -1;
         }
-
         if (loaded_frames != N || model->pq_codebook->dim != dim)
         {
             fprintf(stderr, "Error: PQ sidecar dimension mismatch (%ldx%ld vs %ldx%ld)\n",
                     loaded_frames, model->pq_codebook->dim, N, dim);
+            pq_codebook_free(model->pq_codebook);
+            model->pq_codebook = NULL;
+            free(model->pq_transposed_buffer);
+            model->pq_transposed_buffer = NULL;
             return -1;
         }
-
         /* Re-map transposed pointers to clusters */
         int M = model->num_clusters;
         int m = model->pq_codebook->m;
@@ -1856,7 +1851,6 @@ int knn_model_build_or_load_pq(
                 (model->pq_transposed_buffer + cur_offset) : NULL;
             cur_offset += (size_t)n_blocks * (size_t)m * PQ_FASTSCAN_BLOCK_SIZE;
         } // for (int c = 0; c < M; c++)
-
         if (config->verbose_level >= 1)
         {
             printf("Loaded PQ sidecar: %ld frames, m=%d, d_sub=%d, K=%d\n",
@@ -1869,41 +1863,22 @@ int knn_model_build_or_load_pq(
     int m = config->pq_m;
     if (m <= 0)
     {
-        if (dim >= 64 && (dim % 16 == 0))
-        {
-            m = 16;
-        }
-        else if (dim >= 32 && (dim % 8 == 0))
-        {
-            m = 8;
-        }
-        else if (dim >= 16 && (dim % 4 == 0))
-        {
-            m = (int)(dim / 4);
-        }
-        else if (dim % 2 == 0)
-        {
-            m = (int)(dim / 2);
-        }
-        else
-        {
-            m = 1;
-        }
+        m = (dim >= 64 && (dim % 16 == 0)) ? 16 :
+            (dim >= 32 && (dim % 8 == 0))  ? 8 :
+            (dim >= 16 && (dim % 4 == 0))  ? (int)(dim / 4) :
+            ((dim % 2 == 0) ? (int)(dim / 2) : 1);
     }
-
     if ((dim % m) != 0)
     {
         fprintf(stderr, "Error: PQ subquantizers m=%d does not divide dim=%ld\n", m, dim);
         return -1;
     }
-
     int K = (config->pq_bits == 8) ? 256 : 16;
     model->pq_codebook = pq_codebook_alloc(dim, m, K);
     if (model->pq_codebook == NULL)
     {
         return -1;
     }
-
     /* Collect training sample */
     long num_train = (N < 1000) ? N : 1000;
     float *train_data = (float *)malloc((size_t)num_train * (size_t)dim * sizeof(float));
@@ -1911,7 +1886,6 @@ int knn_model_build_or_load_pq(
     {
         return -1;
     }
-
     if (model->dataset_buffer != NULL)
     {
         for (long i = 0; i < num_train; i++)
@@ -1940,7 +1914,14 @@ int knn_model_build_or_load_pq(
             free(train_data);
             return -1;
         }
-        void *tmp_frame = malloc((size_t)dim * (model->is_double ? sizeof(double) : sizeof(float)));
+        size_t elem_sz = model->is_double ? sizeof(double) : sizeof(float);
+        void *tmp_frame = malloc((size_t)dim * elem_sz);
+        if (tmp_frame == NULL)
+        {
+            knn_reader_close(&reader);
+            free(train_data);
+            return -1;
+        }
         for (long i = 0; i < num_train; i++)
         {
             if (knn_reader_read_frame(&reader, i, tmp_frame) == 0)
@@ -1962,27 +1943,23 @@ int knn_model_build_or_load_pq(
         free(tmp_frame);
         knn_reader_close(&reader);
     }
-
     if (config->verbose_level >= 1)
     {
         printf("Training PQ codebook on %ld sample frames (m=%d, d_sub=%d, K=%d)...\n",
                num_train, m, model->pq_codebook->d_sub, K);
     }
-
     if (pq_train_codebook(model->pq_codebook, train_data, num_train, 15) != 0)
     {
         free(train_data);
         return -1;
     }
     free(train_data);
-
     /* Allocate and quantize full dataset */
     model->pq_dataset_buffer = (uint8_t *)malloc((size_t)N * (size_t)m);
     if (model->pq_dataset_buffer == NULL)
     {
         return -1;
     }
-
     if (model->dataset_buffer != NULL)
     {
 #ifdef _OPENMP
@@ -2011,7 +1988,13 @@ int knn_model_build_or_load_pq(
         {
             return -1;
         }
-        void *tmp_frame = malloc((size_t)dim * (model->is_double ? sizeof(double) : sizeof(float)));
+        size_t elem_sz = model->is_double ? sizeof(double) : sizeof(float);
+        void *tmp_frame = malloc((size_t)dim * elem_sz);
+        if (tmp_frame == NULL)
+        {
+            knn_reader_close(&reader);
+            return -1;
+        }
         for (long i = 0; i < N; i++)
         {
             if (knn_reader_read_frame(&reader, i, tmp_frame) == 0)
@@ -2030,12 +2013,10 @@ int knn_model_build_or_load_pq(
         free(tmp_frame);
         knn_reader_close(&reader);
     }
-
     if (knn_model_build_transposed_pq(model, config) != 0)
     {
         return -1;
     }
-
     if (config->pq_save_path != NULL)
     {
         if (pq_save_sidecar(config->pq_save_path, model->pq_codebook,
@@ -2048,7 +2029,6 @@ int knn_model_build_or_load_pq(
             printf("Saved PQ sidecar to '%s'\n", config->pq_save_path);
         }
     }
-
     return 0;
 }
 
@@ -2067,7 +2047,6 @@ int knn_model_build_or_load_rabitq(
     {
         return 0;
     }
-
     long N = model->total_dataset_frames;
     long dim = model->frame_elements;
     if (N <= 0 || dim <= 0)
@@ -2087,19 +2066,21 @@ int knn_model_build_or_load_rabitq(
                     config->rabitq_load_path);
             return -1;
         }
-
         if (loaded_frames != N || model->rabitq_params.dim != dim)
         {
             fprintf(stderr, "Error: RaBitQ sidecar dimension mismatch (%ldx%ld vs %ldx%ld)\n",
                     loaded_frames, model->rabitq_params.dim, N, dim);
+            free(model->rabitq_meta_buffer);
+            model->rabitq_meta_buffer = NULL;
+            free(model->rabitq_dataset_buffer);
+            model->rabitq_dataset_buffer = NULL;
+            rabitq_free_params(&model->rabitq_params);
             return -1;
         }
-
         if (knn_model_build_transposed_rabitq(model, config) != 0)
         {
             return -1;
         }
-
         if (config->verbose_level >= 1)
         {
             printf("Loaded RaBitQ sidecar: %ld frames, dim=%ld (pad=%ld), bits=%d\n",
@@ -2114,16 +2095,18 @@ int knn_model_build_or_load_rabitq(
     {
         return -1;
     }
-
     size_t code_bytes = model->rabitq_params.code_bytes_per_vec;
     model->rabitq_dataset_buffer = (uint8_t *)malloc((size_t)N * code_bytes);
     model->rabitq_meta_buffer = (RaBitQMeta *)malloc((size_t)N * sizeof(RaBitQMeta));
-
     if (model->rabitq_dataset_buffer == NULL || model->rabitq_meta_buffer == NULL)
     {
+        free(model->rabitq_dataset_buffer);
+        model->rabitq_dataset_buffer = NULL;
+        free(model->rabitq_meta_buffer);
+        model->rabitq_meta_buffer = NULL;
+        rabitq_free_params(&model->rabitq_params);
         return -1;
     }
-
     if (model->dataset_buffer != NULL)
     {
 #ifdef _OPENMP
@@ -2133,7 +2116,6 @@ int knn_model_build_or_load_rabitq(
         {
             uint8_t *dst_code = model->rabitq_dataset_buffer + (size_t)i * code_bytes;
             RaBitQMeta *dst_meta = &model->rabitq_meta_buffer[i];
-
             if (model->is_double)
             {
                 const double *src = (const double *)model->dataset_buffer + i * dim;
@@ -2154,7 +2136,6 @@ int knn_model_build_or_load_rabitq(
         {
             return -1;
         }
-
         size_t elem_size = model->is_double ? sizeof(double) : sizeof(float);
         void *tmp_frame = malloc((size_t)dim * elem_size);
         if (tmp_frame == NULL)
@@ -2162,38 +2143,31 @@ int knn_model_build_or_load_rabitq(
             knn_reader_close(&reader);
             return -1;
         }
-
         for (long i = 0; i < N; i++)
         {
             if (knn_reader_read_frame(&reader, i, tmp_frame) == 0)
             {
                 uint8_t *dst_code = model->rabitq_dataset_buffer + (size_t)i * code_bytes;
                 RaBitQMeta *dst_meta = &model->rabitq_meta_buffer[i];
-
                 if (model->is_double)
                 {
-                    rabitq_quantize_vector_double(
-                        (const double *)tmp_frame, dst_code, dst_meta, &model->rabitq_params
-                    );
+                    rabitq_quantize_vector_double((const double *)tmp_frame, dst_code, dst_meta,
+                                                  &model->rabitq_params);
                 }
                 else
                 {
-                    rabitq_quantize_vector_float(
-                        (const float *)tmp_frame, dst_code, dst_meta, &model->rabitq_params
-                    );
+                    rabitq_quantize_vector_float((const float *)tmp_frame, dst_code, dst_meta,
+                                                 &model->rabitq_params);
                 }
             }
         } // for (long i = 0; i < N; i++)
-
         free(tmp_frame);
         knn_reader_close(&reader);
     }
-
     if (knn_model_build_transposed_rabitq(model, config) != 0)
     {
         return -1;
     }
-
     if (config->rabitq_save_path != NULL)
     {
         if (rabitq_save_sidecar(config->rabitq_save_path, &model->rabitq_params,
@@ -2207,7 +2181,6 @@ int knn_model_build_or_load_rabitq(
             printf("Saved RaBitQ sidecar to '%s'\n", config->rabitq_save_path);
         }
     }
-
     return 0;
 }
 

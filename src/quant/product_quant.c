@@ -5,9 +5,9 @@
 
 #define _POSIX_C_SOURCE 200809L
 #include "product_quant.h"
-#include <alloca.h>
 #include <float.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,7 +99,14 @@ PQCodebook *pq_codebook_alloc(
     cb->k_centroids = k_centroids;
     cb->is_4bit = (k_centroids == 16) ? 1 : 0;
 
-    size_t total_c_floats = (size_t)m * (size_t)k_centroids * (size_t)cb->d_sub;
+    size_t sub_elems = (size_t)m * (size_t)k_centroids;
+    if (sub_elems > SIZE_MAX / (size_t)cb->d_sub ||
+        sub_elems * (size_t)cb->d_sub > SIZE_MAX / sizeof(float))
+    {
+        free(cb);
+        return NULL;
+    }
+    size_t total_c_floats = sub_elems * (size_t)cb->d_sub;
     cb->centroids = (float *)malloc(total_c_floats * sizeof(float));
     cb->sub_radius = (float *)calloc((size_t)m, sizeof(float));
 
@@ -143,24 +150,18 @@ void pq_codebook_free(
     free(codebook);
 }
 
+#if GRIC_HAVE_AVX2_TARGET
 /**
- * pq_sub_dist_sq_float() - Compute squared distance between float subvector and centroid.
- * @sub_vec: Pointer to float subvector.
- * @cent:    Pointer to centroid float array.
- * @d_sub:   Subvector dimensionality.
- *
- * Return: Squared Euclidean distance.
+ * pq_sub_dist_sq_float_avx2() - AVX2 squared distance between float subvector and centroid.
  */
-static inline float pq_sub_dist_sq_float(
+GRIC_TARGET_AVX2
+static inline float pq_sub_dist_sq_float_avx2(
     const float *restrict sub_vec,
     const float *restrict cent,
     int                   d_sub)
 {
     float d2 = 0.0f;
     int j = 0;
-
-#if defined(__AVX__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
     if (d_sub >= 8)
     {
         __m256 vacc = _mm256_setzero_ps();
@@ -169,11 +170,7 @@ static inline float pq_sub_dist_sq_float(
             __m256 vq = _mm256_loadu_ps(&sub_vec[j]);
             __m256 vc = _mm256_loadu_ps(&cent[j]);
             __m256 diff = _mm256_sub_ps(vq, vc);
-#ifdef __FMA__
             vacc = _mm256_fmadd_ps(diff, diff, vacc);
-#else
-            vacc = _mm256_add_ps(vacc, _mm256_mul_ps(diff, diff));
-#endif
         }
         __m128 lo = _mm256_castps256_ps128(vacc);
         __m128 hi = _mm256_extractf128_ps(vacc, 1);
@@ -182,35 +179,25 @@ static inline float pq_sub_dist_sq_float(
         s128 = _mm_add_ss(s128, _mm_shuffle_ps(s128, s128, 1));
         d2 += _mm_cvtss_f32(s128);
     }
-#endif
-
     for (; j < d_sub; j++)
     {
         float diff = sub_vec[j] - cent[j];
         d2 += diff * diff;
     }
-
     return d2;
 }
 
 /**
- * pq_sub_dist_sq_double() - Compute squared distance between double subvector and float centroid.
- * @sub_vec: Pointer to double subvector.
- * @cent:    Pointer to centroid float array.
- * @d_sub:   Subvector dimensionality.
- *
- * Return: Squared Euclidean distance as float.
+ * pq_sub_dist_sq_double_avx2() - AVX2 squared distance between double subvector and centroid.
  */
-static inline float pq_sub_dist_sq_double(
+GRIC_TARGET_AVX2
+static inline float pq_sub_dist_sq_double_avx2(
     const double *restrict sub_vec,
-    const float *restrict  cent,
+    const float  *restrict cent,
     int                    d_sub)
 {
     float d2 = 0.0f;
     int j = 0;
-
-#if defined(__AVX__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
     if (d_sub >= 4)
     {
         __m256d vacc = _mm256_setzero_pd();
@@ -220,25 +207,65 @@ static inline float pq_sub_dist_sq_double(
             __m128 vc_f = _mm_loadu_ps(&cent[j]);
             __m256d vc = _mm256_cvtps_pd(vc_f);
             __m256d diff = _mm256_sub_pd(vq, vc);
-#ifdef __FMA__
             vacc = _mm256_fmadd_pd(diff, diff, vacc);
-#else
-            vacc = _mm256_add_pd(vacc, _mm256_mul_pd(diff, diff));
-#endif
         }
         __m128d lo = _mm256_castpd256_pd128(vacc);
         __m128d hi = _mm256_extractf128_pd(vacc, 1);
         __m128d s128 = _mm_add_pd(lo, hi);
         d2 += (float)_mm_cvtsd_f64(_mm_add_sd(s128, _mm_unpackhi_pd(s128, s128)));
     }
-#endif
-
     for (; j < d_sub; j++)
     {
         float diff = (float)sub_vec[j] - cent[j];
         d2 += diff * diff;
     }
+    return d2;
+}
+#endif // GRIC_HAVE_AVX2_TARGET
 
+/**
+ * pq_sub_dist_sq_float() - Compute squared distance between float subvector and centroid.
+ */
+static inline float pq_sub_dist_sq_float(
+    const float *restrict sub_vec,
+    const float *restrict cent,
+    int                   d_sub)
+{
+#if GRIC_HAVE_AVX2_TARGET
+    if (gric_get_simd_level() >= GRIC_SIMD_AVX2)
+    {
+        return pq_sub_dist_sq_float_avx2(sub_vec, cent, d_sub);
+    }
+#endif
+    float d2 = 0.0f;
+    for (int j = 0; j < d_sub; j++)
+    {
+        float diff = sub_vec[j] - cent[j];
+        d2 += diff * diff;
+    }
+    return d2;
+}
+
+/**
+ * pq_sub_dist_sq_double() - Compute squared distance between double subvector and float centroid.
+ */
+static inline float pq_sub_dist_sq_double(
+    const double *restrict sub_vec,
+    const float  *restrict cent,
+    int                    d_sub)
+{
+#if GRIC_HAVE_AVX2_TARGET
+    if (gric_get_simd_level() >= GRIC_SIMD_AVX2)
+    {
+        return pq_sub_dist_sq_double_avx2(sub_vec, cent, d_sub);
+    }
+#endif
+    float d2 = 0.0f;
+    for (int j = 0; j < d_sub; j++)
+    {
+        float diff = (float)sub_vec[j] - cent[j];
+        d2 += diff * diff;
+    }
     return d2;
 }
 
@@ -482,86 +509,20 @@ void pq_quantize_frame_double(
     } // for (int s = 0; s < m; s++)
 }
 
-#if GRIC_HAVE_AVX512_TARGET
+#define PQ_D2_STACK_CAP 4096
+
 /**
- * pq_build_query_lut_float_avx512() - Build scaled 8-bit query LUT using AVX-512.
- * @query:    Active query float vector [dim].
- * @codebook: Active trained PQCodebook.
- * @lut:      Output PQLookupTable initialized with scaled uint8 distances.
- * @cur_tau:  Current dynamic k-NN distance pruning threshold.
+ * pq_scale_lut_u8() - Scale unquantized float squared distances into 8-bit FastScan LUT.
  */
-GRIC_TARGET_AVX512
-static void pq_build_query_lut_float_avx512(
-    const float      *restrict query,
-    const PQCodebook *restrict codebook,
-    PQLookupTable    *restrict lut,
-    double                     cur_tau)
+static void pq_scale_lut_u8(
+    const float   *restrict d2_float,
+    int                     m,
+    int                     K,
+    float                   max_d2,
+    double                  cur_tau,
+    PQLookupTable *restrict lut)
 {
-    int m = codebook->m;
-    int d_sub = codebook->d_sub;
-    int K = codebook->k_centroids;
-
-    lut->m = m;
-    lut->k_centroids = K;
-
-    /* Compute unscaled float squared distances */
-    float *d2_float = (float *)alloca((size_t)m * (size_t)K * sizeof(float));
-    float max_d2 = 0.0f;
-
-    for (int s = 0; s < m; s++)
-    {
-        const float *q_sub = query + (long)s * d_sub;
-        const float *c_base = codebook->centroids + (size_t)s * (size_t)K * (size_t)d_sub;
-
-        for (int k = 0; k < K; k++)
-        {
-            const float *cent = c_base + k * d_sub;
-            float d2 = 0.0f;
-            int j = 0;
-
-            if (d_sub >= 16)
-            {
-                __m512 vacc = _mm512_setzero_ps();
-                for (; j <= d_sub - 16; j += 16)
-                {
-                    __m512 vq = _mm512_loadu_ps(&q_sub[j]);
-                    __m512 vc = _mm512_loadu_ps(&cent[j]);
-                    __m512 diff = _mm512_sub_ps(vq, vc);
-                    vacc = _mm512_fmadd_ps(diff, diff, vacc);
-                }
-                d2 += _mm512_reduce_add_ps(vacc);
-            }
-
-            if (j <= d_sub - 8)
-            {
-                __m256 vq = _mm256_loadu_ps(&q_sub[j]);
-                __m256 vc = _mm256_loadu_ps(&cent[j]);
-                __m256 diff = _mm256_sub_ps(vq, vc);
-                __m256 vacc256 = _mm256_mul_ps(diff, diff);
-                __m128 lo = _mm256_castps256_ps128(vacc256);
-                __m128 hi = _mm256_extractf128_ps(vacc256, 1);
-                __m128 s128 = _mm_add_ps(lo, hi);
-                s128 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
-                s128 = _mm_add_ss(s128, _mm_shuffle_ps(s128, s128, 1));
-                d2 += _mm_cvtss_f32(s128);
-                j += 8;
-            }
-
-            for (; j < d_sub; j++)
-            {
-                float diff = q_sub[j] - cent[j];
-                d2 += diff * diff;
-            }
-
-            d2_float[s * K + k] = d2;
-            if (d2 > max_d2)
-            {
-                max_d2 = d2;
-            }
-        } // for (int k = 0; k < K; k++)
-    } // for (int s = 0; s < m; s++)
-
-    float target_max = (float)(m) * max_d2;
+    float target_max = (float)m * max_d2;
     if (cur_tau > 0.0)
     {
         float tau_sq = (float)(cur_tau * cur_tau);
@@ -570,263 +531,6 @@ static void pq_build_query_lut_float_avx512(
             target_max = tau_sq * 1.5f;
         }
     }
-
-    if (target_max < 1e-6f)
-    {
-        target_max = 1.0f;
-    }
-
-    lut->scale = 255.0f / target_max;
-    lut->inv_scale = target_max / 255.0f;
-
-    int total_lut = m * K;
-    int idx = 0;
-
-    __m512 vscale = _mm512_set1_ps(lut->scale);
-    __m512 vzero = _mm512_setzero_ps();
-    __m512 v255 = _mm512_set1_ps(255.0f);
-
-    for (; idx <= total_lut - 16; idx += 16)
-    {
-        __m512 f = _mm512_loadu_ps(&d2_float[idx]);
-        __m512 scaled = _mm512_mul_ps(f, vscale);
-        scaled = _mm512_max_ps(vzero, _mm512_min_ps(v255, scaled));
-        __m512i i32 = _mm512_cvttps_epi32(scaled);
-        __m128i u8 = _mm512_cvtepi32_epi8(i32);
-        _mm_storeu_si128((__m128i *)&lut->lut_u8[idx], u8);
-    }
-
-    for (; idx < total_lut; idx++)
-    {
-        float val = d2_float[idx] * lut->scale;
-        if (val > 255.0f)
-        {
-            val = 255.0f;
-        }
-        lut->lut_u8[idx] = (uint8_t)val;
-    }
-}
-
-/**
- * pq_build_query_lut_double_avx512() - Build scaled 8-bit query LUT from double using AVX-512.
- * @query:    Active query double vector [dim].
- * @codebook: Active trained PQCodebook.
- * @lut:      Output PQLookupTable initialized with scaled uint8 distances.
- * @cur_tau:  Current dynamic k-NN distance pruning threshold.
- */
-GRIC_TARGET_AVX512
-static void pq_build_query_lut_double_avx512(
-    const double     *restrict query,
-    const PQCodebook *restrict codebook,
-    PQLookupTable    *restrict lut,
-    double                     cur_tau)
-{
-    int m = codebook->m;
-    int d_sub = codebook->d_sub;
-    int K = codebook->k_centroids;
-
-    lut->m = m;
-    lut->k_centroids = K;
-
-    float *d2_float = (float *)alloca((size_t)m * (size_t)K * sizeof(float));
-    float max_d2 = 0.0f;
-
-    for (int s = 0; s < m; s++)
-    {
-        const double *q_sub = query + (long)s * d_sub;
-        const float *c_base = codebook->centroids + (size_t)s * (size_t)K * (size_t)d_sub;
-
-        for (int k = 0; k < K; k++)
-        {
-            const float *cent = c_base + k * d_sub;
-            float d2 = 0.0f;
-            int j = 0;
-
-            if (d_sub >= 8)
-            {
-                __m512d vacc = _mm512_setzero_pd();
-                for (; j <= d_sub - 8; j += 8)
-                {
-                    __m512d vq = _mm512_loadu_pd(&q_sub[j]);
-                    __m256 vc_f = _mm256_loadu_ps(&cent[j]);
-                    __m512d vc = _mm512_cvtps_pd(vc_f);
-                    __m512d diff = _mm512_sub_pd(vq, vc);
-                    vacc = _mm512_fmadd_pd(diff, diff, vacc);
-                }
-                d2 += (float)_mm512_reduce_add_pd(vacc);
-            }
-
-            if (j <= d_sub - 4)
-            {
-                __m256d vq = _mm256_loadu_pd(&q_sub[j]);
-                __m128 vc_f = _mm_loadu_ps(&cent[j]);
-                __m256d vc = _mm256_cvtps_pd(vc_f);
-                __m256d diff = _mm256_sub_pd(vq, vc);
-                __m256d vacc256 = _mm256_mul_pd(diff, diff);
-                __m128d lo = _mm256_castpd256_pd128(vacc256);
-                __m128d hi = _mm256_extractf128_pd(vacc256, 1);
-                __m128d s128 = _mm_add_pd(lo, hi);
-                d2 += (float)_mm_cvtsd_f64(_mm_add_sd(s128, _mm_unpackhi_pd(s128, s128)));
-                j += 4;
-            }
-
-            for (; j < d_sub; j++)
-            {
-                float diff = (float)q_sub[j] - cent[j];
-                d2 += diff * diff;
-            }
-
-            d2_float[s * K + k] = d2;
-            if (d2 > max_d2)
-            {
-                max_d2 = d2;
-            }
-        } // for (int k = 0; k < K; k++)
-    } // for (int s = 0; s < m; s++)
-
-    float target_max = (float)(m) * max_d2;
-    if (cur_tau > 0.0)
-    {
-        float tau_sq = (float)(cur_tau * cur_tau);
-        if (tau_sq * 1.5f < target_max)
-        {
-            target_max = tau_sq * 1.5f;
-        }
-    }
-
-    if (target_max < 1e-6f)
-    {
-        target_max = 1.0f;
-    }
-
-    lut->scale = 255.0f / target_max;
-    lut->inv_scale = target_max / 255.0f;
-
-    int total_lut_d = m * K;
-    int idx_d = 0;
-
-    __m512 vscale = _mm512_set1_ps(lut->scale);
-    __m512 vzero = _mm512_setzero_ps();
-    __m512 v255 = _mm512_set1_ps(255.0f);
-
-    for (; idx_d <= total_lut_d - 16; idx_d += 16)
-    {
-        __m512 f = _mm512_loadu_ps(&d2_float[idx_d]);
-        __m512 scaled = _mm512_mul_ps(f, vscale);
-        scaled = _mm512_max_ps(vzero, _mm512_min_ps(v255, scaled));
-        __m512i i32 = _mm512_cvttps_epi32(scaled);
-        __m128i u8 = _mm512_cvtepi32_epi8(i32);
-        _mm_storeu_si128((__m128i *)&lut->lut_u8[idx_d], u8);
-    }
-
-    for (; idx_d < total_lut_d; idx_d++)
-    {
-        float val = d2_float[idx_d] * lut->scale;
-        if (val > 255.0f)
-        {
-            val = 255.0f;
-        }
-        lut->lut_u8[idx_d] = (uint8_t)val;
-    }
-}
-#endif // GRIC_HAVE_AVX512_TARGET
-
-/**
- * pq_build_query_lut_float() - Build scaled 8-bit query distance lookup table (LUT).
- * @query:    Active query vector [dim].
- * @codebook: Active trained PQCodebook.
- * @lut:      Output PQLookupTable initialized with scaled uint8 distances.
- * @cur_tau:  Current dynamic k-NN distance pruning threshold.
- *
- * Purpose & Context ("What is this used for?"):
- * Invoked once per query frame at the start of Asymmetric Distance Computation (ADC).
- * Precalculates squared Euclidean distances from each subvector of the query to all centroids,
- * dynamically quantizing them into an 8-bit LUT that resides in L1 CPU cache for FastScan.
- */
-void pq_build_query_lut_float(
-    const float      *restrict query,
-    const PQCodebook *restrict codebook,
-    PQLookupTable    *restrict lut,
-    double                     cur_tau)
-{
-#if GRIC_HAVE_AVX512_TARGET
-    if (gric_get_simd_level() >= GRIC_SIMD_AVX512)
-    {
-        pq_build_query_lut_float_avx512(query, codebook, lut, cur_tau);
-        return;
-    }
-#endif
-
-    int m = codebook->m;
-    int d_sub = codebook->d_sub;
-    int K = codebook->k_centroids;
-
-    lut->m = m;
-    lut->k_centroids = K;
-
-    /* Compute unscaled float squared distances */
-    float *d2_float = (float *)alloca((size_t)m * (size_t)K * sizeof(float));
-    float max_d2 = 0.0f;
-
-    for (int s = 0; s < m; s++)
-    {
-        const float *q_sub = query + (long)s * d_sub;
-        const float *c_base = codebook->centroids + (size_t)s * (size_t)K * (size_t)d_sub;
-
-        for (int k = 0; k < K; k++)
-        {
-            const float *cent = c_base + k * d_sub;
-            float d2 = 0.0f;
-            int j = 0;
-
-#if defined(__AVX__)
-            if (d_sub >= 8)
-            {
-                __m256 vacc = _mm256_setzero_ps();
-                for (; j <= d_sub - 8; j += 8)
-                {
-                    __m256 vq = _mm256_loadu_ps(&q_sub[j]);
-                    __m256 vc = _mm256_loadu_ps(&cent[j]);
-                    __m256 diff = _mm256_sub_ps(vq, vc);
-#ifdef __FMA__
-                    vacc = _mm256_fmadd_ps(diff, diff, vacc);
-#else
-                    vacc = _mm256_add_ps(vacc, _mm256_mul_ps(diff, diff));
-#endif
-                }
-                __m128 lo = _mm256_castps256_ps128(vacc);
-                __m128 hi = _mm256_extractf128_ps(vacc, 1);
-                __m128 s128 = _mm_add_ps(lo, hi);
-                s128 = _mm_add_ps(s128, _mm_movehl_ps(s128, s128));
-                s128 = _mm_add_ss(s128, _mm_shuffle_ps(s128, s128, 1));
-                d2 += _mm_cvtss_f32(s128);
-            }
-#endif
-            for (; j < d_sub; j++)
-            {
-                float diff = q_sub[j] - cent[j];
-                d2 += diff * diff;
-            } // for (int j = 0; j < d_sub; j++)
-
-            d2_float[s * K + k] = d2;
-            if (d2 > max_d2)
-            {
-                max_d2 = d2;
-            }
-        } // for (int k = 0; k < K; k++)
-    } // for (int s = 0; s < m; s++)
-
-    /* Scale so that sum of m entries fits in uint8_t [0..255] */
-    float target_max = (float)(m) * max_d2;
-    if (cur_tau > 0.0)
-    {
-        float tau_sq = (float)(cur_tau * cur_tau);
-        if (tau_sq * 1.5f < target_max)
-        {
-            target_max = tau_sq * 1.5f;
-        }
-    }
-
     if (target_max < 1e-6f)
     {
         target_max = 1.0f;
@@ -852,40 +556,243 @@ void pq_build_query_lut_float(
             _mm_mul_ps(_mm_loadu_ps(&d2_float[idx + 8]), vscale)));
         __m128 f3 = _mm_min_ps(v255, _mm_max_ps(vzero,
             _mm_mul_ps(_mm_loadu_ps(&d2_float[idx + 12]), vscale)));
-
-        __m128i i0 = _mm_cvttps_epi32(f0);
-        __m128i i1 = _mm_cvttps_epi32(f1);
-        __m128i i2 = _mm_cvttps_epi32(f2);
-        __m128i i3 = _mm_cvttps_epi32(f3);
-
-        __m128i p01 = _mm_packus_epi32(i0, i1);
-        __m128i p23 = _mm_packus_epi32(i2, i3);
-        __m128i u8 = _mm_packus_epi16(p01, p23);
-        _mm_storeu_si128((__m128i *)&lut->lut_u8[idx], u8);
+        __m128i p01 = _mm_packs_epi32(_mm_cvttps_epi32(f0), _mm_cvttps_epi32(f1));
+        __m128i p23 = _mm_packs_epi32(_mm_cvttps_epi32(f2), _mm_cvttps_epi32(f3));
+        _mm_storeu_si128((__m128i *)&lut->lut_u8[idx], _mm_packus_epi16(p01, p23));
     }
 #endif
 
     for (; idx < total_lut; idx++)
     {
         float val = d2_float[idx] * lut->scale;
-        if (val > 255.0f)
+        lut->lut_u8[idx] = (uint8_t)((val > 255.0f) ? 255.0f : ((val < 0.0f) ? 0.0f : val));
+    }
+}
+
+#if GRIC_HAVE_AVX512_TARGET
+/**
+ * pq_build_query_lut_float_avx512() - Build scaled 8-bit query LUT using AVX-512.
+ */
+GRIC_TARGET_AVX512
+static void pq_build_query_lut_float_avx512(
+    const float      *restrict query,
+    const PQCodebook *restrict codebook,
+    PQLookupTable    *restrict lut,
+    double                     cur_tau)
+{
+    int m = codebook->m;
+    int d_sub = codebook->d_sub;
+    int K = codebook->k_centroids;
+    lut->m = m;
+    lut->k_centroids = K;
+    if (m <= 0 || K <= 0 || d_sub <= 0)
+    {
+        return;
+    }
+
+    size_t total_lut = (size_t)m * (size_t)K;
+    float d2_stack[PQ_D2_STACK_CAP];
+    float *d2_float = (total_lut <= PQ_D2_STACK_CAP) ?
+                      d2_stack : (float *)malloc(total_lut * sizeof(float));
+    if (d2_float == NULL)
+    {
+        return;
+    }
+
+    float max_d2 = 0.0f;
+    for (int s = 0; s < m; s++)
+    {
+        const float *q_sub = query + (long)s * d_sub;
+        const float *c_base = codebook->centroids + (size_t)s * (size_t)K * (size_t)d_sub;
+        for (int k = 0; k < K; k++)
         {
-            val = 255.0f;
+            const float *cent = c_base + k * d_sub;
+            float d2 = 0.0f;
+            int j = 0;
+            if (d_sub >= 16)
+            {
+                __m512 vacc = _mm512_setzero_ps();
+                for (; j <= d_sub - 16; j += 16)
+                {
+                    __m512 diff = _mm512_sub_ps(_mm512_loadu_ps(&q_sub[j]),
+                                                _mm512_loadu_ps(&cent[j]));
+                    vacc = _mm512_fmadd_ps(diff, diff, vacc);
+                }
+                d2 += _mm512_reduce_add_ps(vacc);
+            }
+            for (; j < d_sub; j++)
+            {
+                float diff = q_sub[j] - cent[j];
+                d2 += diff * diff;
+            }
+            d2_float[s * K + k] = d2;
+            if (d2 > max_d2)
+            {
+                max_d2 = d2;
+            }
         }
-        lut->lut_u8[idx] = (uint8_t)val;
+    }
+
+    pq_scale_lut_u8(d2_float, m, K, max_d2, cur_tau, lut);
+    if (d2_float != d2_stack)
+    {
+        free(d2_float);
+    }
+}
+
+/**
+ * pq_build_query_lut_double_avx512() - Build scaled 8-bit query LUT from double using AVX-512.
+ */
+GRIC_TARGET_AVX512
+static void pq_build_query_lut_double_avx512(
+    const double     *restrict query,
+    const PQCodebook *restrict codebook,
+    PQLookupTable    *restrict lut,
+    double                     cur_tau)
+{
+    int m = codebook->m;
+    int d_sub = codebook->d_sub;
+    int K = codebook->k_centroids;
+    lut->m = m;
+    lut->k_centroids = K;
+    if (m <= 0 || K <= 0 || d_sub <= 0)
+    {
+        return;
+    }
+
+    size_t total_lut = (size_t)m * (size_t)K;
+    float d2_stack[PQ_D2_STACK_CAP];
+    float *d2_float = (total_lut <= PQ_D2_STACK_CAP) ?
+                      d2_stack : (float *)malloc(total_lut * sizeof(float));
+    if (d2_float == NULL)
+    {
+        return;
+    }
+
+    float max_d2 = 0.0f;
+    for (int s = 0; s < m; s++)
+    {
+        const double *q_sub = query + (long)s * d_sub;
+        const float *c_base = codebook->centroids + (size_t)s * (size_t)K * (size_t)d_sub;
+        for (int k = 0; k < K; k++)
+        {
+            const float *cent = c_base + k * d_sub;
+            float d2 = 0.0f;
+            int j = 0;
+            if (d_sub >= 8)
+            {
+                __m512d vacc = _mm512_setzero_pd();
+                for (; j <= d_sub - 8; j += 8)
+                {
+                    __m512d vq = _mm512_loadu_pd(&q_sub[j]);
+                    __m512d vc = _mm512_cvtps_pd(_mm256_loadu_ps(&cent[j]));
+                    __m512d diff = _mm512_sub_pd(vq, vc);
+                    vacc = _mm512_fmadd_pd(diff, diff, vacc);
+                }
+                d2 += (float)_mm512_reduce_add_pd(vacc);
+            }
+            for (; j < d_sub; j++)
+            {
+                float diff = (float)q_sub[j] - cent[j];
+                d2 += diff * diff;
+            }
+            d2_float[s * K + k] = d2;
+            if (d2 > max_d2)
+            {
+                max_d2 = d2;
+            }
+        }
+    }
+
+    pq_scale_lut_u8(d2_float, m, K, max_d2, cur_tau, lut);
+    if (d2_float != d2_stack)
+    {
+        free(d2_float);
+    }
+}
+#endif // GRIC_HAVE_AVX512_TARGET
+
+/**
+ * pq_build_query_lut_float() - Build scaled 8-bit query distance lookup table (LUT).
+ */
+void pq_build_query_lut_float(
+    const float      *restrict query,
+    const PQCodebook *restrict codebook,
+    PQLookupTable    *restrict lut,
+    double                     cur_tau)
+{
+#if GRIC_HAVE_AVX512_TARGET
+    if (gric_get_simd_level() >= GRIC_SIMD_AVX512)
+    {
+        pq_build_query_lut_float_avx512(query, codebook, lut, cur_tau);
+        return;
+    }
+#endif
+
+    int m = codebook->m;
+    int d_sub = codebook->d_sub;
+    int K = codebook->k_centroids;
+    lut->m = m;
+    lut->k_centroids = K;
+    if (m <= 0 || K <= 0 || d_sub <= 0)
+    {
+        return;
+    }
+
+    size_t total_lut = (size_t)m * (size_t)K;
+    float d2_stack[PQ_D2_STACK_CAP];
+    float *d2_float = (total_lut <= PQ_D2_STACK_CAP) ?
+                      d2_stack : (float *)malloc(total_lut * sizeof(float));
+    if (d2_float == NULL)
+    {
+        return;
+    }
+
+    int use_avx2 = 0;
+#if GRIC_HAVE_AVX2_TARGET
+    use_avx2 = (gric_get_simd_level() >= GRIC_SIMD_AVX2);
+#endif
+    float max_d2 = 0.0f;
+
+    for (int s = 0; s < m; s++)
+    {
+        const float *q_sub = query + (long)s * d_sub;
+        const float *c_base = codebook->centroids + (size_t)s * (size_t)K * (size_t)d_sub;
+        for (int k = 0; k < K; k++)
+        {
+            const float *cent = c_base + k * d_sub;
+            float d2 = 0.0f;
+#if GRIC_HAVE_AVX2_TARGET
+            if (use_avx2)
+            {
+                d2 = pq_sub_dist_sq_float_avx2(q_sub, cent, d_sub);
+            }
+            else
+#endif
+            {
+                for (int j = 0; j < d_sub; j++)
+                {
+                    float diff = q_sub[j] - cent[j];
+                    d2 += diff * diff;
+                }
+            }
+            d2_float[s * K + k] = d2;
+            if (d2 > max_d2)
+            {
+                max_d2 = d2;
+            }
+        }
+    }
+
+    pq_scale_lut_u8(d2_float, m, K, max_d2, cur_tau, lut);
+    if (d2_float != d2_stack)
+    {
+        free(d2_float);
     }
 }
 
 /**
  * pq_build_query_lut_double() - Build scaled 8-bit query LUT from a double query vector.
- * @query:    Active double-precision query vector [dim].
- * @codebook: Active trained PQCodebook.
- * @lut:      Output PQLookupTable initialized with scaled uint8 distances.
- * @cur_tau:  Current dynamic k-NN distance pruning threshold.
- *
- * Purpose & Context ("What is this used for?"):
- * Double-precision variant of pq_build_query_lut_float(). Invoked when running in -double mode
- * to precompute L1 cache lookup tables for subsequent FastScan scanning.
  */
 void pq_build_query_lut_double(
     const double     *restrict query,
@@ -904,116 +811,62 @@ void pq_build_query_lut_double(
     int m = codebook->m;
     int d_sub = codebook->d_sub;
     int K = codebook->k_centroids;
-
     lut->m = m;
     lut->k_centroids = K;
+    if (m <= 0 || K <= 0 || d_sub <= 0)
+    {
+        return;
+    }
 
-    float *d2_float = (float *)alloca((size_t)m * (size_t)K * sizeof(float));
+    size_t total_lut = (size_t)m * (size_t)K;
+    float d2_stack[PQ_D2_STACK_CAP];
+    float *d2_float = (total_lut <= PQ_D2_STACK_CAP) ?
+                      d2_stack : (float *)malloc(total_lut * sizeof(float));
+    if (d2_float == NULL)
+    {
+        return;
+    }
+
+    int use_avx2 = 0;
+#if GRIC_HAVE_AVX2_TARGET
+    use_avx2 = (gric_get_simd_level() >= GRIC_SIMD_AVX2);
+#endif
     float max_d2 = 0.0f;
 
     for (int s = 0; s < m; s++)
     {
         const double *q_sub = query + (long)s * d_sub;
         const float *c_base = codebook->centroids + (size_t)s * (size_t)K * (size_t)d_sub;
-
         for (int k = 0; k < K; k++)
         {
             const float *cent = c_base + k * d_sub;
             float d2 = 0.0f;
-            int j = 0;
-
-#if defined(__AVX__)
-            if (d_sub >= 4)
+#if GRIC_HAVE_AVX2_TARGET
+            if (use_avx2)
             {
-                __m256d vacc = _mm256_setzero_pd();
-                for (; j <= d_sub - 4; j += 4)
-                {
-                    __m256d vq = _mm256_loadu_pd(&q_sub[j]);
-                    __m128 vc_f = _mm_loadu_ps(&cent[j]);
-                    __m256d vc = _mm256_cvtps_pd(vc_f);
-                    __m256d diff = _mm256_sub_pd(vq, vc);
-#ifdef __FMA__
-                    vacc = _mm256_fmadd_pd(diff, diff, vacc);
-#else
-                    vacc = _mm256_add_pd(vacc, _mm256_mul_pd(diff, diff));
-#endif
-                }
-                __m128d lo = _mm256_castpd256_pd128(vacc);
-                __m128d hi = _mm256_extractf128_pd(vacc, 1);
-                __m128d s128 = _mm_add_pd(lo, hi);
-                d2 += (float)_mm_cvtsd_f64(_mm_add_sd(s128, _mm_unpackhi_pd(s128, s128)));
+                d2 = pq_sub_dist_sq_double_avx2(q_sub, cent, d_sub);
             }
+            else
 #endif
-            for (; j < d_sub; j++)
             {
-                float diff = (float)q_sub[j] - cent[j];
-                d2 += diff * diff;
-            } // for (int j = 0; j < d_sub; j++)
-
+                for (int j = 0; j < d_sub; j++)
+                {
+                    float diff = (float)q_sub[j] - cent[j];
+                    d2 += diff * diff;
+                }
+            }
             d2_float[s * K + k] = d2;
             if (d2 > max_d2)
             {
                 max_d2 = d2;
             }
-        } // for (int k = 0; k < K; k++)
-    } // for (int s = 0; s < m; s++)
-
-    float target_max = (float)(m) * max_d2;
-    if (cur_tau > 0.0)
-    {
-        float tau_sq = (float)(cur_tau * cur_tau);
-        if (tau_sq * 1.5f < target_max)
-        {
-            target_max = tau_sq * 1.5f;
         }
     }
 
-    if (target_max < 1e-6f)
+    pq_scale_lut_u8(d2_float, m, K, max_d2, cur_tau, lut);
+    if (d2_float != d2_stack)
     {
-        target_max = 1.0f;
-    }
-
-    lut->scale = 255.0f / target_max;
-    lut->inv_scale = target_max / 255.0f;
-
-    int total_lut_d = m * K;
-    int idx_d = 0;
-
-#if defined(__SSE2__)
-    __m128 vscale_d = _mm_set1_ps(lut->scale);
-    __m128 vzero_d = _mm_setzero_ps();
-    __m128 v255_d = _mm_set1_ps(255.0f);
-    for (; idx_d <= total_lut_d - 16; idx_d += 16)
-    {
-        __m128 f0 = _mm_min_ps(v255_d, _mm_max_ps(vzero_d,
-            _mm_mul_ps(_mm_loadu_ps(&d2_float[idx_d]), vscale_d)));
-        __m128 f1 = _mm_min_ps(v255_d, _mm_max_ps(vzero_d,
-            _mm_mul_ps(_mm_loadu_ps(&d2_float[idx_d + 4]), vscale_d)));
-        __m128 f2 = _mm_min_ps(v255_d, _mm_max_ps(vzero_d,
-            _mm_mul_ps(_mm_loadu_ps(&d2_float[idx_d + 8]), vscale_d)));
-        __m128 f3 = _mm_min_ps(v255_d, _mm_max_ps(vzero_d,
-            _mm_mul_ps(_mm_loadu_ps(&d2_float[idx_d + 12]), vscale_d)));
-
-        __m128i i0 = _mm_cvttps_epi32(f0);
-        __m128i i1 = _mm_cvttps_epi32(f1);
-        __m128i i2 = _mm_cvttps_epi32(f2);
-        __m128i i3 = _mm_cvttps_epi32(f3);
-
-        __m128i p01 = _mm_packus_epi32(i0, i1);
-        __m128i p23 = _mm_packus_epi32(i2, i3);
-        __m128i u8 = _mm_packus_epi16(p01, p23);
-        _mm_storeu_si128((__m128i *)&lut->lut_u8[idx_d], u8);
-    }
-#endif
-
-    for (; idx_d < total_lut_d; idx_d++)
-    {
-        float val = d2_float[idx_d] * lut->scale;
-        if (val > 255.0f)
-        {
-            val = 255.0f;
-        }
-        lut->lut_u8[idx_d] = (uint8_t)val;
+        free(d2_float);
     }
 }
 
@@ -1184,10 +1037,23 @@ int pq_load_sidecar(
     int m = (int)header[1];
     int k_centroids = (int)header[3];
     long num_frames = (long)header[5];
+    if (num_frames <= 0)
+    {
+        fclose(fp);
+        return -1;
+    }
 
     PQCodebook *cb = pq_codebook_alloc(dim, m, k_centroids);
     if (cb == NULL)
     {
+        fclose(fp);
+        return -1;
+    }
+
+    long num_blocks = (num_frames + 31) / 32;
+    if ((size_t)num_blocks > SIZE_MAX / ((size_t)cb->m * 32))
+    {
+        pq_codebook_free(cb);
         fclose(fp);
         return -1;
     }
@@ -1216,7 +1082,6 @@ int pq_load_sidecar(
         return -1;
     }
 
-    long num_blocks = (num_frames + 31) / 32;
     size_t transposed_bytes = (size_t)num_blocks * (size_t)cb->m * 32;
 
     uint8_t *transposed = (uint8_t *)malloc(transposed_bytes);

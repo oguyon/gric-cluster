@@ -494,7 +494,7 @@ static inline uint32_t pq_fastscan_32x(
 }
 
 /**
- * pq_fastscan_64x_scalar() - Scalar evaluation of 64 candidates.
+ * pq_fastscan_64x_scalar() - Scalar evaluation of 64 candidates over [m * 64] block layout.
  */
 static inline uint64_t pq_fastscan_64x_scalar(
     const uint8_t *restrict query_lut,
@@ -502,9 +502,25 @@ static inline uint64_t pq_fastscan_64x_scalar(
     int                     m,
     uint8_t                 cutoff_u8)
 {
-    uint32_t lo = pq_fastscan_32x_scalar(query_lut, block_codes, m, cutoff_u8);
-    uint32_t hi = pq_fastscan_32x_scalar(query_lut, block_codes + 32, m, cutoff_u8);
-    return (uint64_t)lo | ((uint64_t)hi << 32);
+    uint64_t mask = 0;
+
+    for (int i = 0; i < 64; i++)
+    {
+        uint32_t sum = 0;
+        for (int s = 0; s < m; s++)
+        {
+            const uint8_t *codes_s = block_codes + (size_t)s * 64;
+            uint8_t code = codes_s[i] & 0x0F;
+            sum += (uint32_t)query_lut[s * 16 + code];
+        }
+
+        if (sum <= (uint32_t)cutoff_u8)
+        {
+            mask |= (1ULL << i);
+        }
+    }
+
+    return mask;
 }
 
 /**

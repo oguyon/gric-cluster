@@ -621,6 +621,8 @@ int knn_reader_clone_thread(
     dst->bin_mmap_addr = NULL;
     dst->bin_mmap_size = 0;
     dst->ascii_fd = -1;
+    dst->conv_scratch = NULL;
+    dst->conv_scratch_cap = 0;
 
     if (src->memory_data != NULL)
     {
@@ -686,6 +688,31 @@ int knn_reader_clone_thread(
 }
 
 /**
+ * knn_reader_get_scratch() - Return reusable conversion buffer of at least @bytes capacity.
+ * @reader: Active KnnFrameReader owning the scratch buffer.
+ * @bytes:  Required byte capacity.
+ *
+ * Return: Pointer to scratch buffer, or NULL on allocation failure.
+ */
+static void *knn_reader_get_scratch(
+    KnnFrameReader *reader,
+    size_t          bytes)
+{
+    if (reader->conv_scratch_cap >= bytes && reader->conv_scratch != NULL)
+    {
+        return reader->conv_scratch;
+    }
+    void *buf = realloc(reader->conv_scratch, bytes);
+    if (buf == NULL)
+    {
+        return NULL;
+    }
+    reader->conv_scratch = buf;
+    reader->conv_scratch_cap = bytes;
+    return buf;
+}
+
+/**
  * knn_reader_read_frame() - Read single frame slice into buffer.
  * @reader:   Pointer to KnnFrameReader.
  * @frame_id: Zero-indexed frame ID to retrieve.
@@ -742,80 +769,50 @@ int knn_reader_read_frame(
         {
             return -1;
         }
+        size_t n_elem = (size_t)reader->frame_elements;
         if (reader->bin_data_type == GRIC_BIN_DTYPE_FLOAT64)
         {
             if (reader->use_double)
             {
-                if (fread(out_data, sizeof(double), (size_t)reader->frame_elements,
-                          reader->bin_file) != (size_t)reader->frame_elements)
-                {
-                    return -1;
-                }
+                return (fread(out_data, sizeof(double), n_elem, reader->bin_file) == n_elem) ?
+                       0 : -1;
             }
-            else
-            {
-                double *dbuf = (double *)malloc((size_t)reader->frame_elements * sizeof(double));
-                if (dbuf == NULL)
-                {
-                    return -1;
-                }
-                if (fread(dbuf, sizeof(double), (size_t)reader->frame_elements,
-                          reader->bin_file) != (size_t)reader->frame_elements)
-                {
-                    free(dbuf);
-                    return -1;
-                }
-                float *fptr = (float *)out_data;
-                for (long k = 0; k < reader->frame_elements; k++)
-                {
-                    fptr[k] = (float)dbuf[k];
-                }
-                free(dbuf);
-            }
-        }
-        else if (reader->bin_data_type == GRIC_BIN_DTYPE_FLOAT32)
-        {
-            if (!reader->use_double)
-            {
-                if (fread(out_data, sizeof(float), (size_t)reader->frame_elements,
-                          reader->bin_file) != (size_t)reader->frame_elements)
-                {
-                    return -1;
-                }
-            }
-            else
-            {
-                float *fbuf = (float *)malloc((size_t)reader->frame_elements * sizeof(float));
-                if (fbuf == NULL)
-                {
-                    return -1;
-                }
-                if (fread(fbuf, sizeof(float), (size_t)reader->frame_elements,
-                          reader->bin_file) != (size_t)reader->frame_elements)
-                {
-                    free(fbuf);
-                    return -1;
-                }
-                double *dptr = (double *)out_data;
-                for (long k = 0; k < reader->frame_elements; k++)
-                {
-                    dptr[k] = (double)fbuf[k];
-                }
-                free(fbuf);
-            }
-        }
-        else if (reader->bin_data_type == GRIC_BIN_DTYPE_UINT32)
-        {
-            size_t ubytes = (size_t)reader->frame_elements * sizeof(uint32_t);
-            uint32_t *ubuf = (uint32_t *)malloc(ubytes);
-            if (ubuf == NULL)
+            double *dbuf = (double *)knn_reader_get_scratch(reader, n_elem * sizeof(double));
+            if (dbuf == NULL || fread(dbuf, sizeof(double), n_elem, reader->bin_file) != n_elem)
             {
                 return -1;
             }
-            if (fread(ubuf, sizeof(uint32_t), (size_t)reader->frame_elements,
-                      reader->bin_file) != (size_t)reader->frame_elements)
+            float *fptr = (float *)out_data;
+            for (long k = 0; k < reader->frame_elements; k++)
             {
-                free(ubuf);
+                fptr[k] = (float)dbuf[k];
+            }
+            return 0;
+        }
+        if (reader->bin_data_type == GRIC_BIN_DTYPE_FLOAT32)
+        {
+            if (!reader->use_double)
+            {
+                return (fread(out_data, sizeof(float), n_elem, reader->bin_file) == n_elem) ?
+                       0 : -1;
+            }
+            float *fbuf = (float *)knn_reader_get_scratch(reader, n_elem * sizeof(float));
+            if (fbuf == NULL || fread(fbuf, sizeof(float), n_elem, reader->bin_file) != n_elem)
+            {
+                return -1;
+            }
+            double *dptr = (double *)out_data;
+            for (long k = 0; k < reader->frame_elements; k++)
+            {
+                dptr[k] = (double)fbuf[k];
+            }
+            return 0;
+        }
+        if (reader->bin_data_type == GRIC_BIN_DTYPE_UINT32)
+        {
+            uint32_t *ubuf = (uint32_t *)knn_reader_get_scratch(reader, n_elem * sizeof(uint32_t));
+            if (ubuf == NULL || fread(ubuf, sizeof(uint32_t), n_elem, reader->bin_file) != n_elem)
+            {
                 return -1;
             }
             if (reader->use_double)
@@ -834,13 +831,9 @@ int knn_reader_read_frame(
                     fptr[k] = (float)ubuf[k];
                 }
             }
-            free(ubuf);
+            return 0;
         }
-        else
-        {
-            return -1;
-        }
-        return 0;
+        return -1;
     }
 
     if (reader->is_fits)
@@ -945,6 +938,9 @@ void knn_reader_close_thread(
         free(reader->input_path);
         reader->input_path = NULL;
     }
+    free(reader->conv_scratch);
+    reader->conv_scratch = NULL;
+    reader->conv_scratch_cap = 0;
 }
 
 /**

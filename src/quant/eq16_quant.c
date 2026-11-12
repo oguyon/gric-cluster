@@ -12,9 +12,10 @@
 #include <immintrin.h>
 #endif
 #include <math.h>
-#include <string.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 /**
  * eq16_init_params() - Initialize EQ16 parameters from known min and max values.
@@ -209,6 +210,8 @@ static void eq16_quantize_float_avx2(
 
     __m256 vcenter = _mm256_set1_ps(center);
     __m256 vinv = _mm256_set1_ps(inv_scale);
+    __m256 vmin16 = _mm256_set1_ps(-32768.0f);
+    __m256 vmax16 = _mm256_set1_ps(32767.0f);
 
     for (long b = 0; b < full_blocks; b++)
     {
@@ -217,8 +220,9 @@ static void eq16_quantize_float_avx2(
         __m256 vscaled = _mm256_mul_ps(_mm256_sub_ps(vin, vcenter), vinv);
         __m256 vq = e8_quantize_point_avx2_vec(vscaled);
 
-        /* 2.0 * vq is an exact integer for all points in E8 */
+        /* 2.0 * vq is an exact integer for all points in E8; clamp before int32 conversion */
         __m256 vdoubled = _mm256_add_ps(vq, vq);
+        vdoubled = _mm256_min_ps(vmax16, _mm256_max_ps(vmin16, vdoubled));
         __m256i vi32 = _mm256_cvtps_epi32(vdoubled);
         __m128i lo = _mm256_castsi256_si128(vi32);
         __m128i hi = _mm256_extracti128_si256(vi32, 1);
@@ -263,6 +267,8 @@ static void eq16_quantize_float_avx512(
 
     __m512 vcenter512 = _mm512_set1_ps(center);
     __m512 vinv512 = _mm512_set1_ps(inv_scale);
+    __m512 vmin512 = _mm512_set1_ps(-32768.0f);
+    __m512 vmax512 = _mm512_set1_ps(32767.0f);
 
     for (long p = 0; p < full_pairs; p++)
     {
@@ -280,8 +286,9 @@ static void eq16_quantize_float_avx512(
         __m256 v2_1 = _mm256_add_ps(vq1, vq1);
 
         __m512 vdoubled512 = _mm512_insertf32x8(_mm512_castps256_ps512(v2_0), v2_1, 1);
+        vdoubled512 = _mm512_min_ps(vmax512, _mm512_max_ps(vmin512, vdoubled512));
         __m512i vi32 = _mm512_cvtps_epi32(vdoubled512);
-        __m256i vi16 = _mm512_cvtepi32_epi16(vi32);
+        __m256i vi16 = _mm512_cvtsepi32_epi16(vi32);
 
         _mm256_storeu_si256((__m256i *)(dst + offset), vi16);
     } // for (long p = 0; p < full_pairs; p++)
@@ -295,6 +302,8 @@ static void eq16_quantize_float_avx512(
                                        _mm256_set1_ps(inv_scale));
         __m256 vq = e8_quantize_point_avx2_vec(vscaled);
         __m256 vdoubled = _mm256_add_ps(vq, vq);
+        vdoubled = _mm256_min_ps(_mm256_set1_ps(32767.0f),
+                                 _mm256_max_ps(_mm256_set1_ps(-32768.0f), vdoubled));
         __m256i vi32 = _mm256_cvtps_epi32(vdoubled);
         __m128i lo = _mm256_castsi256_si128(vi32);
         __m128i hi = _mm256_extracti128_si256(vi32, 1);
@@ -408,6 +417,112 @@ void eq16_quantize_double(
     }
 }
 
+#if GRIC_HAVE_AVX2_TARGET
+/**
+ * eq16_prepare_query_adc_float_avx2() - AVX2 helper normalizing float query for ADC.
+ */
+GRIC_TARGET_AVX2
+static long eq16_prepare_query_adc_float_avx2(
+    const float *restrict src,
+    float       *restrict dst,
+    long                  dim,
+    float                 center,
+    float                 scale_factor)
+{
+    long i = 0;
+    __m256 vcenter = _mm256_set1_ps(center);
+    __m256 vscale = _mm256_set1_ps(scale_factor);
+    for (; i <= dim - 8; i += 8)
+    {
+        __m256 vsrc = _mm256_loadu_ps(src + i);
+        __m256 vdiff = _mm256_sub_ps(vsrc, vcenter);
+        __m256 vres = _mm256_mul_ps(vdiff, vscale);
+        _mm256_storeu_ps(dst + i, vres);
+    }
+    return i;
+}
+
+/**
+ * eq16_quantize_float_perm_avx2() - AVX2 helper quantizing permuted float frame onto E8.
+ */
+GRIC_TARGET_AVX2
+static void eq16_quantize_float_perm_avx2(
+    const float      *restrict src,
+    int16_t          *restrict dst,
+    const EQ16Params *restrict params,
+    const long       *restrict perm_dim)
+{
+    long dim = params->dim;
+    float center = params->center;
+    float inv_scale = params->inv_scale;
+    long full_blocks = dim / 8;
+    __m256 vcenter = _mm256_set1_ps(center);
+    __m256 vinv = _mm256_set1_ps(inv_scale);
+    __m256 vtwo = _mm256_set1_ps(2.0f);
+    __m256 vmin16 = _mm256_set1_ps(-32768.0f);
+    __m256 vmax16 = _mm256_set1_ps(32767.0f);
+
+    for (long b = 0; b < full_blocks; b++)
+    {
+        long offset = b * 8;
+        __m256 vin = _mm256_set_ps(
+            src[perm_dim[offset + 7]], src[perm_dim[offset + 6]],
+            src[perm_dim[offset + 5]], src[perm_dim[offset + 4]],
+            src[perm_dim[offset + 3]], src[perm_dim[offset + 2]],
+            src[perm_dim[offset + 1]], src[perm_dim[offset + 0]]
+        );
+        __m256 vscaled = _mm256_mul_ps(_mm256_sub_ps(vin, vcenter), vinv);
+        __m256 vq = e8_quantize_point_avx2_vec(vscaled);
+        __m256 vdoubled = _mm256_round_ps(_mm256_mul_ps(vq, vtwo),
+                                          _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        vdoubled = _mm256_min_ps(vmax16, _mm256_max_ps(vmin16, vdoubled));
+        __m256i vi32 = _mm256_cvtps_epi32(vdoubled);
+        __m128i vlo = _mm256_castsi256_si128(vi32);
+        __m128i vhi = _mm256_extracti128_si256(vi32, 1);
+        __m128i v16 = _mm_packs_epi32(vlo, vhi);
+        _mm_storeu_si128((__m128i *)(dst + offset), v16);
+    }
+
+    for (long i = full_blocks * 8; i < dim; i++)
+    {
+        float s = roundf((src[perm_dim[i]] - center) * inv_scale);
+        float doubled = roundf(2.0f * s);
+        doubled = (doubled > 32767.0f) ? 32767.0f : ((doubled < -32768.0f) ? -32768.0f : doubled);
+        dst[i] = (int16_t)doubled;
+    }
+}
+
+/**
+ * eq16_prepare_query_adc_float_perm_avx2() - AVX2 helper normalizing permuted float query.
+ */
+GRIC_TARGET_AVX2
+static long eq16_prepare_query_adc_float_perm_avx2(
+    const float *restrict src,
+    float       *restrict dst,
+    const long  *restrict perm_dim,
+    long                  dim,
+    float                 center,
+    float                 scale_factor)
+{
+    long i = 0;
+    __m256 vcenter = _mm256_set1_ps(center);
+    __m256 vscale = _mm256_set1_ps(scale_factor);
+    for (; i <= dim - 8; i += 8)
+    {
+        __m256 vsrc = _mm256_set_ps(
+            src[perm_dim[i + 7]], src[perm_dim[i + 6]],
+            src[perm_dim[i + 5]], src[perm_dim[i + 4]],
+            src[perm_dim[i + 3]], src[perm_dim[i + 2]],
+            src[perm_dim[i + 1]], src[perm_dim[i + 0]]
+        );
+        __m256 vdiff = _mm256_sub_ps(vsrc, vcenter);
+        __m256 vres = _mm256_mul_ps(vdiff, vscale);
+        _mm256_storeu_ps(dst + i, vres);
+    }
+    return i;
+}
+#endif // GRIC_HAVE_AVX2_TARGET
+
 /**
  * eq16_prepare_query_adc_float() - Normalize float query for Asymmetric Distance Computation.
  * @src:    Pointer to source float vector [dim].
@@ -424,18 +539,10 @@ void eq16_prepare_query_adc_float(
     long dim = params->dim;
     long i = 0;
 
-#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#if GRIC_HAVE_AVX2_TARGET
     if (gric_get_simd_level() >= GRIC_SIMD_AVX2)
     {
-        __m256 vcenter = _mm256_set1_ps(center);
-        __m256 vscale = _mm256_set1_ps(scale_factor);
-        for (; i <= dim - 8; i += 8)
-        {
-            __m256 vsrc = _mm256_loadu_ps(src + i);
-            __m256 vdiff = _mm256_sub_ps(vsrc, vcenter);
-            __m256 vres = _mm256_mul_ps(vdiff, vscale);
-            _mm256_storeu_ps(dst + i, vres);
-        }
+        i = eq16_prepare_query_adc_float_avx2(src, dst, dim, center, scale_factor);
     }
 #endif
 
@@ -490,52 +597,10 @@ void eq16_quantize_float_perm(
     float inv_scale = params->inv_scale;
     long full_blocks = dim / 8;
 
-#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#if GRIC_HAVE_AVX2_TARGET
     if (gric_get_simd_level() >= GRIC_SIMD_AVX2)
     {
-        __m256 vcenter = _mm256_set1_ps(center);
-        __m256 vinv = _mm256_set1_ps(inv_scale);
-        __m256 vtwo = _mm256_set1_ps(2.0f);
-
-        for (long b = 0; b < full_blocks; b++)
-        {
-            long offset = b * 8;
-            __m256 vin = _mm256_set_ps(
-                src[perm_dim[offset + 7]],
-                src[perm_dim[offset + 6]],
-                src[perm_dim[offset + 5]],
-                src[perm_dim[offset + 4]],
-                src[perm_dim[offset + 3]],
-                src[perm_dim[offset + 2]],
-                src[perm_dim[offset + 1]],
-                src[perm_dim[offset + 0]]
-            );
-            __m256 vscaled = _mm256_mul_ps(_mm256_sub_ps(vin, vcenter), vinv);
-            __m256 vq = e8_quantize_point_avx2_vec(vscaled);
-            __m256 vdoubled = _mm256_round_ps(_mm256_mul_ps(vq, vtwo),
-                                              _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-            __m256i vi32 = _mm256_cvtps_epi32(vdoubled);
-            __m128i vlo = _mm256_castsi256_si128(vi32);
-            __m128i vhi = _mm256_extracti128_si256(vi32, 1);
-            __m128i v16 = _mm_packs_epi32(vlo, vhi);
-            _mm_storeu_si128((__m128i *)(dst + offset), v16);
-        }
-
-        for (long i = full_blocks * 8; i < dim; i++)
-        {
-            long src_idx = perm_dim[i];
-            float s = roundf((src[src_idx] - center) * inv_scale);
-            float doubled = roundf(2.0f * s);
-            if (doubled > 32767.0f)
-            {
-                doubled = 32767.0f;
-            }
-            else if (doubled < -32768.0f)
-            {
-                doubled = -32768.0f;
-            }
-            dst[i] = (int16_t)doubled;
-        }
+        eq16_quantize_float_perm_avx2(src, dst, params, perm_dim);
         return;
     }
 #endif
@@ -680,28 +745,11 @@ void eq16_prepare_query_adc_float_perm(
     long dim = params->dim;
     long i = 0;
 
-#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+#if GRIC_HAVE_AVX2_TARGET
     if (gric_get_simd_level() >= GRIC_SIMD_AVX2)
     {
-        __m256 vcenter = _mm256_set1_ps(center);
-        __m256 vscale = _mm256_set1_ps(scale_factor);
-
-        for (; i <= dim - 8; i += 8)
-        {
-            __m256 vsrc = _mm256_set_ps(
-                src[perm_dim[i + 7]],
-                src[perm_dim[i + 6]],
-                src[perm_dim[i + 5]],
-                src[perm_dim[i + 4]],
-                src[perm_dim[i + 3]],
-                src[perm_dim[i + 2]],
-                src[perm_dim[i + 1]],
-                src[perm_dim[i + 0]]
-            );
-            __m256 vdiff = _mm256_sub_ps(vsrc, vcenter);
-            __m256 vres = _mm256_mul_ps(vdiff, vscale);
-            _mm256_storeu_ps(dst + i, vres);
-        }
+        i = eq16_prepare_query_adc_float_perm_avx2(
+            src, dst, perm_dim, dim, center, scale_factor);
     }
 #endif
 
@@ -755,7 +803,9 @@ int eq16_save_sidecar(
     const int16_t    *data,
     long              num_frames)
 {
-    if (filepath == NULL || params == NULL || data == NULL || num_frames <= 0)
+    if (filepath == NULL || params == NULL || data == NULL ||
+        params->dim <= 0 || num_frames <= 0 ||
+        (size_t)params->dim > SIZE_MAX / (size_t)num_frames)
     {
         return -1;
     }
@@ -854,6 +904,13 @@ int eq16_load_sidecar(
 
     params->dim = (long)meta_i[0];
     *num_frames = (long)meta_i[1];
+    if (params->dim <= 0 || *num_frames <= 0 ||
+        (size_t)params->dim > SIZE_MAX / (size_t)(*num_frames) ||
+        (size_t)params->dim * (size_t)(*num_frames) > SIZE_MAX / sizeof(int16_t))
+    {
+        fclose(fp);
+        return -1;
+    }
 
     size_t total_elements = (size_t)params->dim * (size_t)(*num_frames);
     *data = (int16_t *)malloc(total_elements * sizeof(int16_t));

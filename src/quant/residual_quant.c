@@ -189,12 +189,172 @@ static void rq8_quantize_residual_double_avx512(
 }
 #endif // GRIC_HAVE_AVX512_TARGET
 
+#if GRIC_HAVE_AVX2_TARGET
+GRIC_TARGET_AVX2
+static long rq8_quantize_residual_float_avx2(
+    const float *restrict src,
+    const float *restrict anchor,
+    int8_t      *restrict dst,
+    long                  dim,
+    float                 inv_scale)
+{
+    long i = 0;
+    __m256 v_inv = _mm256_set1_ps(inv_scale);
+    __m256 v_half = _mm256_set1_ps(0.5f);
+    __m256 v_nhalf = _mm256_set1_ps(-0.5f);
+    __m256 v_zero = _mm256_setzero_ps();
+    __m256 v_min = _mm256_set1_ps(-127.0f);
+    __m256 v_max = _mm256_set1_ps(127.0f);
+
+    for (; i <= dim - 16; i += 16)
+    {
+        __m256 res0 = _mm256_mul_ps(
+            _mm256_sub_ps(_mm256_loadu_ps(&src[i]), _mm256_loadu_ps(&anchor[i])), v_inv);
+        __m256 round0 = _mm256_blendv_ps(
+            v_nhalf, v_half, _mm256_cmp_ps(res0, v_zero, _CMP_GE_OQ));
+        res0 = _mm256_max_ps(v_min, _mm256_min_ps(_mm256_add_ps(res0, round0), v_max));
+        __m256i i32_0 = _mm256_cvttps_epi32(res0);
+
+        __m256 res1 = _mm256_mul_ps(
+            _mm256_sub_ps(_mm256_loadu_ps(&src[i + 8]), _mm256_loadu_ps(&anchor[i + 8])), v_inv);
+        __m256 round1 = _mm256_blendv_ps(
+            v_nhalf, v_half, _mm256_cmp_ps(res1, v_zero, _CMP_GE_OQ));
+        res1 = _mm256_max_ps(v_min, _mm256_min_ps(_mm256_add_ps(res1, round1), v_max));
+        __m256i i32_1 = _mm256_cvttps_epi32(res1);
+
+        __m128i p16_0 = _mm_packs_epi32(
+            _mm256_castsi256_si128(i32_0), _mm256_extracti128_si256(i32_0, 1));
+        __m128i p16_1 = _mm_packs_epi32(
+            _mm256_castsi256_si128(i32_1), _mm256_extracti128_si256(i32_1, 1));
+        _mm_storeu_si128((__m128i *)(dst + i), _mm_packs_epi16(p16_0, p16_1));
+    }
+    return i;
+}
+
+GRIC_TARGET_AVX2
+static long rq8_quantize_residual_double_avx2(
+    const double *restrict src,
+    const double *restrict anchor,
+    int8_t       *restrict dst,
+    long                   dim,
+    double                 inv_scale)
+{
+    long i = 0;
+    __m256d v_inv = _mm256_set1_pd(inv_scale);
+    __m256d v_half = _mm256_set1_pd(0.5);
+    __m256d v_nhalf = _mm256_set1_pd(-0.5);
+    __m256d v_zero = _mm256_setzero_pd();
+    __m256d v_min = _mm256_set1_pd(-127.0);
+    __m256d v_max = _mm256_set1_pd(127.0);
+
+    for (; i <= dim - 16; i += 16)
+    {
+        __m128i i32_arr[4];
+        for (int b = 0; b < 4; b++)
+        {
+            long off = i + b * 4;
+            __m256d res = _mm256_mul_pd(
+                _mm256_sub_pd(_mm256_loadu_pd(&src[off]), _mm256_loadu_pd(&anchor[off])), v_inv);
+            __m256d rnd = _mm256_blendv_pd(
+                v_nhalf, v_half, _mm256_cmp_pd(res, v_zero, _CMP_GE_OQ));
+            res = _mm256_max_pd(v_min, _mm256_min_pd(_mm256_add_pd(res, rnd), v_max));
+            i32_arr[b] = _mm256_cvttpd_epi32(res);
+        }
+        __m128i p16_0 = _mm_packs_epi32(i32_arr[0], i32_arr[1]);
+        __m128i p16_1 = _mm_packs_epi32(i32_arr[2], i32_arr[3]);
+        _mm_storeu_si128((__m128i *)(dst + i), _mm_packs_epi16(p16_0, p16_1));
+    }
+    return i;
+}
+
+GRIC_TARGET_AVX2
+static long rq8_quantize_query_residual_float_avx2(
+    const float *restrict query,
+    const float *restrict anchor,
+    int16_t     *restrict dst,
+    long                  dim,
+    float                 inv_scale,
+    int                  *clipped)
+{
+    long i = 0;
+    __m256 v_inv = _mm256_set1_ps(inv_scale);
+    __m256 v_half = _mm256_set1_ps(0.5f);
+    __m256 v_nhalf = _mm256_set1_ps(-0.5f);
+    __m256 v_zero = _mm256_setzero_ps();
+    __m256 v_min = _mm256_set1_ps(-32767.0f);
+    __m256 v_max = _mm256_set1_ps(32767.0f);
+
+    for (; i <= dim - 16; i += 16)
+    {
+        for (int b = 0; b < 2; b++)
+        {
+            long off = i + b * 8;
+            __m256 res = _mm256_mul_ps(
+                _mm256_sub_ps(_mm256_loadu_ps(&query[off]), _mm256_loadu_ps(&anchor[off])), v_inv);
+            __m256 rnd = _mm256_blendv_ps(
+                v_nhalf, v_half, _mm256_cmp_ps(res, v_zero, _CMP_GE_OQ));
+            res = _mm256_add_ps(res, rnd);
+            if (_mm256_movemask_ps(_mm256_or_ps(
+                    _mm256_cmp_ps(res, v_min, _CMP_LT_OQ),
+                    _mm256_cmp_ps(res, v_max, _CMP_GT_OQ))) != 0)
+            {
+                *clipped = 1;
+            }
+            res = _mm256_max_ps(v_min, _mm256_min_ps(res, v_max));
+            __m256i i32 = _mm256_cvttps_epi32(res);
+            __m128i p16 = _mm_packs_epi32(
+                _mm256_castsi256_si128(i32), _mm256_extracti128_si256(i32, 1));
+            _mm_storeu_si128((__m128i *)(dst + off), p16);
+        }
+    }
+    return i;
+}
+
+GRIC_TARGET_AVX2
+static long rq8_quantize_query_residual_double_avx2(
+    const double *restrict query,
+    const double *restrict anchor,
+    int16_t      *restrict dst,
+    long                   dim,
+    double                 inv_scale,
+    int                   *clipped)
+{
+    long i = 0;
+    __m256d v_inv = _mm256_set1_pd(inv_scale);
+    __m256d v_half = _mm256_set1_pd(0.5);
+    __m256d v_nhalf = _mm256_set1_pd(-0.5);
+    __m256d v_zero = _mm256_setzero_pd();
+    __m256d v_min = _mm256_set1_pd(-32767.0);
+    __m256d v_max = _mm256_set1_pd(32767.0);
+
+    for (; i <= dim - 8; i += 8)
+    {
+        __m128i i32_pair[2];
+        for (int b = 0; b < 2; b++)
+        {
+            long off = i + b * 4;
+            __m256d res = _mm256_mul_pd(
+                _mm256_sub_pd(_mm256_loadu_pd(&query[off]), _mm256_loadu_pd(&anchor[off])), v_inv);
+            __m256d rnd = _mm256_blendv_pd(
+                v_nhalf, v_half, _mm256_cmp_pd(res, v_zero, _CMP_GE_OQ));
+            res = _mm256_add_pd(res, rnd);
+            if (_mm256_movemask_pd(_mm256_or_pd(
+                    _mm256_cmp_pd(res, v_min, _CMP_LT_OQ),
+                    _mm256_cmp_pd(res, v_max, _CMP_GT_OQ))) != 0)
+            {
+                *clipped = 1;
+            }
+            res = _mm256_max_pd(v_min, _mm256_min_pd(res, v_max));
+            i32_pair[b] = _mm256_cvttpd_epi32(res);
+        }
+        _mm_storeu_si128((__m128i *)(dst + i), _mm_packs_epi32(i32_pair[0], i32_pair[1]));
+    }
+    return i;
+}
+#endif // GRIC_HAVE_AVX2_TARGET
+
 /**
  * rq8_quantize_residual_float() - Quantize a single-precision float residual to int8_t.
- * @src:    Pointer to source float vector [dim].
- * @anchor: Pointer to cluster anchor float vector [dim].
- * @dst:    Pointer to destination int8_t vector [dim].
- * @params: Pointer to initialized RQ8Params.
  */
 void rq8_quantize_residual_float(
     const float     *restrict src,
@@ -208,60 +368,31 @@ void rq8_quantize_residual_float(
 
     if (params->lattice_mode == RQ8_LATTICE_E8)
     {
-#if defined(__AVX__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-        __m256 vinv = _mm256_set1_ps(inv_scale);
-#endif
         for (; i <= dim - 8; i += 8)
         {
             float block_in[8];
-#if defined(__AVX__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-            __m256 vs = _mm256_loadu_ps(&src[i]);
-            __m256 va = _mm256_loadu_ps(&anchor[i]);
-            _mm256_storeu_ps(block_in, _mm256_mul_ps(_mm256_sub_ps(vs, va), vinv));
-#else
             for (int k = 0; k < 8; k++)
             {
                 block_in[k] = (src[i + k] - anchor[i + k]) * inv_scale;
             }
-#endif
-
             float block_out[8];
             e8_quantize_point_float(block_in, block_out);
-
             for (int k = 0; k < 8; k++)
             {
                 float val = block_out[k];
-                if (val < -127.0f)
-                {
-                    val = -127.0f;
-                }
-                else if (val > 127.0f)
-                {
-                    val = 127.0f;
-                }
+                val = (val < -127.0f) ? -127.0f : ((val > 127.0f) ? 127.0f : val);
                 dst[i + k] = (int8_t)roundf(val);
             }
-        } // for (; i <= dim - 8; i += 8)
-
+        }
         for (; i < dim; i++)
         {
-            float delta = src[i] - anchor[i];
-            float val = delta * inv_scale;
+            float val = (src[i] - anchor[i]) * inv_scale;
             float r_val = (val >= 0.0f) ? (val + 0.5f) : (val - 0.5f);
-            if (r_val < -127.0f)
-            {
-                r_val = -127.0f;
-            }
-            else if (r_val > 127.0f)
-            {
-                r_val = 127.0f;
-            }
+            r_val = (r_val < -127.0f) ? -127.0f : ((r_val > 127.0f) ? 127.0f : r_val);
             dst[i] = (int8_t)r_val;
         }
         return;
-    } // if (params->lattice_mode == RQ8_LATTICE_E8)
+    }
 
 #if GRIC_HAVE_AVX512_TARGET
     if (gric_get_simd_level() >= GRIC_SIMD_AVX512 && dim >= 16)
@@ -270,70 +401,24 @@ void rq8_quantize_residual_float(
         return;
     }
 #endif
-#if defined(__AVX2__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-    __m256 v_inv = _mm256_set1_ps(inv_scale);
-    __m256 v_half = _mm256_set1_ps(0.5f);
-    __m256 v_nhalf = _mm256_set1_ps(-0.5f);
-    __m256 v_zero = _mm256_setzero_ps();
-    __m256 v_min = _mm256_set1_ps(-127.0f);
-    __m256 v_max = _mm256_set1_ps(127.0f);
-
-    for (; i <= dim - 16; i += 16)
+#if GRIC_HAVE_AVX2_TARGET
+    if (gric_get_simd_level() >= GRIC_SIMD_AVX2 && dim >= 16)
     {
-        // Vector 0 (first 8 floats)
-        __m256 s0 = _mm256_loadu_ps(&src[i]);
-        __m256 a0 = _mm256_loadu_ps(&anchor[i]);
-        __m256 res0 = _mm256_mul_ps(_mm256_sub_ps(s0, a0), v_inv);
-        __m256 round0 = _mm256_blendv_ps(v_nhalf, v_half, _mm256_cmp_ps(res0, v_zero, _CMP_GE_OQ));
-        res0 = _mm256_max_ps(v_min, _mm256_min_ps(_mm256_add_ps(res0, round0), v_max));
-        __m256i i32_0 = _mm256_cvttps_epi32(res0);
-
-        // Vector 1 (next 8 floats)
-        __m256 s1 = _mm256_loadu_ps(&src[i + 8]);
-        __m256 a1 = _mm256_loadu_ps(&anchor[i + 8]);
-        __m256 res1 = _mm256_mul_ps(_mm256_sub_ps(s1, a1), v_inv);
-        __m256 round1 = _mm256_blendv_ps(v_nhalf, v_half, _mm256_cmp_ps(res1, v_zero, _CMP_GE_OQ));
-        res1 = _mm256_max_ps(v_min, _mm256_min_ps(_mm256_add_ps(res1, round1), v_max));
-        __m256i i32_1 = _mm256_cvttps_epi32(res1);
-
-        // Pack 16x 32-bit into 16x 8-bit signed ints
-        __m128i lo0 = _mm256_castsi256_si128(i32_0);
-        __m128i hi0 = _mm256_extracti128_si256(i32_0, 1);
-        __m128i lo1 = _mm256_castsi256_si128(i32_1);
-        __m128i hi1 = _mm256_extracti128_si256(i32_1, 1);
-
-        __m128i p16_0 = _mm_packs_epi32(lo0, hi0);
-        __m128i p16_1 = _mm_packs_epi32(lo1, hi1);
-        __m128i p8 = _mm_packs_epi16(p16_0, p16_1);
-
-        _mm_storeu_si128((__m128i *)(dst + i), p8);
-    } // for (; i <= dim - 16; i += 16)
+        i = rq8_quantize_residual_float_avx2(src, anchor, dst, dim, inv_scale);
+    }
 #endif
 
     for (; i < dim; i++)
     {
-        float delta = src[i] - anchor[i];
-        float val = delta * inv_scale;
+        float val = (src[i] - anchor[i]) * inv_scale;
         float r_val = (val >= 0.0f) ? (val + 0.5f) : (val - 0.5f);
-        if (r_val < -127.0f)
-        {
-            r_val = -127.0f;
-        }
-        else if (r_val > 127.0f)
-        {
-            r_val = 127.0f;
-        }
+        r_val = (r_val < -127.0f) ? -127.0f : ((r_val > 127.0f) ? 127.0f : r_val);
         dst[i] = (int8_t)r_val;
-    } // for (; i < dim; i++)
+    }
 }
 
 /**
  * rq8_quantize_residual_double() - Quantize a double-precision residual to int8_t.
- * @src:    Pointer to source double vector [dim].
- * @anchor: Pointer to cluster anchor double vector [dim].
- * @dst:    Pointer to destination int8_t vector [dim].
- * @params: Pointer to initialized RQ8Params.
  */
 void rq8_quantize_residual_double(
     const double    *restrict src,
@@ -347,63 +432,31 @@ void rq8_quantize_residual_double(
 
     if (params->lattice_mode == RQ8_LATTICE_E8)
     {
-#if defined(__AVX__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-        __m256d vinv = _mm256_set1_pd(inv_scale);
-#endif
         for (; i <= dim - 8; i += 8)
         {
             double block_in[8];
-#if defined(__AVX__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-            __m256d vs0 = _mm256_loadu_pd(&src[i]);
-            __m256d va0 = _mm256_loadu_pd(&anchor[i]);
-            __m256d vs1 = _mm256_loadu_pd(&src[i + 4]);
-            __m256d va1 = _mm256_loadu_pd(&anchor[i + 4]);
-            _mm256_storeu_pd(&block_in[0], _mm256_mul_pd(_mm256_sub_pd(vs0, va0), vinv));
-            _mm256_storeu_pd(&block_in[4], _mm256_mul_pd(_mm256_sub_pd(vs1, va1), vinv));
-#else
             for (int k = 0; k < 8; k++)
             {
                 block_in[k] = (src[i + k] - anchor[i + k]) * inv_scale;
             }
-#endif
-
             double block_out[8];
             e8_quantize_point_double(block_in, block_out);
-
             for (int k = 0; k < 8; k++)
             {
                 double val = block_out[k];
-                if (val < -127.0)
-                {
-                    val = -127.0;
-                }
-                else if (val > 127.0)
-                {
-                    val = 127.0;
-                }
+                val = (val < -127.0) ? -127.0 : ((val > 127.0) ? 127.0 : val);
                 dst[i + k] = (int8_t)round(val);
             }
-        } // for (; i <= dim - 8; i += 8)
-
+        }
         for (; i < dim; i++)
         {
-            double delta = src[i] - anchor[i];
-            double val = delta * inv_scale;
+            double val = (src[i] - anchor[i]) * inv_scale;
             double r_val = (val >= 0.0) ? (val + 0.5) : (val - 0.5);
-            if (r_val < -127.0)
-            {
-                r_val = -127.0;
-            }
-            else if (r_val > 127.0)
-            {
-                r_val = 127.0;
-            }
+            r_val = (r_val < -127.0) ? -127.0 : ((r_val > 127.0) ? 127.0 : r_val);
             dst[i] = (int8_t)r_val;
         }
         return;
-    } // if (params->lattice_mode == RQ8_LATTICE_E8)
+    }
 
 #if GRIC_HAVE_AVX512_TARGET
     if (gric_get_simd_level() >= GRIC_SIMD_AVX512 && dim >= 16)
@@ -412,80 +465,24 @@ void rq8_quantize_residual_double(
         return;
     }
 #endif
-#if defined(__AVX2__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-    __m256d v_inv = _mm256_set1_pd(inv_scale);
-    __m256d v_half = _mm256_set1_pd(0.5);
-    __m256d v_nhalf = _mm256_set1_pd(-0.5);
-    __m256d v_zero = _mm256_setzero_pd();
-    __m256d v_min = _mm256_set1_pd(-127.0);
-    __m256d v_max = _mm256_set1_pd(127.0);
-
-    for (; i <= dim - 16; i += 16)
+#if GRIC_HAVE_AVX2_TARGET
+    if (gric_get_simd_level() >= GRIC_SIMD_AVX2 && dim >= 16)
     {
-        __m256d s0 = _mm256_loadu_pd(&src[i]);
-        __m256d a0 = _mm256_loadu_pd(&anchor[i]);
-        __m256d res0 = _mm256_mul_pd(_mm256_sub_pd(s0, a0), v_inv);
-        __m256d round0 = _mm256_blendv_pd(
-            v_nhalf, v_half, _mm256_cmp_pd(res0, v_zero, _CMP_GE_OQ));
-        res0 = _mm256_max_pd(v_min, _mm256_min_pd(_mm256_add_pd(res0, round0), v_max));
-        __m128i i32_0 = _mm256_cvttpd_epi32(res0);
-
-        __m256d s1 = _mm256_loadu_pd(&src[i + 4]);
-        __m256d a1 = _mm256_loadu_pd(&anchor[i + 4]);
-        __m256d res1 = _mm256_mul_pd(_mm256_sub_pd(s1, a1), v_inv);
-        __m256d round1 = _mm256_blendv_pd(
-            v_nhalf, v_half, _mm256_cmp_pd(res1, v_zero, _CMP_GE_OQ));
-        res1 = _mm256_max_pd(v_min, _mm256_min_pd(_mm256_add_pd(res1, round1), v_max));
-        __m128i i32_1 = _mm256_cvttpd_epi32(res1);
-
-        __m256d s2 = _mm256_loadu_pd(&src[i + 8]);
-        __m256d a2 = _mm256_loadu_pd(&anchor[i + 8]);
-        __m256d res2 = _mm256_mul_pd(_mm256_sub_pd(s2, a2), v_inv);
-        __m256d round2 = _mm256_blendv_pd(
-            v_nhalf, v_half, _mm256_cmp_pd(res2, v_zero, _CMP_GE_OQ));
-        res2 = _mm256_max_pd(v_min, _mm256_min_pd(_mm256_add_pd(res2, round2), v_max));
-        __m128i i32_2 = _mm256_cvttpd_epi32(res2);
-
-        __m256d s3 = _mm256_loadu_pd(&src[i + 12]);
-        __m256d a3 = _mm256_loadu_pd(&anchor[i + 12]);
-        __m256d res3 = _mm256_mul_pd(_mm256_sub_pd(s3, a3), v_inv);
-        __m256d round3 = _mm256_blendv_pd(
-            v_nhalf, v_half, _mm256_cmp_pd(res3, v_zero, _CMP_GE_OQ));
-        res3 = _mm256_max_pd(v_min, _mm256_min_pd(_mm256_add_pd(res3, round3), v_max));
-        __m128i i32_3 = _mm256_cvttpd_epi32(res3);
-
-        __m128i p16_0 = _mm_packs_epi32(i32_0, i32_1);
-        __m128i p16_1 = _mm_packs_epi32(i32_2, i32_3);
-        __m128i p8 = _mm_packs_epi16(p16_0, p16_1);
-
-        _mm_storeu_si128((__m128i *)(dst + i), p8);
-    } // for (; i <= dim - 16; i += 16)
+        i = rq8_quantize_residual_double_avx2(src, anchor, dst, dim, inv_scale);
+    }
 #endif
 
     for (; i < dim; i++)
     {
-        double delta = src[i] - anchor[i];
-        double val = delta * inv_scale;
+        double val = (src[i] - anchor[i]) * inv_scale;
         double r_val = (val >= 0.0) ? (val + 0.5) : (val - 0.5);
-        if (r_val < -127.0)
-        {
-            r_val = -127.0;
-        }
-        else if (r_val > 127.0)
-        {
-            r_val = 127.0;
-        }
+        r_val = (r_val < -127.0) ? -127.0 : ((r_val > 127.0) ? 127.0 : r_val);
         dst[i] = (int8_t)r_val;
-    } // for (long i = 0; i < dim; i++)
+    }
 }
 
 /**
  * rq8_quantize_query_residual_float() - Quantize single-precision query residual to int16_t.
- * @query:  Pointer to query float vector [dim].
- * @anchor: Pointer to cluster anchor float vector [dim].
- * @dst:    Pointer to destination int16_t vector [dim].
- * @params: Pointer to initialized RQ8Params.
  */
 int rq8_quantize_query_residual_float(
     const float     *restrict query,
@@ -500,145 +497,63 @@ int rq8_quantize_query_residual_float(
 
     if (params->lattice_mode == RQ8_LATTICE_E8)
     {
-#if defined(__AVX__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-        __m256 vinv = _mm256_set1_ps(inv_scale);
-#endif
         for (; i <= dim - 8; i += 8)
         {
             float block_in[8];
-#if defined(__AVX__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-            __m256 vq = _mm256_loadu_ps(&query[i]);
-            __m256 va = _mm256_loadu_ps(&anchor[i]);
-            _mm256_storeu_ps(block_in, _mm256_mul_ps(_mm256_sub_ps(vq, va), vinv));
-#else
             for (int k = 0; k < 8; k++)
             {
                 block_in[k] = (query[i + k] - anchor[i + k]) * inv_scale;
             }
-#endif
-
             float block_out[8];
             e8_quantize_point_float(block_in, block_out);
-
             for (int k = 0; k < 8; k++)
             {
                 float val = block_out[k];
-                if (val < -32767.0f)
+                if (val < -32767.0f || val > 32767.0f)
                 {
-                    val = -32767.0f;
                     clipped = 1;
-                }
-                else if (val > 32767.0f)
-                {
-                    val = 32767.0f;
-                    clipped = 1;
+                    val = (val < -32767.0f) ? -32767.0f : 32767.0f;
                 }
                 dst[i + k] = (int16_t)roundf(val);
             }
-        } // for (; i <= dim - 8; i += 8)
-
+        }
         for (; i < dim; i++)
         {
-            float delta = query[i] - anchor[i];
-            float val = delta * inv_scale;
+            float val = (query[i] - anchor[i]) * inv_scale;
             float r_val = (val >= 0.0f) ? (val + 0.5f) : (val - 0.5f);
-            if (r_val < -32767.0f)
+            if (r_val < -32767.0f || r_val > 32767.0f)
             {
-                r_val = -32767.0f;
                 clipped = 1;
-            }
-            else if (r_val > 32767.0f)
-            {
-                r_val = 32767.0f;
-                clipped = 1;
+                r_val = (r_val < -32767.0f) ? -32767.0f : 32767.0f;
             }
             dst[i] = (int16_t)r_val;
         }
         return clipped;
-    } // if (params->lattice_mode == RQ8_LATTICE_E8)
+    }
 
-#if defined(__AVX2__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-    __m256 v_inv = _mm256_set1_ps(inv_scale);
-    __m256 v_half = _mm256_set1_ps(0.5f);
-    __m256 v_nhalf = _mm256_set1_ps(-0.5f);
-    __m256 v_zero = _mm256_setzero_ps();
-    __m256 v_min = _mm256_set1_ps(-32767.0f);
-    __m256 v_max = _mm256_set1_ps(32767.0f);
-
-    for (; i <= dim - 16; i += 16)
+#if GRIC_HAVE_AVX2_TARGET
+    if (gric_get_simd_level() >= GRIC_SIMD_AVX2 && dim >= 16)
     {
-        __m256 q0 = _mm256_loadu_ps(&query[i]);
-        __m256 a0 = _mm256_loadu_ps(&anchor[i]);
-        __m256 res0 = _mm256_mul_ps(_mm256_sub_ps(q0, a0), v_inv);
-        __m256 round0 = _mm256_blendv_ps(
-            v_nhalf, v_half, _mm256_cmp_ps(res0, v_zero, _CMP_GE_OQ));
-        res0 = _mm256_add_ps(res0, round0);
-        if (_mm256_movemask_ps(_mm256_or_ps(
-                _mm256_cmp_ps(res0, v_min, _CMP_LT_OQ),
-                _mm256_cmp_ps(res0, v_max, _CMP_GT_OQ))) != 0)
-        {
-            clipped = 1;
-        }
-        res0 = _mm256_max_ps(v_min, _mm256_min_ps(res0, v_max));
-        __m256i i32_0 = _mm256_cvttps_epi32(res0);
-
-        __m256 q1 = _mm256_loadu_ps(&query[i + 8]);
-        __m256 a1 = _mm256_loadu_ps(&anchor[i + 8]);
-        __m256 res1 = _mm256_mul_ps(_mm256_sub_ps(q1, a1), v_inv);
-        __m256 round1 = _mm256_blendv_ps(
-            v_nhalf, v_half, _mm256_cmp_ps(res1, v_zero, _CMP_GE_OQ));
-        res1 = _mm256_add_ps(res1, round1);
-        if (_mm256_movemask_ps(_mm256_or_ps(
-                _mm256_cmp_ps(res1, v_min, _CMP_LT_OQ),
-                _mm256_cmp_ps(res1, v_max, _CMP_GT_OQ))) != 0)
-        {
-            clipped = 1;
-        }
-        res1 = _mm256_max_ps(v_min, _mm256_min_ps(res1, v_max));
-        __m256i i32_1 = _mm256_cvttps_epi32(res1);
-
-        __m128i lo0 = _mm256_castsi256_si128(i32_0);
-        __m128i hi0 = _mm256_extracti128_si256(i32_0, 1);
-        __m128i lo1 = _mm256_castsi256_si128(i32_1);
-        __m128i hi1 = _mm256_extracti128_si256(i32_1, 1);
-
-        __m128i p16_0 = _mm_packs_epi32(lo0, hi0);
-        __m128i p16_1 = _mm_packs_epi32(lo1, hi1);
-
-        _mm_storeu_si128((__m128i *)(dst + i), p16_0);
-        _mm_storeu_si128((__m128i *)(dst + i + 8), p16_1);
-    } // for (; i <= dim - 16; i += 16)
+        i = rq8_quantize_query_residual_float_avx2(query, anchor, dst, dim, inv_scale, &clipped);
+    }
 #endif
 
     for (; i < dim; i++)
     {
-        float delta = query[i] - anchor[i];
-        float val = delta * inv_scale;
+        float val = (query[i] - anchor[i]) * inv_scale;
         float r_val = (val >= 0.0f) ? (val + 0.5f) : (val - 0.5f);
-        if (r_val < -32767.0f)
+        if (r_val < -32767.0f || r_val > 32767.0f)
         {
-            r_val = -32767.0f;
             clipped = 1;
-        }
-        else if (r_val > 32767.0f)
-        {
-            r_val = 32767.0f;
-            clipped = 1;
+            r_val = (r_val < -32767.0f) ? -32767.0f : 32767.0f;
         }
         dst[i] = (int16_t)r_val;
-    } // for (; i < dim; i++)
+    }
     return clipped;
 }
 
 /**
  * rq8_quantize_query_residual_double() - Quantize double query residual to int16_t.
- * @query:  Pointer to query double vector [dim].
- * @anchor: Pointer to cluster anchor double vector [dim].
- * @dst:    Pointer to destination int16_t vector [dim].
- * @params: Pointer to initialized RQ8Params.
  */
 int rq8_quantize_query_residual_double(
     const double    *restrict query,
@@ -653,131 +568,58 @@ int rq8_quantize_query_residual_double(
 
     if (params->lattice_mode == RQ8_LATTICE_E8)
     {
-#if defined(__AVX__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-        __m256d vinv = _mm256_set1_pd(inv_scale);
-#endif
         for (; i <= dim - 8; i += 8)
         {
             double block_in[8];
-#if defined(__AVX__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-            __m256d vq0 = _mm256_loadu_pd(&query[i]);
-            __m256d va0 = _mm256_loadu_pd(&anchor[i]);
-            __m256d vq1 = _mm256_loadu_pd(&query[i + 4]);
-            __m256d va1 = _mm256_loadu_pd(&anchor[i + 4]);
-            _mm256_storeu_pd(&block_in[0], _mm256_mul_pd(_mm256_sub_pd(vq0, va0), vinv));
-            _mm256_storeu_pd(&block_in[4], _mm256_mul_pd(_mm256_sub_pd(vq1, va1), vinv));
-#else
             for (int k = 0; k < 8; k++)
             {
                 block_in[k] = (query[i + k] - anchor[i + k]) * inv_scale;
             }
-#endif
-
             double block_out[8];
             e8_quantize_point_double(block_in, block_out);
-
             for (int k = 0; k < 8; k++)
             {
                 double val = block_out[k];
-                if (val < -32767.0)
+                if (val < -32767.0 || val > 32767.0)
                 {
-                    val = -32767.0;
                     clipped = 1;
-                }
-                else if (val > 32767.0)
-                {
-                    val = 32767.0;
-                    clipped = 1;
+                    val = (val < -32767.0) ? -32767.0 : 32767.0;
                 }
                 dst[i + k] = (int16_t)round(val);
             }
-        } // for (; i <= dim - 8; i += 8)
-
+        }
         for (; i < dim; i++)
         {
-            double delta = query[i] - anchor[i];
-            double val = delta * inv_scale;
+            double val = (query[i] - anchor[i]) * inv_scale;
             double r_val = (val >= 0.0) ? (val + 0.5) : (val - 0.5);
-            if (r_val < -32767.0)
+            if (r_val < -32767.0 || r_val > 32767.0)
             {
-                r_val = -32767.0;
                 clipped = 1;
-            }
-            else if (r_val > 32767.0)
-            {
-                r_val = 32767.0;
-                clipped = 1;
+                r_val = (r_val < -32767.0) ? -32767.0 : 32767.0;
             }
             dst[i] = (int16_t)r_val;
         }
         return clipped;
-    } // if (params->lattice_mode == RQ8_LATTICE_E8)
+    }
 
-#if defined(__AVX2__) && \
-    (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-    __m256d v_inv = _mm256_set1_pd(inv_scale);
-    __m256d v_half = _mm256_set1_pd(0.5);
-    __m256d v_nhalf = _mm256_set1_pd(-0.5);
-    __m256d v_zero = _mm256_setzero_pd();
-    __m256d v_min = _mm256_set1_pd(-32767.0);
-    __m256d v_max = _mm256_set1_pd(32767.0);
-
-    for (; i <= dim - 8; i += 8)
+#if GRIC_HAVE_AVX2_TARGET
+    if (gric_get_simd_level() >= GRIC_SIMD_AVX2 && dim >= 8)
     {
-        __m256d q0 = _mm256_loadu_pd(&query[i]);
-        __m256d a0 = _mm256_loadu_pd(&anchor[i]);
-        __m256d res0 = _mm256_mul_pd(_mm256_sub_pd(q0, a0), v_inv);
-        __m256d round0 = _mm256_blendv_pd(
-            v_nhalf, v_half, _mm256_cmp_pd(res0, v_zero, _CMP_GE_OQ));
-        res0 = _mm256_add_pd(res0, round0);
-        if (_mm256_movemask_pd(_mm256_or_pd(
-                _mm256_cmp_pd(res0, v_min, _CMP_LT_OQ),
-                _mm256_cmp_pd(res0, v_max, _CMP_GT_OQ))) != 0)
-        {
-            clipped = 1;
-        }
-        res0 = _mm256_max_pd(v_min, _mm256_min_pd(res0, v_max));
-        __m128i i32_0 = _mm256_cvttpd_epi32(res0);
-
-        __m256d q1 = _mm256_loadu_pd(&query[i + 4]);
-        __m256d a1 = _mm256_loadu_pd(&anchor[i + 4]);
-        __m256d res1 = _mm256_mul_pd(_mm256_sub_pd(q1, a1), v_inv);
-        __m256d round1 = _mm256_blendv_pd(
-            v_nhalf, v_half, _mm256_cmp_pd(res1, v_zero, _CMP_GE_OQ));
-        res1 = _mm256_add_pd(res1, round1);
-        if (_mm256_movemask_pd(_mm256_or_pd(
-                _mm256_cmp_pd(res1, v_min, _CMP_LT_OQ),
-                _mm256_cmp_pd(res1, v_max, _CMP_GT_OQ))) != 0)
-        {
-            clipped = 1;
-        }
-        res1 = _mm256_max_pd(v_min, _mm256_min_pd(res1, v_max));
-        __m128i i32_1 = _mm256_cvttpd_epi32(res1);
-
-        __m128i p16 = _mm_packs_epi32(i32_0, i32_1);
-        _mm_storeu_si128((__m128i *)(dst + i), p16);
-    } // for (; i <= dim - 8; i += 8)
+        i = rq8_quantize_query_residual_double_avx2(query, anchor, dst, dim, inv_scale, &clipped);
+    }
 #endif
 
     for (; i < dim; i++)
     {
-        double delta = query[i] - anchor[i];
-        double val = delta * inv_scale;
+        double val = (query[i] - anchor[i]) * inv_scale;
         double r_val = (val >= 0.0) ? (val + 0.5) : (val - 0.5);
-        if (r_val < -32767.0)
+        if (r_val < -32767.0 || r_val > 32767.0)
         {
-            r_val = -32767.0;
             clipped = 1;
-        }
-        else if (r_val > 32767.0)
-        {
-            r_val = 32767.0;
-            clipped = 1;
+            r_val = (r_val < -32767.0) ? -32767.0 : 32767.0;
         }
         dst[i] = (int16_t)r_val;
-    } // for (long i = 0; i < dim; i++)
+    }
     return clipped;
 }
 
@@ -797,7 +639,9 @@ int rq8_save_sidecar(
     long             num_frames,
     uint64_t         fingerprint)
 {
-    if (filepath == NULL || params == NULL || data == NULL || num_frames <= 0)
+    if (filepath == NULL || params == NULL || data == NULL ||
+        params->dim <= 0 || num_frames <= 0 ||
+        (size_t)num_frames > SIZE_MAX / (size_t)params->dim)
     {
         return -1;
     }
@@ -911,7 +755,8 @@ int rq8_load_sidecar(
     params->err_radius = meta_f[3];
     params->dim = (long)meta_i[0];
     *num_frames = (long)meta_i[1];
-    if (*num_frames <= 0)
+    if (params->dim <= 0 || *num_frames <= 0 ||
+        (size_t)(*num_frames) > SIZE_MAX / (size_t)params->dim)
     {
         fclose(f);
         return -6;

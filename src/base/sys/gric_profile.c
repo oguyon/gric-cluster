@@ -64,10 +64,13 @@ void gric_profile_init(
         prof->var_dim = (double *)calloc((size_t)dim, sizeof(double));
         prof->residual_tail = (double *)calloc((size_t)dim, sizeof(double));
 
-        for (long ii = 0; ii < dim; ii++)
+        if (prof->perm_dim != NULL)
         {
-            prof->perm_dim[ii] = ii;
-        } // for (long ii = 0; ii < dim; ii++)
+            for (long ii = 0; ii < dim; ii++)
+            {
+                prof->perm_dim[ii] = ii;
+            }
+        }
     } // if (dim > 0)
 }
 
@@ -354,6 +357,118 @@ static void parse_json_string(
 }
 
 /**
+ * parse_json_perm_array() - Parse and validate variance_ordering permutation array.
+ */
+static void parse_json_perm_array(
+    const char *buf,
+    long       *perm_dim,
+    long        dim)
+{
+    const char *vo_pos = find_json_key(buf, "variance_ordering");
+    if (vo_pos == NULL || perm_dim == NULL || dim <= 0)
+    {
+        return;
+    }
+
+    const char *cur = strchr(vo_pos, '[');
+    if (cur == NULL)
+    {
+        return;
+    }
+    cur++;
+
+    int valid = 1;
+    long parsed_count = 0;
+    for (long ii = 0; ii < dim && *cur && *cur != ']'; ii++)
+    {
+        while (*cur == ' ' || *cur == '\t' || *cur == '\n' || *cur == '\r')
+        {
+            cur++;
+        }
+        if (*cur == ']')
+        {
+            break;
+        }
+        char *next = NULL;
+        long val = strtol(cur, &next, 10);
+        if (next == cur || val < 0 || val >= dim)
+        {
+            valid = 0;
+            break;
+        }
+        perm_dim[ii] = val;
+        parsed_count++;
+        cur = next;
+        while (*cur == ' ' || *cur == '\t' || *cur == '\n' || *cur == '\r')
+        {
+            cur++;
+        }
+        if (*cur == ',')
+        {
+            cur++;
+        }
+    }
+
+    if (!valid || parsed_count != dim)
+    {
+        for (long ii = 0; ii < dim; ii++)
+        {
+            perm_dim[ii] = ii;
+        }
+    }
+}
+
+/**
+ * parse_json_double_array() - Parse a JSON array of doubles up to dim elements.
+ */
+static void parse_json_double_array(
+    const char *buf,
+    const char *key,
+    double     *dst,
+    long        dim)
+{
+    const char *rt_pos = find_json_key(buf, key);
+    if (rt_pos == NULL || dst == NULL || dim <= 0)
+    {
+        return;
+    }
+
+    const char *cur = strchr(rt_pos, '[');
+    if (cur == NULL)
+    {
+        return;
+    }
+    cur++;
+
+    for (long ii = 0; ii < dim && *cur && *cur != ']'; ii++)
+    {
+        while (*cur == ' ' || *cur == '\t' || *cur == '\n' || *cur == '\r')
+        {
+            cur++;
+        }
+        if (*cur == ']')
+        {
+            break;
+        }
+        char *next = NULL;
+        dst[ii] = strtod(cur, &next);
+        if (next == cur)
+        {
+            break;
+        }
+        cur = next;
+        while (*cur == ' ' || *cur == '\t' || *cur == '\n' || *cur == '\r')
+        {
+            cur++;
+        }
+        if (*cur == ',')
+        {
+            cur++;
+        }
+    }
+}
+
+/**
  * gric_profile_read_json() - Read profile from a JSON file.
  * @filepath: Path to .gricprof file.
  * @prof:     Pointer to GricProfile struct to populate.
@@ -397,6 +512,10 @@ int gric_profile_read_json(
     buf[read_bytes] = '\0';
 
     long dim = parse_json_long(buf, "dim", 0);
+    if (dim < 0)
+    {
+        dim = 0;
+    }
     gric_profile_init(prof, dim);
 
     parse_json_string(buf, "path", prof->dataset_path, sizeof(prof->dataset_path));
@@ -494,49 +613,8 @@ int gric_profile_read_json(
     prof->dist_p90 = parse_json_double(p_ds, "p90", 0.0);
     prof->dist_max = parse_json_double(p_ds, "max", 0.0);
 
-    /* Parse variance_ordering array */
-    const char *vo_pos = find_json_key(buf, "variance_ordering");
-    if (vo_pos != NULL && prof->perm_dim != NULL)
-    {
-        const char *cur = strchr(vo_pos, '[');
-        if (cur != NULL)
-        {
-            cur++;
-            for (long ii = 0; ii < dim && *cur && *cur != ']'; ii++)
-            {
-                while (*cur == ' ' || *cur == '\t' || *cur == '\n' || *cur == '\r') cur++;
-                if (*cur == ']') break;
-                char *next = NULL;
-                prof->perm_dim[ii] = strtol(cur, &next, 10);
-                if (next == cur) break;
-                cur = next;
-                while (*cur == ' ' || *cur == '\t' || *cur == '\n' || *cur == '\r') cur++;
-                if (*cur == ',') cur++;
-            }
-        }
-    }
-
-    /* Parse residual_tail array */
-    const char *rt_pos = find_json_key(buf, "residual_tail");
-    if (rt_pos != NULL && prof->residual_tail != NULL)
-    {
-        const char *cur = strchr(rt_pos, '[');
-        if (cur != NULL)
-        {
-            cur++;
-            for (long ii = 0; ii < dim && *cur && *cur != ']'; ii++)
-            {
-                while (*cur == ' ' || *cur == '\t' || *cur == '\n' || *cur == '\r') cur++;
-                if (*cur == ']') break;
-                char *next = NULL;
-                prof->residual_tail[ii] = strtod(cur, &next);
-                if (next == cur) break;
-                cur = next;
-                while (*cur == ' ' || *cur == '\t' || *cur == '\n' || *cur == '\r') cur++;
-                if (*cur == ',') cur++;
-            }
-        }
-    }
+    parse_json_perm_array(buf, prof->perm_dim, dim);
+    parse_json_double_array(buf, "residual_tail", prof->residual_tail, dim);
 
     free(buf);
     return 0;
@@ -575,8 +653,10 @@ int gric_profile_find_auto(
     char candidate2[1024];
     strncpy(candidate2, dataset_path, sizeof(candidate2) - 1);
     candidate2[sizeof(candidate2) - 1] = '\0';
+    char *last_slash = strrchr(candidate2, '/');
     char *dot = strrchr(candidate2, '.');
-    if (dot != NULL && dot != candidate2)
+    if (dot != NULL && dot != candidate2 &&
+        (last_slash == NULL || dot > last_slash + 1))
     {
         *dot = '\0';
         strncat(candidate2, ".gricprof", sizeof(candidate2) - strlen(candidate2) - 1);
