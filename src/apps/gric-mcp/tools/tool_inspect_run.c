@@ -9,6 +9,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+
+static int is_regular_file_inspect(
+    const char *path)
+{
+    struct stat st;
+    return (stat(path, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0;
+}
 
 int mcp_tool_inspect_run(
     const cJSON *args,
@@ -23,6 +31,10 @@ int mcp_tool_inspect_run(
     cJSON *dir_item = cJSON_GetObjectItemCaseSensitive(args, "run_dir");
     if (dir_item == NULL || !cJSON_IsString(dir_item))
     {
+        dir_item = cJSON_GetObjectItemCaseSensitive(args, "dir_path");
+    }
+    if (dir_item == NULL || !cJSON_IsString(dir_item))
+    {
         cJSON_AddStringToObject(res, "error", "run_dir parameter is required");
         return -1;
     }
@@ -35,7 +47,20 @@ int mcp_tool_inspect_run(
     char mem_path[2048];
 
     snprintf(log_path, sizeof(log_path), "%s/cluster_run.log", resolved_dir);
-    snprintf(mem_path, sizeof(mem_path), "%s/frame_membership.txt", resolved_dir);
+    if (!is_regular_file_inspect(log_path))
+    {
+        snprintf(log_path, sizeof(log_path), "%s/cluster.log", resolved_dir);
+    }
+
+    snprintf(mem_path, sizeof(mem_path), "%s/frame_membership.bin", resolved_dir);
+    if (!is_regular_file_inspect(mem_path))
+    {
+        snprintf(mem_path, sizeof(mem_path), "%s/frame_membership.txt", resolved_dir);
+    }
+    if (!is_regular_file_inspect(mem_path))
+    {
+        snprintf(mem_path, sizeof(mem_path), "%s/membership.txt", resolved_dir);
+    }
 
     AnalysisState state;
     init_state(&state);

@@ -861,7 +861,7 @@ const struct gric_opt *knn_get_options(
     KnnConfig *config,
     size_t    *nopts)
 {
-    static struct gric_opt opts[] = {
+    const struct gric_opt opts[] = {
         /* Core Search */
         {"k", 'k', GRIC_OPT_CUSTOM, (void *)cb_k, 0, "50", "<int>",
          "Number of nearest neighbors to find", "Core Search", NULL, 0},
@@ -883,7 +883,6 @@ const struct gric_opt *knn_get_options(
          "Force 64-bit double precision distance calculations", "Core Search", NULL, 0},
         {"all-queries", '\0', GRIC_OPT_CUSTOM, (void *)cb_all_queries, 0, "0", NULL,
          "Do not refuse out-of-cluster queries (exhaustive)", "Core Search", "all_queries", 0},
-
         /* Output & Format */
         {"fits", '\0', GRIC_OPT_CUSTOM, (void *)cb_fits, 0, "0", NULL,
          "Force FITS output format", "Output & Format", NULL, 0},
@@ -907,7 +906,6 @@ const struct gric_opt *knn_get_options(
          "Disable knn_mutual_dists.bin calculation", "Output & Format", "nomutual,no_mutual", 0},
         {"no-cache", '\0', GRIC_OPT_FLAG, NULL, 0, "0", NULL,
          "Disable caching of dataset in resident RAM", "Output & Format", "nocache,no_cache", 0},
-
         /* Metric Pruning */
         {"multipivot", '\0', GRIC_OPT_FLAG, NULL, 0, "1", NULL,
          "Enable Multi-Anchor Pivot Bounding (AESA)", "Metric Pruning",
@@ -1002,7 +1000,6 @@ const struct gric_opt *knn_get_options(
          "Quantized candidate memoization table", "Quantization", "use_memo,nomemo", 1},
         {"batch-dist", '\0', GRIC_OPT_FLAG, NULL, 0, "1", NULL,
          "Multi-vector SIMD batching", "Quantization", "batchdist,nobatchdist", 1},
-
         /* Execution & GPU */
         {"nthreads", '\0', GRIC_OPT_INT, NULL, 0, "0", "<int>",
          "Number of OpenMP worker threads", "Execution & GPU", NULL, 0},
@@ -1021,82 +1018,84 @@ const struct gric_opt *knn_get_options(
     };
 
     size_t count = sizeof(opts) / sizeof(opts[0]);
+    static __thread struct gric_opt bound_opts[sizeof(opts) / sizeof(opts[0])];
+    memcpy(bound_opts, opts, sizeof(opts));
 
     if (config != NULL)
     {
         for (size_t ii = 0; ii < count; ii++)
         {
-            const char *name = opts[ii].long_name;
+            const char *name = bound_opts[ii].long_name;
             if (strcmp(name, "query") == 0)
-                opts[ii].target = &config->query_data_path;
+                bound_opts[ii].target = &config->query_data_path;
             else if (strcmp(name, "past") == 0)
-                opts[ii].target = &config->past_only;
+                bound_opts[ii].target = &config->past_only;
             else if (strcmp(name, "future") == 0)
-                opts[ii].target = &config->future_only;
+                bound_opts[ii].target = &config->future_only;
             else if (strcmp(name, "eps") == 0)
-                opts[ii].target = &config->epsilon;
+                bound_opts[ii].target = &config->epsilon;
             else if (strcmp(name, "rlim") == 0)
-                opts[ii].target = &config->rlim_cutoff;
+                bound_opts[ii].target = &config->rlim_cutoff;
             else if (strcmp(name, "double") == 0)
-                opts[ii].target = &config->use_double;
+                bound_opts[ii].target = &config->use_double;
             else if (strcmp(name, "progress") == 0)
-                opts[ii].target = &config->progress_mode;
+                bound_opts[ii].target = &config->progress_mode;
             else if (strcmp(name, "verbose") == 0)
-                opts[ii].target = &config->verbose_level;
+                bound_opts[ii].target = &config->verbose_level;
             else if (strcmp(name, "prof") == 0)
-                opts[ii].target = &config->prof_filename;
+                bound_opts[ii].target = &config->prof_filename;
             else if (strcmp(name, "no-prof") == 0)
-                opts[ii].target = &config->no_prof;
+                bound_opts[ii].target = &config->no_prof;
             else if (strcmp(name, "no-mutual") == 0)
-                opts[ii].target = &config->no_mutual;
+                bound_opts[ii].target = &config->no_mutual;
             else if (strcmp(name, "no-cache") == 0)
-                opts[ii].target = &config->no_cache_dataset;
+                bound_opts[ii].target = &config->no_cache_dataset;
             else if (strcmp(name, "multipivot") == 0)
-                opts[ii].target = &config->use_multi_pivot;
+                bound_opts[ii].target = &config->use_multi_pivot;
             else if (strcmp(name, "angular") == 0)
-                opts[ii].target = &config->use_angular_bound;
+                bound_opts[ii].target = &config->use_angular_bound;
             else if (strcmp(name, "trajectory") == 0)
-                opts[ii].target = &config->use_trajectory;
+                bound_opts[ii].target = &config->use_trajectory;
             else if (strcmp(name, "reciprocal") == 0)
-                opts[ii].target = &config->use_reciprocal;
+                bound_opts[ii].target = &config->use_reciprocal;
             else if (strcmp(name, "approx") == 0)
-                opts[ii].target = &config->approx_mode;
+                bound_opts[ii].target = &config->approx_mode;
             else if (strcmp(name, "ef-search") == 0)
-                opts[ii].target = &config->ef_search;
+                bound_opts[ii].target = &config->ef_search;
             else if (strcmp(name, "cluster-graph") == 0)
-                opts[ii].target = &config->use_cluster_graph;
+                bound_opts[ii].target = &config->use_cluster_graph;
             else if (strcmp(name, "ef-cluster") == 0)
-                opts[ii].target = &config->ef_cluster;
+                bound_opts[ii].target = &config->ef_cluster;
             else if (strcmp(name, "two-hop") == 0)
-                opts[ii].target = &config->use_two_hop;
+                bound_opts[ii].target = &config->use_two_hop;
             else if (strcmp(name, "two-hop-seeds") == 0)
-                opts[ii].target = &config->two_hop_seeds;
+                bound_opts[ii].target = &config->two_hop_seeds;
             else if (strcmp(name, "two-hop-max") == 0)
-                opts[ii].target = &config->two_hop_max_cands;
+                bound_opts[ii].target = &config->two_hop_max_cands;
             else if (strcmp(name, "rq8-adc") == 0)
-                opts[ii].target = &config->use_rq8_adc;
+                bound_opts[ii].target = &config->use_rq8_adc;
             else if (strcmp(name, "sq16-sparse") == 0)
-                opts[ii].target = &config->use_sq16_sparse;
+                bound_opts[ii].target = &config->use_sq16_sparse;
             else if (strcmp(name, "sq16-sparse-lru") == 0)
-                opts[ii].target = &config->use_sq16_sparse_lru;
+                bound_opts[ii].target = &config->use_sq16_sparse_lru;
             else if (strcmp(name, "sq16-ratio") == 0)
-                opts[ii].target = &config->sq16_ratio;
+                bound_opts[ii].target = &config->sq16_ratio;
             else if (strcmp(name, "eq16-adc") == 0)
-                opts[ii].target = &config->use_eq16_adc;
+                bound_opts[ii].target = &config->use_eq16_adc;
             else if (strcmp(name, "eq16-sparse") == 0)
-                opts[ii].target = &config->use_eq16_sparse;
+                bound_opts[ii].target = &config->use_eq16_sparse;
             else if (strcmp(name, "eq16-ratio") == 0)
-                opts[ii].target = &config->eq16_ratio;
+                bound_opts[ii].target = &config->eq16_ratio;
             else if (strcmp(name, "rabitq-bits") == 0)
-                opts[ii].target = &config->rabitq_bits;
+                bound_opts[ii].target = &config->rabitq_bits;
             else if (strcmp(name, "dcc-sq16") == 0)
-                opts[ii].target = &config->use_dcc_sq16;
+                bound_opts[ii].target = &config->use_dcc_sq16;
             else if (strcmp(name, "memo") == 0)
-                opts[ii].target = &config->use_memo;
+                bound_opts[ii].target = &config->use_memo;
             else if (strcmp(name, "batch-dist") == 0)
-                opts[ii].target = &config->use_batch_dist;
+                bound_opts[ii].target = &config->use_batch_dist;
             else if (strcmp(name, "nthreads") == 0)
-                opts[ii].target = &config->nthreads;
+                bound_opts[ii].target = &config->nthreads;
         }
     }
 
@@ -1104,7 +1103,7 @@ const struct gric_opt *knn_get_options(
     {
         *nopts = count;
     }
-    return opts;
+    return bound_opts;
 }
 
 static int knn_cli_parse_positional(

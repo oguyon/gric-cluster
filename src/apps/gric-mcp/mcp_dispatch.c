@@ -467,25 +467,22 @@ static cJSON *handle_resources_read(
     {
         const char *sub = uri + 11;
         const char *suffix = strstr(sub, "/summary");
-        if (suffix != NULL)
+        size_t plen = (suffix != NULL && suffix[8] == '\0') ? (size_t)(suffix - sub) : strlen(sub);
+        if (plen > 0 && plen < 512)
         {
             char run_path[512] = {0};
-            size_t plen = (size_t)(suffix - sub);
-            if (plen < sizeof(run_path))
-            {
-                memcpy(run_path, sub, plen);
-                run_path[plen] = '\0';
-                cJSON *r_args = cJSON_CreateObject();
-                cJSON *r_res = cJSON_CreateObject();
-                cJSON_AddStringToObject(r_args, "dir_path", run_path);
-                mcp_tool_inspect_run(r_args, r_res);
-                cJSON_Delete(r_args);
+            memcpy(run_path, sub, plen);
+            run_path[plen] = '\0';
+            cJSON *r_args = cJSON_CreateObject();
+            cJSON *r_res = cJSON_CreateObject();
+            cJSON_AddStringToObject(r_args, "run_dir", run_path);
+            mcp_tool_inspect_run(r_args, r_res);
+            cJSON_Delete(r_args);
 
-                mime_type = "application/json";
-                allocated_content = cJSON_Print(r_res);
-                cJSON_Delete(r_res);
-                content_text = allocated_content;
-            }
+            mime_type = "application/json";
+            allocated_content = cJSON_Print(r_res);
+            cJSON_Delete(r_res);
+            content_text = allocated_content;
         }
     }
     else if (strncmp(uri, "gric://stream/", 14) == 0)
@@ -583,14 +580,15 @@ char *mcp_dispatch_message(
 
     if (method_item == NULL || !cJSON_IsString(method_item))
     {
-        cJSON_Delete(req);
         if (is_notification)
         {
+            cJSON_Delete(req);
             return NULL;
         }
         cJSON *err = create_error_response(id_item, -32600, "Invalid Request");
         char *err_str = cJSON_PrintUnformatted(err);
         cJSON_Delete(err);
+        cJSON_Delete(req);
         return err_str;
     }
 

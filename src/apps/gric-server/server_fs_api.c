@@ -8,6 +8,8 @@
 #include "server_http_utils.h"
 #include "server_job_mgmt.h"
 #include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,35 +21,110 @@
 #include "gpu/cuda_common.h"
 #endif
 
+static int mkdir_p(
+    const char *dir_path)
+{
+    if (!dir_path || dir_path[0] == '\0')
+    {
+        return -1;
+    }
+
+    char tmp[PATH_MAX];
+    int n = snprintf(tmp, sizeof(tmp), "%s", dir_path);
+    if (n <= 0 || (size_t)n >= sizeof(tmp))
+    {
+        return -1;
+    }
+
+    for (char *p = tmp + 1; *p != '\0'; p++)
+    {
+        if (*p == '/')
+        {
+            *p = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+            {
+                return -1;
+            }
+            struct stat st;
+            if (lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode))
+            {
+                return -1;
+            }
+            *p = '/';
+        }
+    }
+
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+    {
+        return -1;
+    }
+    struct stat st;
+    if (lstat(tmp, &st) != 0 || !S_ISDIR(st.st_mode))
+    {
+        return -1;
+    }
+    return 0;
+} // mkdir_p
+
+static FILE *open_safe_write_stream(
+    const ServerConfig *config,
+    const char         *rel_path,
+    int                 is_append)
+{
+    char full_path[PATH_MAX];
+    if (!sanitize_path(config->workdir, rel_path, full_path, sizeof(full_path)))
+    {
+        return NULL;
+    }
+
+    char dir_copy[PATH_MAX];
+    snprintf(dir_copy, sizeof(dir_copy), "%s", full_path);
+    char *slash = strrchr(dir_copy, '/');
+    if (slash && slash != dir_copy)
+    {
+        *slash = '\0';
+        if (mkdir_p(dir_copy) != 0)
+        {
+            return NULL;
+        }
+    }
+
+    if (!sanitize_path(config->workdir, rel_path, full_path, sizeof(full_path)))
+    {
+        return NULL;
+    }
+
+    int flags = O_WRONLY | O_CREAT | (is_append ? O_APPEND : O_TRUNC);
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = open(full_path, flags, 0644);
+    if (fd < 0)
+    {
+        return NULL;
+    }
+    FILE *f = fdopen(fd, is_append ? "ab" : "wb");
+    if (!f)
+    {
+        close(fd);
+    }
+    return f;
+} // open_safe_write_stream
+
 void handle_api_info(
     int                 client_fd,
     const ServerConfig *config)
 {
-    char cluster_bin[PATH_MAX];
-    char knn_bin[PATH_MAX];
-    char status_bin[PATH_MAX];
-    char txt2stream_bin[PATH_MAX];
-    char dimdensity_bin[PATH_MAX];
-    char gen_asteroid_bin[PATH_MAX];
-
-    int has_cluster = check_binary_available(
-        config, "gric-cluster",
-        cluster_bin, sizeof(cluster_bin));
-    int has_knn = check_binary_available(
-        config, "gric-knn",
-        knn_bin, sizeof(knn_bin));
-    int has_status = check_binary_available(
-        config, "gric-status",
-        status_bin, sizeof(status_bin));
+    char bin_buf[PATH_MAX];
+    int has_cluster = check_binary_available(config, "gric-cluster", bin_buf, sizeof(bin_buf));
+    int has_knn = check_binary_available(config, "gric-knn", bin_buf, sizeof(bin_buf));
+    int has_status = check_binary_available(config, "gric-status", bin_buf, sizeof(bin_buf));
     int has_txt2stream = check_binary_available(
-        config, "gric-txt2stream",
-        txt2stream_bin, sizeof(txt2stream_bin));
+        config, "gric-txt2stream", bin_buf, sizeof(bin_buf));
     int has_dimdensity = check_binary_available(
-        config, "gric-dimdensity",
-        dimdensity_bin, sizeof(dimdensity_bin));
+        config, "gric-dimdensity", bin_buf, sizeof(bin_buf));
     int has_gen_asteroid = check_binary_available(
-        config, "gric-gen-asteroid",
-        gen_asteroid_bin, sizeof(gen_asteroid_bin));
+        config, "gric-gen-asteroid", bin_buf, sizeof(bin_buf));
 
     long ncpus = sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpus < 1)
@@ -64,53 +141,49 @@ void handle_api_info(
     {
         has_gpu = 1;
         gric_cuda_get_device_info(
-            0, gpu_name, sizeof(gpu_name),
-            &gpu_total_mem, &gpu_free_mem);
-
-        /* Sanitize quotes or backslashes in GPU name for valid JSON */
-        for (size_t ii = 0; gpu_name[ii] != '\0'; ii++)
-        {
-            if (gpu_name[ii] == '"' || gpu_name[ii] == '\\')
-            {
-                gpu_name[ii] = ' ';
-            }
-        }
+            0, gpu_name, sizeof(gpu_name), &gpu_total_mem, &gpu_free_mem);
     }
 #endif
 
-    char resp[PATH_MAX + 2048];
-    snprintf(resp, sizeof(resp),
-             "{\n"
-             "  \"status\": \"ok\",\n"
-             "  \"mode\": \"desktop\",\n"
-             "  \"cwd\": \"%s\",\n"
-             "  \"cpus\": %ld,\n"
-             "  \"binaries\": {\n"
-             "    \"gric-cluster\": %s,\n"
-             "    \"gric-knn\": %s,\n"
-             "    \"gric-status\": %s,\n"
-             "    \"gric-txt2stream\": %s,\n"
-             "    \"gric-dimdensity\": %s,\n"
-             "    \"gric-gen-asteroid\": %s\n"
-             "  },\n"
-             "  \"gpu\": {\n"
-             "    \"available\": %s,\n"
-             "    \"name\": \"%s\",\n"
-             "    \"total_memory_mb\": %zu,\n"
-             "    \"free_memory_mb\": %zu\n"
-             "  }\n"
-             "}\n",
-             config->workdir, ncpus,
-             has_cluster ? "true" : "false",
-             has_knn ? "true" : "false",
-             has_status ? "true" : "false",
-             has_txt2stream ? "true" : "false",
-             has_dimdensity ? "true" : "false",
-             has_gen_asteroid ? "true" : "false",
-             has_gpu ? "true" : "false",
-             gpu_name,
-             gpu_total_mem / (1024 * 1024),
-             gpu_free_mem / (1024 * 1024));
+    char esc_cwd[PATH_MAX * 2];
+    char esc_gpu[256];
+    json_escape_str(config->workdir, esc_cwd, sizeof(esc_cwd));
+    json_escape_str(gpu_name, esc_gpu, sizeof(esc_gpu));
+
+    char resp[PATH_MAX * 2 + 1024];
+    snprintf(
+        resp, sizeof(resp),
+        "{\n"
+        "  \"status\": \"ok\",\n"
+        "  \"mode\": \"desktop\",\n"
+        "  \"cwd\": \"%s\",\n"
+        "  \"cpus\": %ld,\n"
+        "  \"binaries\": {\n"
+        "    \"gric-cluster\": %s,\n"
+        "    \"gric-knn\": %s,\n"
+        "    \"gric-status\": %s,\n"
+        "    \"gric-txt2stream\": %s,\n"
+        "    \"gric-dimdensity\": %s,\n"
+        "    \"gric-gen-asteroid\": %s\n"
+        "  },\n"
+        "  \"gpu\": {\n"
+        "    \"available\": %s,\n"
+        "    \"name\": \"%s\",\n"
+        "    \"total_memory_mb\": %zu,\n"
+        "    \"free_memory_mb\": %zu\n"
+        "  }\n"
+        "}\n",
+        esc_cwd, ncpus,
+        has_cluster ? "true" : "false",
+        has_knn ? "true" : "false",
+        has_status ? "true" : "false",
+        has_txt2stream ? "true" : "false",
+        has_dimdensity ? "true" : "false",
+        has_gen_asteroid ? "true" : "false",
+        has_gpu ? "true" : "false",
+        esc_gpu,
+        gpu_total_mem / (1024 * 1024),
+        gpu_free_mem / (1024 * 1024));
 
     api_send_json(client_fd, 200, resp);
 } // handle_api_info
@@ -152,9 +225,9 @@ void handle_api_files(
         return;
     }
 
-    size_t buf_len = 0;
-    buf_len += (size_t)snprintf(buf + buf_len, buf_cap - buf_len,
-                                "{\"dir\":\"%s\",\"files\":[", sub_dir);
+    char esc_dir[PATH_MAX * 2];
+    json_escape_str(sub_dir, esc_dir, sizeof(esc_dir));
+    size_t buf_len = (size_t)snprintf(buf, buf_cap, "{\"dir\":\"%s\",\"files\":[", esc_dir);
 
     struct dirent *entry = NULL;
     int first = 1;
@@ -166,7 +239,7 @@ void handle_api_files(
             continue;
         }
 
-        char full_path[PATH_MAX + 256];
+        char full_path[PATH_MAX];
         int pw = snprintf(full_path, sizeof(full_path), "%s/%s", target_dir, entry->d_name);
         if (pw <= 0 || (size_t)pw >= sizeof(full_path))
         {
@@ -174,7 +247,7 @@ void handle_api_files(
         }
 
         struct stat st;
-        if (stat(full_path, &st) != 0)
+        if (lstat(full_path, &st) != 0 || S_ISLNK(st.st_mode))
         {
             continue;
         }
@@ -183,36 +256,35 @@ void handle_api_files(
         const char *dot = strrchr(entry->d_name, '.');
         const char *ext = dot ? dot + 1 : "";
 
-        int is_relevant = 0;
-        if (is_dir)
-        {
-            is_relevant = 1;
-        }
-        else
-        {
-            if (strcasecmp(ext, "txt") == 0 || strcasecmp(ext, "csv") == 0 ||
-                strcasecmp(ext, "dat") == 0 || strcasecmp(ext, "fits") == 0 ||
-                strcasecmp(ext, "log") == 0 || strcasecmp(ext, "json") == 0)
-            {
-                is_relevant = 1;
-            }
-        }
-
+        int is_relevant = is_dir ||
+                          strcasecmp(ext, "txt") == 0 || strcasecmp(ext, "csv") == 0 ||
+                          strcasecmp(ext, "dat") == 0 || strcasecmp(ext, "fits") == 0 ||
+                          strcasecmp(ext, "bin") == 0 || strcasecmp(ext, "log") == 0 ||
+                          strcasecmp(ext, "json") == 0;
         if (!is_relevant)
         {
             continue;
         }
+
+        char esc_name[512];
+        char esc_ext[64];
+        json_escape_str(entry->d_name, esc_name, sizeof(esc_name));
+        json_escape_str(ext, esc_ext, sizeof(esc_ext));
 
         char item[1024];
         int item_len = snprintf(
             item, sizeof(item),
             "%s{\"name\":\"%s\",\"size\":%ld,\"mtime\":%ld,\"is_dir\":%s,\"ext\":\"%s\"}",
             first ? "" : ",",
-            entry->d_name,
+            esc_name,
             (long)st.st_size,
             (long)st.st_mtime,
             is_dir ? "true" : "false",
-            ext);
+            esc_ext);
+        if (item_len <= 0 || (size_t)item_len >= sizeof(item))
+        {
+            continue;
+        }
         first = 0;
 
         if (buf_len + (size_t)item_len + 32 >= buf_cap)
@@ -231,7 +303,6 @@ void handle_api_files(
     }
 
     closedir(dir);
-
     snprintf(buf + buf_len, buf_cap - buf_len, "]}");
     api_send_json(client_fd, 200, buf);
     free(buf);
@@ -256,6 +327,18 @@ void handle_api_file_read(
         return;
     }
 
+    struct stat st;
+    if (stat(full_path, &st) != 0 || !S_ISREG(st.st_mode))
+    {
+        api_send_json(client_fd, 404, "{\"error\":\"File not found\"}");
+        return;
+    }
+    if (st.st_size < 0 || st.st_size > 100L * 1024L * 1024L)
+    {
+        api_send_json(client_fd, 400, "{\"error\":\"File too large or invalid\"}");
+        return;
+    }
+
     FILE *f = fopen(full_path, "rb");
     if (!f)
     {
@@ -263,18 +346,7 @@ void handle_api_file_read(
         return;
     }
 
-    fseek(f, 0, SEEK_END);
-    long fsize = ftell(f);
-    fseek(f, 0, SEEK_SET);
-
-    if (fsize < 0 || fsize > 100 * 1024 * 1024)
-    {
-        fclose(f);
-        api_send_json(client_fd, 400, "{\"error\":\"File too large or invalid\"}");
-        return;
-    }
-
-    char *content = (char *)malloc((size_t)fsize + 1);
+    char *content = (char *)malloc((size_t)st.st_size + 1);
     if (!content)
     {
         fclose(f);
@@ -282,7 +354,7 @@ void handle_api_file_read(
         return;
     }
 
-    size_t read_bytes = fread(content, 1, (size_t)fsize, f);
+    size_t read_bytes = fread(content, 1, (size_t)st.st_size, f);
     fclose(f);
     content[read_bytes] = '\0';
 
@@ -294,10 +366,53 @@ void handle_api_file_read(
         content_type = "application/octet-stream";
     }
 
-    api_send_response(client_fd, 200, content_type,
-                      content, read_bytes);
+    api_send_response(client_fd, 200, content_type, content, read_bytes);
     free(content);
 } // handle_api_file_read
+
+static void write_unescaped_json_content(
+    FILE       *f,
+    const char *c_start,
+    const char *body_end)
+{
+    if (*c_start != '"')
+    {
+        if (body_end > c_start)
+        {
+            fwrite(c_start, 1, (size_t)(body_end - c_start), f);
+        }
+        return;
+    }
+
+    const char *p = c_start + 1;
+    while (p < body_end && *p != '"')
+    {
+        if (*p == '\\' && (p + 1 < body_end))
+        {
+            p++;
+            switch (*p)
+            {
+                case 'n':
+                    fputc('\n', f);
+                    break;
+                case 't':
+                    fputc('\t', f);
+                    break;
+                case 'r':
+                    fputc('\r', f);
+                    break;
+                default:
+                    fputc(*p, f);
+                    break;
+            }
+        }
+        else
+        {
+            fputc(*p, f);
+        }
+        p++;
+    }
+} // write_unescaped_json_content
 
 void handle_api_file_write(
     int                 client_fd,
@@ -311,50 +426,28 @@ void handle_api_file_write(
 
     if (query != NULL && get_query_param(query, "path", rel_path, sizeof(rel_path)))
     {
-        /* Direct binary write path */
-        int is_append = 0;
         char app_val[16];
-        if (get_query_param(query, "append", app_val, sizeof(app_val)))
-        {
-            if (strcmp(app_val, "true") == 0 || strcmp(app_val, "1") == 0)
-            {
-                is_append = 1;
-            }
-        }
+        int is_append = (get_query_param(query, "append", app_val, sizeof(app_val)) &&
+                         (strcmp(app_val, "true") == 0 || strcmp(app_val, "1") == 0));
 
-        char full_path[PATH_MAX];
-        if (!sanitize_path(config->workdir, rel_path, full_path, sizeof(full_path)))
+        char check_path[PATH_MAX];
+        if (!sanitize_path(config->workdir, rel_path, check_path, sizeof(check_path)))
         {
             api_send_json(client_fd, 400, "{\"error\":\"Invalid target file path\"}");
             return;
         }
 
-        char dir_copy[PATH_MAX];
-        strncpy(dir_copy, full_path, sizeof(dir_copy) - 1);
-        dir_copy[sizeof(dir_copy) - 1] = '\0';
-        char *slash = strrchr(dir_copy, '/');
-        if (slash != NULL)
-        {
-            *slash = '\0';
-            char cmd[PATH_MAX + 32];
-            snprintf(cmd, sizeof(cmd), "mkdir -p \"%s\"", dir_copy);
-            int ret = system(cmd);
-            (void)ret;
-        }
-
-        FILE *f = fopen(full_path, is_append ? "ab" : "wb");
+        FILE *f = open_safe_write_stream(config, rel_path, is_append);
         if (!f)
         {
             api_send_json(client_fd, 500, "{\"error\":\"Failed to open file for writing\"}");
             return;
         }
-
         if (body != NULL && body_len > 0)
         {
             fwrite(body, 1, body_len, f);
         }
         fclose(f);
-
         api_send_json(client_fd, 200, "{\"status\":\"ok\",\"written\":true}");
         return;
     }
@@ -365,14 +458,13 @@ void handle_api_file_write(
         return;
     }
 
-    const char *path_key = "\"path\":";
-    const char *p_start = strstr(body, path_key);
+    const char *p_start = strstr(body, "\"path\":");
     if (!p_start)
     {
         api_send_json(client_fd, 400, "{\"error\":\"Missing 'path' field in JSON\"}");
         return;
     }
-    p_start += strlen(path_key);
+    p_start += strlen("\"path\":");
     while (*p_start == ' ' || *p_start == '"')
     {
         p_start++;
@@ -392,45 +484,30 @@ void handle_api_file_write(
     memcpy(rel_path, p_start, path_len);
     rel_path[path_len] = '\0';
 
-    const char *content_key = "\"content\":";
-    const char *c_start = strstr(p_end, content_key);
+    const char *c_start = strstr(p_end, "\"content\":");
     if (!c_start)
     {
         api_send_json(client_fd, 400, "{\"error\":\"Missing 'content' field in JSON\"}");
         return;
     }
-    c_start += strlen(content_key);
+    c_start += strlen("\"content\":");
     while (*c_start == ' ')
     {
         c_start++;
     }
 
-    char full_path[PATH_MAX];
-    if (!sanitize_path(config->workdir, rel_path, full_path, sizeof(full_path)))
+    char check_path[PATH_MAX];
+    if (!sanitize_path(config->workdir, rel_path, check_path, sizeof(check_path)))
     {
         api_send_json(client_fd, 400, "{\"error\":\"Invalid target file path\"}");
         return;
     }
 
-    char dir_copy[PATH_MAX];
-    strncpy(dir_copy, full_path, sizeof(dir_copy) - 1);
-    dir_copy[sizeof(dir_copy) - 1] = '\0';
-    char *slash = strrchr(dir_copy, '/');
-    if (slash)
-    {
-        *slash = '\0';
-        char cmd[PATH_MAX + 32];
-        snprintf(cmd, sizeof(cmd), "mkdir -p \"%s\"", dir_copy);
-        int ret = system(cmd);
-        (void)ret;
-    }
-
     int is_append = 0;
-    const char *app_key = "\"append\":";
-    const char *a_start = strstr(body, app_key);
+    const char *a_start = strstr(body, "\"append\":");
     if (a_start)
     {
-        a_start += strlen(app_key);
+        a_start += strlen("\"append\":");
         while (*a_start == ' ')
         {
             a_start++;
@@ -441,84 +518,26 @@ void handle_api_file_write(
         }
     }
 
-    FILE *f = fopen(full_path, is_append ? "ab" : "wb");
+    FILE *f = open_safe_write_stream(config, rel_path, is_append);
     if (!f)
     {
         api_send_json(client_fd, 500, "{\"error\":\"Failed to create file for writing\"}");
         return;
     }
 
-    if (*c_start == '"')
-    {
-        c_start++;
-        const char *p = c_start;
-        const char *body_end = body + body_len;
-        while (p < body_end)
-        {
-            if (*p == '"')
-            {
-                break;
-            }
-            if (*p == '\\' && (p + 1 < body_end))
-            {
-                p++;
-                if (*p == 'n')
-                {
-                    fputc('\n', f);
-                }
-                else if (*p == 't')
-                {
-                    fputc('\t', f);
-                }
-                else if (*p == 'r')
-                {
-                    fputc('\r', f);
-                }
-                else if (*p == '"')
-                {
-                    fputc('"', f);
-                }
-                else if (*p == '\\')
-                {
-                    fputc('\\', f);
-                }
-                else
-                {
-                    fputc(*p, f);
-                }
-            }
-            else
-            {
-                fputc(*p, f);
-            }
-            p++;
-        }
-    }
-    else
-    {
-        size_t rem = body_len - (size_t)(c_start - body);
-        fwrite(c_start, 1, rem, f);
-    }
+    write_unescaped_json_content(f, c_start, body + body_len);
     fclose(f);
-
     api_send_json(client_fd, 200, "{\"status\":\"ok\",\"written\":true}");
 } // handle_api_file_write
 
 void handle_api_shm_list(
     int client_fd)
 {
-    DIR *d = opendir("/dev/shm");
-    if (!d)
-    {
-        api_send_json(client_fd, 200, "{\"streams\":[]}");
-        return;
-    }
-
+    const char *dirs[3] = { getenv("MILK_SHM_DIR"), "/dev/shm", "/tmp" };
     size_t cap = 8192;
     char *json = (char *)malloc(cap);
     if (!json)
     {
-        closedir(d);
         api_send_json(client_fd, 500, "{\"error\":\"Memory allocation failed\"}");
         return;
     }
@@ -526,17 +545,45 @@ void handle_api_shm_list(
     size_t len = (size_t)snprintf(json, cap, "{\"streams\":[");
     int first = 1;
 
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL)
+    for (int di = 0; di < 3; di++)
     {
-        if (ent->d_name[0] == '.')
+        if (!dirs[di] || dirs[di][0] == '\0')
+        {
+            continue;
+        }
+        int dup_dir = 0;
+        for (int prev = 0; prev < di; prev++)
+        {
+            if (dirs[prev] && strcmp(dirs[prev], dirs[di]) == 0)
+            {
+                dup_dir = 1;
+                break;
+            }
+        }
+        if (dup_dir)
         {
             continue;
         }
 
-        const char *dot = strstr(ent->d_name, ".im.shm");
-        if (dot != NULL)
+        DIR *d = opendir(dirs[di]);
+        if (!d)
         {
+            continue;
+        }
+
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL)
+        {
+            if (ent->d_name[0] == '.')
+            {
+                continue;
+            }
+            const char *dot = strstr(ent->d_name, ".im.shm");
+            if (!dot || strcmp(dot, ".im.shm") != 0)
+            {
+                continue;
+            }
+
             char stream_name[256];
             size_t name_len = (size_t)(dot - ent->d_name);
             if (name_len >= sizeof(stream_name))
@@ -547,40 +594,52 @@ void handle_api_shm_list(
             stream_name[name_len] = '\0';
 
             char fullpath[PATH_MAX];
-            snprintf(fullpath, sizeof(fullpath), "/dev/shm/%s", ent->d_name);
-            struct stat st;
+            int pw = snprintf(fullpath, sizeof(fullpath), "%s/%s", dirs[di], ent->d_name);
             uint64_t fsz = 0;
-            if (stat(fullpath, &st) == 0)
+            struct stat st;
+            if (pw > 0 && (size_t)pw < sizeof(fullpath) &&
+                lstat(fullpath, &st) == 0 && S_ISREG(st.st_mode))
             {
                 fsz = (uint64_t)st.st_size;
             }
+            else
+            {
+                continue;
+            }
 
-            char entry[512];
+            char esc_sname[512];
+            char esc_fname[512];
+            json_escape_str(stream_name, esc_sname, sizeof(esc_sname));
+            json_escape_str(ent->d_name, esc_fname, sizeof(esc_fname));
+
+            char entry[1280];
             int elen = snprintf(
                 entry, sizeof(entry),
                 "%s{\"name\":\"%s\",\"type\":\"ImageStreamIO\",\"file\":\"%s\",\"size\":%llu}",
-                first ? "" : ",",
-                stream_name,
-                ent->d_name,
-                (unsigned long long)fsz);
+                first ? "" : ",", esc_sname, esc_fname, (unsigned long long)fsz);
+            if (elen <= 0 || (size_t)elen >= sizeof(entry))
+            {
+                continue;
+            }
             first = 0;
 
-            if (len + (size_t)elen + 16 < cap)
+            if (len + (size_t)elen + 16 >= cap)
             {
-                memcpy(json + len, entry, (size_t)elen);
-                len += (size_t)elen;
+                cap *= 2;
+                char *expanded = (char *)realloc(json, cap);
+                if (!expanded)
+                {
+                    break;
+                }
+                json = expanded;
             }
+            memcpy(json + len, entry, (size_t)elen);
+            len += (size_t)elen;
         }
-    }
-    closedir(d);
-
-    if (len + 4 < cap)
-    {
-        json[len++] = ']';
-        json[len++] = '}';
-        json[len] = '\0';
+        closedir(d);
     }
 
+    snprintf(json + len, cap - len, "]}");
     api_send_json(client_fd, 200, json);
     free(json);
 } // handle_api_shm_list

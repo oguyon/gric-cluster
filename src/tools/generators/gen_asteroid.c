@@ -520,6 +520,22 @@ static void render_view(
  *
  * Return: 0 on success, or non-zero CFITSIO error code.
  */
+static void close_fits_safe(
+    fitsfile *fp,
+    int      *io_status)
+{
+    if (fp == NULL)
+    {
+        return;
+    }
+    int close_status = 0;
+    fits_close_file(fp, &close_status);
+    if (io_status != NULL && *io_status == 0 && close_status != 0)
+    {
+        *io_status = close_status;
+    }
+}
+
 static int create_fits_cube(
     fitsfile   **fptr,
     const char  *path,
@@ -543,12 +559,41 @@ static int create_fits_cube(
     if (status)
     {
         fprintf(stderr, "Error: cannot create image cube in %s (status %d)\n", path, status);
-        fits_close_file(*fptr, &status);
+        int close_status = 0;
+        fits_close_file(*fptr, &close_status);
         *fptr = NULL;
         return status;
     }
 
     return 0;
+}
+
+static void save_fits_cube(
+    const char  *path,
+    int          W,
+    int          H,
+    int          nframes,
+    const float *data,
+    int         *io_status)
+{
+    fitsfile *fp = NULL;
+    if (create_fits_cube(&fp, path, W, H, nframes) != 0 || fp == NULL)
+    {
+        if (io_status != NULL && *io_status == 0)
+        {
+            *io_status = 1;
+        }
+        return;
+    }
+    long fpixel[3] = { 1, 1, 1 };
+    long npix_tot = (long)W * (long)H * (long)nframes;
+    int  w_status = 0;
+    fits_write_pix(fp, TFLOAT, fpixel, npix_tot, (float *)data, &w_status);
+    if (io_status != NULL && *io_status == 0 && w_status != 0)
+    {
+        *io_status = w_status;
+    }
+    close_fits_safe(fp, io_status);
 }
 
 static int write_txt_cube(
@@ -696,9 +741,9 @@ int main(
         }
     } // for i
 
-    if (W <= 0 || H <= 0 || nframes <= 0)
+    if (W <= 0 || H <= 0 || nframes <= 0 || axis_a <= 0.0f || axis_b <= 0.0f || axis_c <= 0.0f)
     {
-        fprintf(stderr, "Error: invalid dimensions or frame count\n");
+        fprintf(stderr, "Error: invalid dimensions, axes, or frame count\n");
         return 1;
     }
 
@@ -801,78 +846,35 @@ int main(
     }
 
     /* Create and write FITS files in fast single-block operations */
-    fitsfile *fp_full_x = NULL, *fp_full_y = NULL, *fp_full_z = NULL;
-    fitsfile *fp_trn_x  = NULL, *fp_trn_y  = NULL, *fp_trn_z  = NULL;
-    fitsfile *fp_tst_x  = NULL, *fp_tst_y  = NULL, *fp_tst_z  = NULL;
-
     char path_buf[1024];
-    int status = 0;
+    int  status = 0;
 
-    /* Full sequence FITS */
     snprintf(path_buf, sizeof(path_buf), "%s/%s_viewX.fits", outdir, prefix);
-    create_fits_cube(&fp_full_x, path_buf, W, H, nframes);
+    save_fits_cube(path_buf, W, H, nframes, all_x, &status);
     snprintf(path_buf, sizeof(path_buf), "%s/%s_viewY.fits", outdir, prefix);
-    create_fits_cube(&fp_full_y, path_buf, W, H, nframes);
+    save_fits_cube(path_buf, W, H, nframes, all_y, &status);
     snprintf(path_buf, sizeof(path_buf), "%s/%s_viewZ.fits", outdir, prefix);
-    create_fits_cube(&fp_full_z, path_buf, W, H, nframes);
+    save_fits_cube(path_buf, W, H, nframes, all_z, &status);
 
-    long fpixel[3] = { 1, 1, 1 };
-    if (fp_full_x) fits_write_pix(fp_full_x, TFLOAT, fpixel, (long)total_pix, all_x, &status);
-    if (fp_full_y) fits_write_pix(fp_full_y, TFLOAT, fpixel, (long)total_pix, all_y, &status);
-    if (fp_full_z) fits_write_pix(fp_full_z, TFLOAT, fpixel, (long)total_pix, all_z, &status);
-
-    if (fp_full_x) fits_close_file(fp_full_x, &status);
-    if (fp_full_y) fits_close_file(fp_full_y, &status);
-    if (fp_full_z) fits_close_file(fp_full_z, &status);
-
-    if (do_split)
+    if (do_split && n_train > 0 && n_test > 0)
     {
-        long n_trn_pix = (long)n_train * (long)npix;
-        long n_tst_pix = (long)n_test * (long)npix;
         const float *tst_x = all_x + (size_t)n_train * npix;
         const float *tst_y = all_y + (size_t)n_train * npix;
         const float *tst_z = all_z + (size_t)n_train * npix;
 
-        /* Train split FITS */
         snprintf(path_buf, sizeof(path_buf), "%s/%s_train_X.fits", outdir, prefix);
-        create_fits_cube(&fp_trn_x, path_buf, W, H, n_train);
+        save_fits_cube(path_buf, W, H, n_train, all_x, &status);
         snprintf(path_buf, sizeof(path_buf), "%s/%s_train_Y.fits", outdir, prefix);
-        create_fits_cube(&fp_trn_y, path_buf, W, H, n_train);
+        save_fits_cube(path_buf, W, H, n_train, all_y, &status);
         snprintf(path_buf, sizeof(path_buf), "%s/%s_train_Z.fits", outdir, prefix);
-        create_fits_cube(&fp_trn_z, path_buf, W, H, n_train);
+        save_fits_cube(path_buf, W, H, n_train, all_z, &status);
 
-        if (fp_trn_x) fits_write_pix(fp_trn_x, TFLOAT, fpixel, n_trn_pix, all_x, &status);
-        if (fp_trn_y) fits_write_pix(fp_trn_y, TFLOAT, fpixel, n_trn_pix, all_y, &status);
-        if (fp_trn_z) fits_write_pix(fp_trn_z, TFLOAT, fpixel, n_trn_pix, all_z, &status);
-
-        if (fp_trn_x) fits_close_file(fp_trn_x, &status);
-        if (fp_trn_y) fits_close_file(fp_trn_y, &status);
-        if (fp_trn_z) fits_close_file(fp_trn_z, &status);
-
-        /* Test split FITS */
         snprintf(path_buf, sizeof(path_buf), "%s/%s_test_X.fits", outdir, prefix);
-        create_fits_cube(&fp_tst_x, path_buf, W, H, n_test);
+        save_fits_cube(path_buf, W, H, n_test, tst_x, &status);
         snprintf(path_buf, sizeof(path_buf), "%s/%s_test_Y.fits", outdir, prefix);
-        create_fits_cube(&fp_tst_y, path_buf, W, H, n_test);
+        save_fits_cube(path_buf, W, H, n_test, tst_y, &status);
         snprintf(path_buf, sizeof(path_buf), "%s/%s_test_Z.fits", outdir, prefix);
-        create_fits_cube(&fp_tst_z, path_buf, W, H, n_test);
-
-        if (fp_tst_x)
-        {
-            fits_write_pix(fp_tst_x, TFLOAT, fpixel, n_tst_pix, (float *)tst_x, &status);
-        }
-        if (fp_tst_y)
-        {
-            fits_write_pix(fp_tst_y, TFLOAT, fpixel, n_tst_pix, (float *)tst_y, &status);
-        }
-        if (fp_tst_z)
-        {
-            fits_write_pix(fp_tst_z, TFLOAT, fpixel, n_tst_pix, (float *)tst_z, &status);
-        }
-
-        if (fp_tst_x) fits_close_file(fp_tst_x, &status);
-        if (fp_tst_y) fits_close_file(fp_tst_y, &status);
-        if (fp_tst_z) fits_close_file(fp_tst_z, &status);
+        save_fits_cube(path_buf, W, H, n_test, tst_z, &status);
     }
 
     if (write_txt)

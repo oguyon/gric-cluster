@@ -3,6 +3,7 @@
  * @brief Utility to encode ASCII tables and coordinates into self-describing GRIC binary format.
  */
 
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,8 @@
 #include <ctype.h>
 #include <stdint.h>
 #include "gric_bin_io.h"
+
+#define STREAM_CHUNK_ELEMS 65536U
 
 typedef struct
 {
@@ -168,23 +171,31 @@ static int parse_cli_args(
 
     if (cfg->input_path != NULL && cfg->output_path == NULL)
     {
-        snprintf(cfg->auto_output_path, sizeof(cfg->auto_output_path), "%s", cfg->input_path);
-        char *dot = strrchr(cfg->auto_output_path, '.');
-        if (dot != NULL)
+        const char *last_slash = strrchr(cfg->input_path, '/');
+        const char *dot = strrchr(cfg->input_path, '.');
+        if (dot != NULL && (last_slash == NULL || dot > last_slash + 1))
         {
-            strcpy(dot, ".bin");
+            int stem_len = (int)(dot - cfg->input_path);
+            snprintf(cfg->auto_output_path, sizeof(cfg->auto_output_path),
+                     "%.*s.bin", stem_len, cfg->input_path);
         }
         else
         {
-            strncat(cfg->auto_output_path, ".bin",
-                    sizeof(cfg->auto_output_path) - strlen(cfg->auto_output_path) - 1);
+            snprintf(cfg->auto_output_path, sizeof(cfg->auto_output_path),
+                     "%s.bin", cfg->input_path);
         }
         cfg->output_path = cfg->auto_output_path;
     }
-    else if (cfg->output_path != NULL && strrchr(cfg->output_path, '.') == NULL)
+    else if (cfg->output_path != NULL)
     {
-        snprintf(cfg->auto_output_path, sizeof(cfg->auto_output_path), "%s.bin", cfg->output_path);
-        cfg->output_path = cfg->auto_output_path;
+        const char *last_slash = strrchr(cfg->output_path, '/');
+        const char *dot = strrchr(cfg->output_path, '.');
+        if (dot == NULL || (last_slash != NULL && dot <= last_slash + 1))
+        {
+            snprintf(cfg->auto_output_path, sizeof(cfg->auto_output_path),
+                     "%s.bin", cfg->output_path);
+            cfg->output_path = cfg->auto_output_path;
+        }
     }
 
     if (cfg->input_path == NULL || cfg->output_path == NULL)
@@ -196,32 +207,106 @@ static int parse_cli_args(
 }
 
 /**
- * parse_line_tokens() - Parse numeric tokens from line and append to raw_data buffer.
- * @p:            Start of numeric text on line.
- * @tokens_line:  Number of tokens to parse.
- * @has_index:    Whether to skip first token.
- * @raw_data_ptr: Pointer to allocated double array.
- * @num_elem_ptr: Pointer to element count.
- * @cap_elem_ptr: Pointer to buffer capacity.
+ * infer_file_type() - Deduce semantic file type from type argument or filename.
+ * @cfg:   Configuration options.
+ * @ncols: Detected column count.
  *
- * Return: 0 on success, -1 on allocation failure.
+ * Return: Inferred gric_bin_file_type_t enum value.
  */
-static int parse_line_tokens(
-    char    *p,
-    size_t   tokens_line,
-    int      has_index,
-    double **raw_data_ptr,
-    size_t  *num_elem_ptr,
-    size_t  *cap_elem_ptr)
+static gric_bin_file_type_t infer_file_type(
+    const Ascii2BinConfig *cfg,
+    size_t                 ncols)
+{
+    gric_bin_file_type_t ftype = gric_bin_file_type_from_str(cfg->type_str);
+    if (ftype != GRIC_BIN_TYPE_GENERIC)
+    {
+        return ftype;
+    }
+    if (strstr(cfg->input_path, "dcc") != NULL)
+    {
+        return GRIC_BIN_TYPE_DCC;
+    }
+    if (strstr(cfg->input_path, "anchor") != NULL || strstr(cfg->input_path, "centroid") != NULL)
+    {
+        return GRIC_BIN_TYPE_ANCHORS;
+    }
+    if (strstr(cfg->input_path, "membership") != NULL || strstr(cfg->input_path, "assign") != NULL)
+    {
+        return GRIC_BIN_TYPE_MEMBERSHIP;
+    }
+    if (strstr(cfg->input_path, "count") != NULL)
+    {
+        return GRIC_BIN_TYPE_COUNTS;
+    }
+    if (ncols >= 2)
+    {
+        return GRIC_BIN_TYPE_COORDINATES;
+    }
+    return GRIC_BIN_TYPE_GENERIC;
+}
+
+/**
+ * store_typed_elem() - Store one parsed double into a typed chunk buffer at @idx.
+ */
+static inline void store_typed_elem(
+    void                 *chunk_buf,
+    gric_bin_data_type_t  dtype,
+    size_t                idx,
+    double                val)
+{
+    if (dtype == GRIC_BIN_DTYPE_FLOAT32)
+    {
+        ((float *)chunk_buf)[idx] = (float)val;
+    }
+    else if (dtype == GRIC_BIN_DTYPE_FLOAT64)
+    {
+        ((double *)chunk_buf)[idx] = val;
+    }
+    else if (dtype == GRIC_BIN_DTYPE_UINT32)
+    {
+        ((uint32_t *)chunk_buf)[idx] = (uint32_t)val;
+    }
+    else if (dtype == GRIC_BIN_DTYPE_INT32)
+    {
+        ((int32_t *)chunk_buf)[idx] = (int32_t)val;
+    }
+    else if (dtype == GRIC_BIN_DTYPE_UINT16)
+    {
+        ((uint16_t *)chunk_buf)[idx] = (uint16_t)val;
+    }
+    else if (dtype == GRIC_BIN_DTYPE_INT16)
+    {
+        ((int16_t *)chunk_buf)[idx] = (int16_t)val;
+    }
+}
+
+/**
+ * stream_row_tokens() - Parse one data line directly into @chunk_buf, flushing when full.
+ */
+static int stream_row_tokens(
+    const char           *p,
+    size_t                ncols,
+    int                   has_index,
+    gric_bin_data_type_t  dtype,
+    size_t                elem_sz,
+    void                 *chunk_buf,
+    size_t               *chunk_used,
+    size_t               *num_elements,
+    FILE                 *out_fp)
 {
     char *endptr = NULL;
     if (has_index)
     {
-        strtod(p, &endptr);
+        (void)strtod(p, &endptr);
+        if (endptr == p)
+        {
+            return 0;
+        }
         p = endptr;
     }
 
-    for (size_t cc = 0; cc < tokens_line; cc++)
+    size_t parsed = 0;
+    for (size_t cc = 0; cc < ncols; cc++)
     {
         double val = strtod(p, &endptr);
         if (p == endptr)
@@ -229,60 +314,106 @@ static int parse_line_tokens(
             break;
         }
         p = endptr;
+        store_typed_elem(chunk_buf, dtype, *chunk_used, val);
+        (*chunk_used)++;
+        (*num_elements)++;
+        parsed++;
 
-        if (*num_elem_ptr >= *cap_elem_ptr)
+        if (*chunk_used == STREAM_CHUNK_ELEMS)
         {
-            *cap_elem_ptr *= 2;
-            double *new_data = (double *)realloc(*raw_data_ptr, *cap_elem_ptr * sizeof(double));
-            if (new_data == NULL)
+            if (fwrite(chunk_buf, elem_sz, STREAM_CHUNK_ELEMS, out_fp) != STREAM_CHUNK_ELEMS)
             {
                 return -1;
             }
-            *raw_data_ptr = new_data;
+            *chunk_used = 0;
         }
-
-        (*raw_data_ptr)[(*num_elem_ptr)++] = val;
     }
-    return 0;
+    return (parsed > 0) ? 1 : 0;
 }
 
 /**
- * parse_ascii_table() - Ingest numbers from an ASCII file into a contiguous double array.
- * @cfg:          Converter configuration.
- * @out_data:     Pointer to store allocated double array.
- * @out_nrows:    Pointer to store row count.
- * @out_ncols:    Pointer to store column count.
- * @out_nelem:    Pointer to store total element count.
- *
- * Return: 0 on success, -1 on failure.
+ * populate_bin_header() - Fill GRIC binary header metadata for @nrows x @ncols payload.
  */
-static int parse_ascii_table(
-    Ascii2BinConfig  *cfg,
-    double          **out_data,
-    size_t           *out_nrows,
-    size_t           *out_ncols,
-    size_t           *out_nelem)
+static void populate_bin_header(
+    gric_bin_header_t    *hdr,
+    const Ascii2BinConfig *cfg,
+    gric_bin_file_type_t  ftype,
+    size_t                nrows,
+    size_t                ncols,
+    size_t                num_elements,
+    size_t                elem_sz)
 {
+    memset(hdr, 0, sizeof(*hdr));
+    memcpy(hdr->magic, GRIC_BIN_MAGIC, 4);
+    hdr->version = GRIC_BIN_VERSION;
+    hdr->endian = GRIC_BIN_ENDIAN_LITTLE;
+    size_t comment_len = (cfg->comment_str != NULL) ? strlen(cfg->comment_str) : 0;
+    hdr->header_bytes = (uint16_t)(GRIC_BIN_HEADER_DEFAULT_SIZE + comment_len);
+    hdr->file_type = (uint8_t)ftype;
+    hdr->data_type = (uint8_t)cfg->dtype;
+    hdr->flags = GRIC_BIN_FLAG_ROW_MAJOR;
+    hdr->num_elements = num_elements;
+    hdr->data_bytes = num_elements * elem_sz;
+    hdr->ndim = (ncols == 1) ? 1 : 2;
+    hdr->dims[0] = nrows;
+    if (ncols > 1)
+    {
+        hdr->dims[1] = ncols;
+    }
+}
+
+/**
+ * convert_ascii_to_bin() - Single-pass streaming converter from ASCII table to GRIC .bin.
+ * @cfg: Converter options.
+ *
+ * Return: 0 on success, non-zero on error.
+ */
+static int convert_ascii_to_bin(
+    Ascii2BinConfig *cfg)
+{
+    size_t elem_sz = gric_bin_data_type_size(cfg->dtype);
+    if (elem_sz == 0)
+    {
+        fprintf(stderr, "Error: Unsupported output data type\n");
+        return 1;
+    }
+
     FILE *in_fp = fopen(cfg->input_path, "r");
     if (in_fp == NULL)
     {
         fprintf(stderr, "Error: Cannot open input file '%s'\n", cfg->input_path);
-        return -1;
+        return 1;
     }
 
-    char line_buf[65536];
+    char  *in_iobuf = (char *)malloc(1024 * 1024);
+    if (in_iobuf != NULL)
+    {
+        setvbuf(in_fp, in_iobuf, _IOFBF, 1024 * 1024);
+    }
+
+    char  *line = NULL;
+    size_t line_cap = 0;
     size_t ncols = (cfg->explicit_dim > 0) ? (size_t)cfg->explicit_dim : 0;
-    size_t nrows = 0, num_elements = 0, cap_elements = 1024;
-    double *raw_data = (double *)malloc(cap_elements * sizeof(double));
-    if (raw_data == NULL)
+    size_t nrows = 0;
+    size_t num_elements = 0;
+    size_t chunk_used = 0;
+    FILE  *out_fp = NULL;
+    void  *chunk_buf = malloc(STREAM_CHUNK_ELEMS * elem_sz);
+    int    rc = 0;
+
+    if (chunk_buf == NULL)
     {
         fclose(in_fp);
-        return -1;
+        free(in_iobuf);
+        return 1;
     }
 
-    while (fgets(line_buf, sizeof(line_buf), in_fp) != NULL)
+    gric_bin_header_t hdr;
+    gric_bin_file_type_t ftype = GRIC_BIN_TYPE_GENERIC;
+
+    while (getline(&line, &line_cap, in_fp) != -1)
     {
-        char *p = line_buf;
+        char *p = line;
         while (*p != '\0' && isspace((unsigned char)*p))
         {
             p++;
@@ -307,240 +438,80 @@ static int parse_ascii_table(
             cfg->has_index = 0;
         }
 
-        size_t total = count_tokens_in_line(p);
-        if (total == 0 || (cfg->has_index && total <= 1))
+        if (out_fp == NULL)
         {
-            continue;
-        }
-        size_t tokens_line = cfg->has_index ? (total - 1) : total;
-        if (ncols == 0)
-        {
-            ncols = tokens_line;
+            size_t total = count_tokens_in_line(p);
+            if (total == 0 || (cfg->has_index && total <= 1))
+            {
+                continue;
+            }
+            if (ncols == 0)
+            {
+                ncols = cfg->has_index ? (total - 1) : total;
+            }
+            ftype = infer_file_type(cfg, ncols);
+            populate_bin_header(&hdr, cfg, ftype, 0, ncols, 0, elem_sz);
+            out_fp = fopen(cfg->output_path, "wb");
+            if (out_fp == NULL || gric_bin_write_header(out_fp, &hdr, cfg->comment_str) != 0)
+            {
+                fprintf(stderr, "Error: Cannot create output file '%s'\n", cfg->output_path);
+                rc = 1;
+                break;
+            }
         }
 
-        if (parse_line_tokens(p, tokens_line, cfg->has_index, &raw_data,
-                              &num_elements, &cap_elements) != 0)
+        int step = stream_row_tokens(p, ncols, cfg->has_index, cfg->dtype, elem_sz,
+                                     chunk_buf, &chunk_used, &num_elements, out_fp);
+        if (step < 0)
         {
-            free(raw_data);
-            fclose(in_fp);
-            return -1;
+            rc = 1;
+            break;
         }
-        nrows++;
+        if (step > 0)
+        {
+            nrows++;
+        }
     }
+
+    free(line);
     fclose(in_fp);
+    free(in_iobuf);
 
-    if (num_elements == 0 || nrows == 0)
-    {
-        free(raw_data);
-        return -1;
-    }
-    if (ncols == 0 || num_elements % nrows != 0)
-    {
-        ncols = num_elements / nrows;
-    }
-
-    *out_data = raw_data;
-    *out_nrows = nrows;
-    *out_ncols = ncols;
-    *out_nelem = num_elements;
-    return 0;
-}
-
-/**
- * infer_file_type() - Deduce semantic file type from type argument or filename.
- * @cfg:   Configuration options.
- * @ncols: Detected column count.
- *
- * Return: Inferred gric_bin_file_type_t enum value.
- */
-static gric_bin_file_type_t infer_file_type(
-    const Ascii2BinConfig *cfg,
-    size_t                 ncols)
-{
-    gric_bin_file_type_t ftype = gric_bin_file_type_from_str(cfg->type_str);
-    if (ftype != GRIC_BIN_TYPE_GENERIC)
-    {
-        return ftype;
-    }
-
-    if (strstr(cfg->input_path, "dcc") != NULL)
-    {
-        return GRIC_BIN_TYPE_DCC;
-    }
-    if (strstr(cfg->input_path, "anchor") != NULL ||
-        strstr(cfg->input_path, "centroid") != NULL)
-    {
-        return GRIC_BIN_TYPE_ANCHORS;
-    }
-    if (strstr(cfg->input_path, "membership") != NULL ||
-        strstr(cfg->input_path, "assign") != NULL)
-    {
-        return GRIC_BIN_TYPE_MEMBERSHIP;
-    }
-    if (strstr(cfg->input_path, "count") != NULL)
-    {
-        return GRIC_BIN_TYPE_COUNTS;
-    }
-    if (ncols >= 2)
-    {
-        return GRIC_BIN_TYPE_COORDINATES;
-    }
-    return GRIC_BIN_TYPE_GENERIC;
-}
-
-/**
- * write_binary_payload() - Convert double values to target dtype and write to disk.
- * @out_fp:       Open destination file handle.
- * @dtype:        Target data type.
- * @raw_data:     Input double array.
- * @num_elements: Total number of values to write.
- *
- * Return: 0 on success, -1 on write failure.
- */
-static int write_binary_payload(
-    FILE                 *out_fp,
-    gric_bin_data_type_t  dtype,
-    const double         *raw_data,
-    size_t                num_elements)
-{
-    if (dtype == GRIC_BIN_DTYPE_FLOAT64)
-    {
-        return (fwrite(raw_data, sizeof(double), num_elements, out_fp) == num_elements)
-               ? 0 : -1;
-    }
-
-    void *buf = malloc(num_elements * gric_bin_data_type_size(dtype));
-    if (buf == NULL)
-    {
-        return -1;
-    }
-
-    switch (dtype)
-    {
-        case GRIC_BIN_DTYPE_FLOAT32:
-        {
-            float *b = (float *)buf;
-            for (size_t ii = 0; ii < num_elements; ii++)
-            {
-                b[ii] = (float)raw_data[ii];
-            }
-            break;
-        }
-        case GRIC_BIN_DTYPE_UINT32:
-        {
-            uint32_t *b = (uint32_t *)buf;
-            for (size_t ii = 0; ii < num_elements; ii++)
-            {
-                b[ii] = (uint32_t)raw_data[ii];
-            }
-            break;
-        }
-        case GRIC_BIN_DTYPE_INT32:
-        {
-            int32_t *b = (int32_t *)buf;
-            for (size_t ii = 0; ii < num_elements; ii++)
-            {
-                b[ii] = (int32_t)raw_data[ii];
-            }
-            break;
-        }
-        case GRIC_BIN_DTYPE_UINT16:
-        {
-            uint16_t *b = (uint16_t *)buf;
-            for (size_t ii = 0; ii < num_elements; ii++)
-            {
-                b[ii] = (uint16_t)raw_data[ii];
-            }
-            break;
-        }
-        case GRIC_BIN_DTYPE_INT16:
-        {
-            int16_t *b = (int16_t *)buf;
-            for (size_t ii = 0; ii < num_elements; ii++)
-            {
-                b[ii] = (int16_t)raw_data[ii];
-            }
-            break;
-        }
-        default:
-            free(buf);
-            return -1;
-    }
-
-    size_t written = fwrite(buf, gric_bin_data_type_size(dtype), num_elements, out_fp);
-    free(buf);
-    return (written == num_elements) ? 0 : -1;
-}
-
-/**
- * convert_ascii_to_bin() - Orchestrate reading ASCII table and writing self-describing binary.
- * @cfg: Converter options.
- *
- * Return: 0 on success, non-zero on error.
- */
-static int convert_ascii_to_bin(
-    Ascii2BinConfig *cfg)
-{
-    double *raw_data = NULL;
-    size_t nrows = 0, ncols = 0, num_elements = 0;
-    if (parse_ascii_table(cfg, &raw_data, &nrows, &ncols, &num_elements) != 0)
+    if (rc == 0 && (out_fp == NULL || num_elements == 0 || nrows == 0))
     {
         fprintf(stderr, "Error: Failed to parse input file '%s'\n", cfg->input_path);
-        return 1;
+        rc = 1;
     }
-
-    gric_bin_file_type_t ftype = infer_file_type(cfg, ncols);
-    gric_bin_header_t hdr;
-    memset(&hdr, 0, sizeof(hdr));
-    memcpy(hdr.magic, GRIC_BIN_MAGIC, 4);
-    hdr.version = GRIC_BIN_VERSION;
-    hdr.endian = GRIC_BIN_ENDIAN_LITTLE;
-    size_t comment_len = (cfg->comment_str != NULL) ? strlen(cfg->comment_str) : 0;
-    hdr.header_bytes = (uint16_t)(GRIC_BIN_HEADER_DEFAULT_SIZE + comment_len);
-    hdr.file_type = (uint8_t)ftype;
-    hdr.data_type = (uint8_t)cfg->dtype;
-    hdr.flags = GRIC_BIN_FLAG_ROW_MAJOR;
-    hdr.num_elements = num_elements;
-    hdr.data_bytes = num_elements * gric_bin_data_type_size(cfg->dtype);
-
-    if (ncols == 1)
+    if (rc == 0 && chunk_used > 0 &&
+        fwrite(chunk_buf, elem_sz, chunk_used, out_fp) != chunk_used)
     {
-        hdr.ndim = 1;
-        hdr.dims[0] = nrows;
+        rc = 1;
     }
-    else
+    free(chunk_buf);
+
+    if (rc == 0)
     {
-        hdr.ndim = 2;
-        hdr.dims[0] = nrows;
-        hdr.dims[1] = ncols;
+        if (num_elements % nrows == 0)
+        {
+            ncols = num_elements / nrows;
+        }
+        populate_bin_header(&hdr, cfg, ftype, nrows, ncols, num_elements, elem_sz);
+        if (fflush(out_fp) != 0 || fseek(out_fp, 0, SEEK_SET) != 0 ||
+            gric_bin_write_header(out_fp, &hdr, cfg->comment_str) != 0)
+        {
+            rc = 1;
+        }
     }
-
-    FILE *out_fp = fopen(cfg->output_path, "wb");
-    if (out_fp == NULL)
+    if (out_fp != NULL && fclose(out_fp) != 0)
     {
-        free(raw_data);
-        fprintf(stderr, "Error: Cannot create output file '%s'\n", cfg->output_path);
-        return 1;
+        rc = 1;
     }
-
-    if (gric_bin_write_header(out_fp, &hdr, cfg->comment_str) != 0 ||
-        write_binary_payload(out_fp, cfg->dtype, raw_data, num_elements) != 0)
-    {
-        free(raw_data);
-        fclose(out_fp);
-        fprintf(stderr, "Error: Failed to write binary data to '%s'\n", cfg->output_path);
-        return 1;
-    }
-
-    free(raw_data);
-    fclose(out_fp);
-
-    if (cfg->verbose)
+    if (rc == 0 && cfg->verbose)
     {
         printf("Successfully encoded '%s' -> '%s'\n", cfg->input_path, cfg->output_path);
         gric_bin_print_header_info(stdout, &hdr, cfg->comment_str);
     }
-    return 0;
+    return rc;
 }
 
 int main(

@@ -7,6 +7,8 @@
 #include "http_server.h"
 #include "api_handlers.h"
 #include "cli_colors.h"
+#include "server_http_utils.h"
+#include "server_job_mgmt.h"
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -19,6 +21,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
@@ -58,7 +61,6 @@ void server_config_init(
         snprintf(config->workdir, sizeof(config->workdir), ".");
     }
 
-    /* Auto-detect docs directory */
     const char *doc_candidates[] = {
         "docs",
         "../docs",
@@ -87,13 +89,13 @@ void server_config_init(
     {
         snprintf(config->docs_dir, sizeof(config->docs_dir), "docs");
     }
-}
+} // server_config_init
 
 void server_stop(
     void)
 {
     s_server_running = 0;
-}
+} // server_stop
 
 void server_record_heartbeat(
     void)
@@ -105,7 +107,7 @@ void server_record_heartbeat(
     {
         s_active_client_sessions = 1;
     }
-}
+} // server_record_heartbeat
 
 void server_client_leave(
     void)
@@ -118,7 +120,7 @@ void server_client_leave(
     {
         s_disconnect_time = time(NULL);
     }
-}
+} // server_client_leave
 
 static const char *get_mime_type(
     const char *path)
@@ -128,7 +130,6 @@ static const char *get_mime_type(
     {
         return "application/octet-stream";
     }
-
     if (strcasecmp(dot, ".html") == 0 || strcasecmp(dot, ".htm") == 0)
     {
         return "text/html; charset=utf-8";
@@ -162,73 +163,67 @@ static const char *get_mime_type(
     {
         return "text/plain; charset=utf-8";
     }
-
     return "application/octet-stream";
-}
+} // get_mime_type
 
 static void serve_static_file(
     int                 client_fd,
     const ServerConfig *config,
     const char         *req_path)
 {
-    const char *clean_path = req_path;
+    char decoded_path[2048];
+    url_decode(req_path, decoded_path, sizeof(decoded_path));
+    const char *clean_path = decoded_path;
     if (strcmp(clean_path, "/") == 0 || clean_path[0] == '\0')
     {
         clean_path = "/visual_simulator.html";
     }
-
-    /* Prevent parent directory traversal */
     if (strstr(clean_path, "..") != NULL)
     {
-        const char *resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\n\r\nForbidden";
-        ssize_t nw = write(client_fd, resp, strlen(resp));
-        (void)nw;
+        api_send_response(client_fd, 403, "text/plain", "Forbidden", 9);
         return;
     }
-
-    /* Strip leading slash for path joining */
-    if (clean_path[0] == '/')
+    while (clean_path[0] == '/')
     {
         clean_path++;
     }
 
-    char full_path[PATH_MAX + 512];
-    int pw = snprintf(full_path, sizeof(full_path), "%s/%s", config->docs_dir, clean_path);
-    if (pw <= 0 || (size_t)pw >= sizeof(full_path))
+    char full_path[PATH_MAX];
+    if (!is_safe_subpath(config->docs_dir, clean_path, full_path, sizeof(full_path)))
     {
-        const char *resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\n\r\nBad Request";
-        ssize_t nw = write(client_fd, resp, strlen(resp));
-        (void)nw;
+        api_send_response(client_fd, 404, "text/plain", "Not Found", 9);
         return;
     }
 
     struct stat st;
-    if (stat(full_path, &st) != 0 || S_ISDIR(st.st_mode))
+    if (stat(full_path, &st) != 0 || !S_ISREG(st.st_mode))
     {
-        const char *resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found";
-        ssize_t nw = write(client_fd, resp, strlen(resp));
-        (void)nw;
+        api_send_response(client_fd, 404, "text/plain", "Not Found", 9);
         return;
     }
 
     FILE *f = fopen(full_path, "rb");
     if (!f)
     {
-        const char *resp =
-            "HTTP/1.1 500 Internal Error\r\nContent-Length: 14\r\n\r\nInternal Error";
-        ssize_t nw = write(client_fd, resp, strlen(resp));
-        (void)nw;
+        api_send_response(client_fd, 500, "text/plain", "Internal Error", 14);
         return;
     }
 
-    const char *mime = get_mime_type(full_path);
+    const char *cors = server_get_cors_origin();
+    char cors_line[200] = "";
+    if (cors[0] != '\0')
+    {
+        snprintf(cors_line, sizeof(cors_line),
+                 "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n", cors);
+    }
+
     char header[1024];
     int hlen = snprintf(
         header, sizeof(header),
         "HTTP/1.1 200 OK\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %zu\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
+        "%s"
         "Cache-Control: no-cache, no-store, must-revalidate\r\n"
         "Pragma: no-cache\r\n"
         "Expires: 0\r\n"
@@ -236,118 +231,236 @@ static void serve_static_file(
         "Cross-Origin-Embedder-Policy: require-corp\r\n"
         "Connection: close\r\n"
         "\r\n",
-        mime, (size_t)st.st_size);
+        get_mime_type(full_path), (size_t)st.st_size, cors_line);
 
-    if (hlen > 0)
+    if (hlen > 0 && (size_t)hlen < sizeof(header) &&
+        write_all(client_fd, header, (size_t)hlen) == 0)
     {
-        ssize_t nw = write(client_fd, header, (size_t)hlen);
-        (void)nw;
-    }
-
-    char buf[65536];
-    size_t nread = 0;
-    while ((nread = fread(buf, 1, sizeof(buf), f)) > 0)
-    {
-        ssize_t nw = write(client_fd, buf, nread);
-        (void)nw;
+        char buf[65536];
+        size_t nread = 0;
+        while ((nread = fread(buf, 1, sizeof(buf), f)) > 0)
+        {
+            if (write_all(client_fd, buf, nread) != 0)
+            {
+                break;
+            }
+        }
     }
     fclose(f);
-}
+} // serve_static_file
+
+static void extract_header_value(
+    const char *headers_start,
+    const char *headers_end,
+    const char *header_name,
+    char       *out_val,
+    size_t      out_size)
+{
+    out_val[0] = '\0';
+    size_t name_len = strlen(header_name);
+    const char *cur = headers_start;
+
+    while (cur && cur < headers_end)
+    {
+        const char *line_end = strstr(cur, "\r\n");
+        if (!line_end || line_end > headers_end)
+        {
+            break;
+        }
+        if ((size_t)(line_end - cur) > name_len &&
+            strncasecmp(cur, header_name, name_len) == 0 && cur[name_len] == ':')
+        {
+            const char *v = cur + name_len + 1;
+            while (v < line_end && (*v == ' ' || *v == '\t'))
+            {
+                v++;
+            }
+            size_t vlen = (size_t)(line_end - v);
+            while (vlen > 0 && (v[vlen - 1] == ' ' || v[vlen - 1] == '\t'))
+            {
+                vlen--;
+            }
+            if (vlen >= out_size)
+            {
+                vlen = out_size - 1;
+            }
+            memcpy(out_val, v, vlen);
+            out_val[vlen] = '\0';
+            return;
+        }
+        cur = line_end + 2;
+    }
+} // extract_header_value
+
+static void configure_client_socket(
+    int client_fd)
+{
+    struct timeval tv;
+    tv.tv_sec = 15;
+    tv.tv_usec = 0;
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+} // configure_client_socket
+
+static char *read_full_http_request(
+    int     client_fd,
+    size_t *out_hdr_len,
+    size_t *out_body_len,
+    int    *out_err_status)
+{
+    *out_hdr_len = 0;
+    *out_body_len = 0;
+    *out_err_status = 0;
+
+    size_t cap = 65536;
+    char *buf = (char *)malloc(cap);
+    if (!buf)
+    {
+        *out_err_status = 500;
+        return NULL;
+    }
+
+    size_t total = 0;
+    char *hdr_end = NULL;
+    while (!hdr_end)
+    {
+        if (total + 1 >= cap)
+        {
+            free(buf);
+            *out_err_status = 400;
+            return NULL;
+        }
+        ssize_t r = recv(client_fd, buf + total, cap - 1 - total, 0);
+        if (r < 0 && errno == EINTR)
+        {
+            continue;
+        }
+        if (r <= 0)
+        {
+            free(buf);
+            if (total > 0)
+            {
+                *out_err_status = 400;
+            }
+            return NULL;
+        }
+        total += (size_t)r;
+        buf[total] = '\0';
+        hdr_end = strstr(buf, "\r\n\r\n");
+    }
+
+    size_t hdr_len = (size_t)(hdr_end - buf) + 4;
+    char cl_str[64];
+    extract_header_value(buf, hdr_end, "Content-Length", cl_str, sizeof(cl_str));
+
+    size_t content_len = 0;
+    if (cl_str[0] != '\0')
+    {
+        char *endptr = NULL;
+        if (!isdigit((unsigned char)cl_str[0]))
+        {
+            free(buf);
+            *out_err_status = 400;
+            return NULL;
+        }
+        unsigned long long parsed = strtoull(cl_str, &endptr, 10);
+        if (!endptr || *endptr != '\0')
+        {
+            free(buf);
+            *out_err_status = 400;
+            return NULL;
+        }
+        if (parsed > 256ULL * 1024ULL * 1024ULL)
+        {
+            free(buf);
+            *out_err_status = 413;
+            return NULL;
+        }
+        content_len = (size_t)parsed;
+    }
+
+    size_t expected = hdr_len + content_len;
+    if (expected + 1 > cap)
+    {
+        char *expanded = (char *)realloc(buf, expected + 1);
+        if (!expanded)
+        {
+            free(buf);
+            *out_err_status = 500;
+            return NULL;
+        }
+        buf = expanded;
+    }
+
+    while (total < expected)
+    {
+        ssize_t r = recv(client_fd, buf + total, expected - total, 0);
+        if (r < 0 && errno == EINTR)
+        {
+            continue;
+        }
+        if (r <= 0)
+        {
+            free(buf);
+            *out_err_status = 400;
+            return NULL;
+        }
+        total += (size_t)r;
+    }
+    buf[total] = '\0';
+    *out_hdr_len = hdr_len;
+    *out_body_len = content_len;
+    return buf;
+} // read_full_http_request
 
 static void handle_client_connection(
     int                 client_fd,
     const ServerConfig *config)
 {
-    size_t cap = 65536;
-    char *req_buf = (char *)malloc(cap);
+    server_set_cors_origin(NULL);
+    configure_client_socket(client_fd);
+
+    size_t hdr_len = 0;
+    size_t body_len = 0;
+    int err_status = 0;
+    char *req_buf = read_full_http_request(client_fd, &hdr_len, &body_len, &err_status);
     if (!req_buf)
     {
+        if (err_status > 0)
+        {
+            api_send_json(client_fd, err_status, "{\"error\":\"Malformed or truncated request\"}");
+        }
         close(client_fd);
         return;
     }
-
-    ssize_t nread = recv(client_fd, req_buf, cap - 1, 0);
-    if (nread <= 0)
-    {
-        free(req_buf);
-        close(client_fd);
-        return;
-    }
-    req_buf[nread] = '\0';
     s_last_heartbeat_time = time(NULL);
 
-    /* Find header boundary \r\n\r\n */
-    char *hdr_end = strstr(req_buf, "\r\n\r\n");
-    size_t hdr_len = 0;
-    size_t content_len = 0;
-
-    if (hdr_end)
-    {
-        hdr_len = (size_t)(hdr_end - req_buf) + 4;
-        const char *cl_hdr = strcasestr(req_buf, "Content-Length:");
-        if (cl_hdr && cl_hdr < hdr_end)
-        {
-            content_len = (size_t)strtoul(cl_hdr + 15, NULL, 10);
-        }
-    }
-
-    /* If Content-Length exceeds what was initially read, buffer the rest */
-    if (content_len > 0 && (size_t)nread < hdr_len + content_len)
-    {
-        size_t total_expected = hdr_len + content_len;
-        if (total_expected > (size_t)1024 * 1024 * 1024)
-        {
-            free(req_buf);
-            close(client_fd);
-            return;
-        }
-
-        char *expanded = (char *)realloc(req_buf, total_expected + 1);
-        if (!expanded)
-        {
-            free(req_buf);
-            close(client_fd);
-            return;
-        }
-        req_buf = expanded;
-
-        while ((size_t)nread < total_expected)
-        {
-            ssize_t r = recv(client_fd, req_buf + nread, total_expected - (size_t)nread, 0);
-            if (r <= 0)
-            {
-                break;
-            }
-            nread += r;
-        }
-        req_buf[nread] = '\0';
-    }
-
-    /* Parse request line: METHOD PATH HTTP/1.1 */
     char method[16] = {0};
     char uri[2048] = {0};
     char version[16] = {0};
-
-    char *line_end = strstr(req_buf, "\r\n");
-    if (!line_end)
-    {
-        line_end = strchr(req_buf, '\n');
-    }
-    if (!line_end)
-    {
-        free(req_buf);
-        close(client_fd);
-        return;
-    }
-
     if (sscanf(req_buf, "%15s %2047s %15s", method, uri, version) < 2)
     {
+        api_send_json(client_fd, 400, "{\"error\":\"Invalid HTTP request line\"}");
         free(req_buf);
         close(client_fd);
         return;
     }
 
-    /* Split URI into path and query */
+    const char *first_crlf = strstr(req_buf, "\r\n");
+    const char *hdr_end = req_buf + hdr_len - 2;
+    char origin[256] = "";
+    char referer[512] = "";
+    if (first_crlf && first_crlf + 2 <= hdr_end)
+    {
+        extract_header_value(first_crlf + 2, hdr_end, "Origin", origin, sizeof(origin));
+        extract_header_value(first_crlf + 2, hdr_end, "Referer", referer, sizeof(referer));
+    }
+    server_set_cors_origin(origin);
+
     char path[2048];
     char query[2048] = {0};
     char *qmark = strchr(uri, '?');
@@ -367,38 +480,74 @@ static void handle_client_connection(
         snprintf(path, sizeof(path), "%s", uri);
     }
 
-    /* Find body start */
-    char *body_start = strstr(req_buf, "\r\n\r\n");
-    size_t body_len = 0;
-    const char *body = NULL;
-    if (body_start)
+    if (strcmp(method, "POST") == 0 && strncmp(path, "/api/", 5) == 0)
     {
-        body_start += 4;
-        body = body_start;
-        body_len = (size_t)(nread - (body_start - req_buf));
-    }
-
-    /* Check if this is an API route */
-    if (strncmp(path, "/api/", 5) == 0 || strcmp(method, "OPTIONS") == 0)
-    {
-        if (handle_api_request(client_fd, config, method, path, query, body, body_len))
+        if ((origin[0] != '\0' && !is_localhost_origin(origin)) ||
+            (referer[0] != '\0' && !is_localhost_referer(referer)))
         {
+            api_send_json(client_fd, 403, "{\"error\":\"Forbidden cross-origin request\"}");
+            server_set_cors_origin(NULL);
             free(req_buf);
             close(client_fd);
             return;
         }
     }
 
-    /* Serve static file */
+    const char *body = req_buf + hdr_len;
+    if (strncmp(path, "/api/", 5) == 0 || strcmp(method, "OPTIONS") == 0)
+    {
+        if (handle_api_request(client_fd, config, method, path, query, body, body_len))
+        {
+            server_set_cors_origin(NULL);
+            free(req_buf);
+            close(client_fd);
+            return;
+        }
+    }
+
     serve_static_file(client_fd, config, path);
+    server_set_cors_origin(NULL);
     free(req_buf);
     close(client_fd);
-}
+} // handle_client_connection
+
+static void print_server_banner(
+    const ServerConfig *config)
+{
+    printf("%s⚡ GRIC Desktop Micro-Server started%s\n", ansi_bold_green, ansi_reset);
+    printf("  %sURL:%s          %shttp://%s:%d/visual_simulator.html%s\n",
+           ansi_color_cyan, ansi_reset, ansi_bold_cyan,
+           config->bind_ip, config->port, ansi_reset);
+    printf("  %sWorkspace:%s    %s%s%s\n",
+           ansi_color_cyan, ansi_reset, ansi_color_yellow, config->workdir, ansi_reset);
+    printf("  %sDocs Dir:%s     %s%s%s\n",
+           ansi_color_cyan, ansi_reset, ansi_color_grey, config->docs_dir, ansi_reset);
+    printf("  %sEngine Mode:%s  %sDual-Mode (WASM + Native C CLI)%s\n",
+           ansi_color_cyan, ansi_reset, ansi_color_magenta, ansi_reset);
+
+    if (config->watch_pid > 0)
+    {
+        printf("  %sWatch PID:%s    %s%d%s\n",
+               ansi_color_cyan, ansi_reset, ansi_color_yellow, (int)config->watch_pid, ansi_reset);
+    }
+    if (config->idle_timeout > 0)
+    {
+        printf("  %sIdle Timeout:%s %s%d s%s\n",
+               ansi_color_cyan, ansi_reset, ansi_color_yellow, config->idle_timeout, ansi_reset);
+    }
+    if (config->auto_shutdown)
+    {
+        printf("  %sAuto Shutdown:%s %sEnabled (on client disconnect)%s\n",
+               ansi_color_cyan, ansi_reset, ansi_color_green, ansi_reset);
+    }
+    printf("\n");
+} // print_server_banner
 
 int server_run(
     const ServerConfig *config)
 {
     cli_colors_init();
+    signal(SIGPIPE, SIG_IGN);
 
 #ifdef SOCK_CLOEXEC
     int server_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -434,7 +583,6 @@ int server_run(
         close(server_fd);
         return 1;
     }
-
     if (listen(server_fd, 64) < 0)
     {
         fprintf(stderr, "%sError: listen() failed: %s%s\n",
@@ -443,34 +591,7 @@ int server_run(
         return 1;
     }
 
-    printf("%s⚡ GRIC Desktop Micro-Server started%s\n", ansi_bold_green, ansi_reset);
-    printf("  %sURL:%s          %shttp://%s:%d/visual_simulator.html%s\n",
-           ansi_color_cyan, ansi_reset, ansi_bold_cyan,
-           config->bind_ip, config->port, ansi_reset);
-    printf("  %sWorkspace:%s    %s%s%s\n",
-           ansi_color_cyan, ansi_reset, ansi_color_yellow, config->workdir, ansi_reset);
-    printf("  %sDocs Dir:%s     %s%s%s\n",
-           ansi_color_cyan, ansi_reset, ansi_color_grey, config->docs_dir, ansi_reset);
-    printf("  %sEngine Mode:%s  %sDual-Mode (WASM + Native C CLI)%s\n",
-           ansi_color_cyan, ansi_reset, ansi_color_magenta, ansi_reset);
-
-    if (config->watch_pid > 0)
-    {
-        printf("  %sWatch PID:%s    %s%d%s\n",
-               ansi_color_cyan, ansi_reset, ansi_color_yellow, (int)config->watch_pid, ansi_reset);
-    }
-    if (config->idle_timeout > 0)
-    {
-        printf("  %sIdle Timeout:%s %s%d s%s\n",
-               ansi_color_cyan, ansi_reset, ansi_color_yellow, config->idle_timeout, ansi_reset);
-    }
-    if (config->auto_shutdown)
-    {
-        printf("  %sAuto Shutdown:%s %sEnabled (on client disconnect)%s\n",
-               ansi_color_cyan, ansi_reset, ansi_color_green, ansi_reset);
-    }
-    printf("\n");
-
+    print_server_banner(config);
     s_auto_shutdown_enabled = config->auto_shutdown;
     s_idle_timeout_seconds = config->idle_timeout;
 
@@ -480,43 +601,33 @@ int server_run(
 
     while (s_server_running)
     {
-        /* 1. Check parent / watched PID alive status */
-        if (config->watch_pid > 0)
+        server_reap_jobs();
+
+        if (config->watch_pid > 0 && kill(config->watch_pid, 0) == -1 && errno == ESRCH)
         {
-            if (kill(config->watch_pid, 0) == -1 && errno == ESRCH)
-            {
-                printf("\n%s[gric-server] Watched PID %d terminated. Exiting server.%s\n",
-                       ansi_color_yellow, (int)config->watch_pid, ansi_reset);
-                s_server_running = 0;
-                break;
-            }
+            printf("\n%s[gric-server] Watched PID %d terminated. Exiting server.%s\n",
+                   ansi_color_yellow, (int)config->watch_pid, ansi_reset);
+            s_server_running = 0;
+            break;
         }
 
-        /* 2. Check idle timeout (after first heartbeat or if auto-shutdown is set) */
-        if (s_idle_timeout_seconds > 0 && s_has_received_heartbeat)
+        if (s_idle_timeout_seconds > 0 && s_has_received_heartbeat &&
+            time(NULL) - s_last_heartbeat_time > s_idle_timeout_seconds)
         {
-            time_t now = time(NULL);
-            if (now - s_last_heartbeat_time > s_idle_timeout_seconds)
-            {
-                printf("\n%s[gric-server] Inactivity timeout (%d s without ping). Terminating.%s\n",
-                       ansi_color_yellow, s_idle_timeout_seconds, ansi_reset);
-                s_server_running = 0;
-                break;
-            }
+            printf("\n%s[gric-server] Inactivity timeout (%d s without ping). Terminating.%s\n",
+                   ansi_color_yellow, s_idle_timeout_seconds, ansi_reset);
+            s_server_running = 0;
+            break;
         }
 
-        /* 3. Check auto-shutdown on client disconnect (5s grace period for page reloads) */
         if (s_auto_shutdown_enabled && s_has_received_heartbeat &&
-            s_active_client_sessions <= 0 && s_disconnect_time > 0)
+            s_active_client_sessions <= 0 && s_disconnect_time > 0 &&
+            time(NULL) - s_disconnect_time >= 5)
         {
-            time_t now = time(NULL);
-            if (now - s_disconnect_time >= 5)
-            {
-                printf("\n%s[gric-server] Sessions disconnected. Terminating server.%s\n",
-                       ansi_color_yellow, ansi_reset);
-                s_server_running = 0;
-                break;
-            }
+            printf("\n%s[gric-server] Sessions disconnected. Terminating server.%s\n",
+                   ansi_color_yellow, ansi_reset);
+            s_server_running = 0;
+            break;
         }
 
         int ret = poll(&pfd, 1, 250);
@@ -533,8 +644,7 @@ int server_run(
             struct sockaddr_in caddr;
             socklen_t clen = sizeof(caddr);
 #if defined(__linux__) && defined(SOCK_CLOEXEC)
-            int client_fd = accept4(
-                server_fd, (struct sockaddr *)&caddr, &clen, SOCK_CLOEXEC);
+            int client_fd = accept4(server_fd, (struct sockaddr *)&caddr, &clen, SOCK_CLOEXEC);
 #else
             int client_fd = accept(server_fd, (struct sockaddr *)&caddr, &clen);
 #if defined(FD_CLOEXEC)
@@ -555,4 +665,4 @@ int server_run(
     api_handlers_cleanup();
     printf("\n%sGRIC Desktop Micro-Server stopped.%s\n", ansi_color_yellow, ansi_reset);
     return 0;
-}
+} // server_run

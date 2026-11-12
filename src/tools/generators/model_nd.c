@@ -140,10 +140,11 @@ static void print_help_raw(
 static void print_help(
     const char *progname)
 {
+    fflush(stdout);
     FILE *tmp = tmpfile();
-    if (tmp != NULL)
+    int   saved_stdout = (tmp != NULL) ? dup(STDOUT_FILENO) : -1;
+    if (tmp != NULL && saved_stdout >= 0)
     {
-        int saved_stdout = dup(STDOUT_FILENO);
         int tmp_fd = fileno(tmp);
         dup2(tmp_fd, STDOUT_FILENO);
 
@@ -157,18 +158,25 @@ static void print_help(
         long sz = ftell(tmp);
         fseek(tmp, 0, SEEK_SET);
 
-        char *buf = malloc((size_t)sz + 1);
-        if (buf != NULL)
+        if (sz > 0)
         {
-            size_t read_bytes = fread(buf, 1, (size_t)sz, tmp);
-            buf[read_bytes] = '\0';
-            cli_print_pager(buf);
-            free(buf);
+            char *buf = malloc((size_t)sz + 1);
+            if (buf != NULL)
+            {
+                size_t read_bytes = fread(buf, 1, (size_t)sz, tmp);
+                buf[read_bytes] = '\0';
+                cli_print_pager(buf);
+                free(buf);
+            }
         }
         fclose(tmp);
     }
     else
     {
+        if (tmp != NULL)
+        {
+            fclose(tmp);
+        }
         print_help_raw(progname);
     }
 }
@@ -197,9 +205,13 @@ static int load_distance_matrix(
     char line[1024];
     while (fgets(line, sizeof(line), fin))
     {
-        int i, j;
-        double d;
-        if (sscanf(line, "%d %d %lf", &i, &j, &d) == 3)
+        if (line[0] == '#')
+        {
+            continue;
+        }
+        int i = -1, j = -1;
+        double d = -1.0;
+        if (sscanf(line, "%d %d %lf", &i, &j, &d) == 3 && i >= 0 && j >= 0 && d >= 0.0)
         {
             if (i > max_id)
             {
@@ -226,14 +238,15 @@ static int load_distance_matrix(
         return -1;
     }
 
-    double *D = (double *)malloc((size_t)(num_clusters * num_clusters) * sizeof(double));
+    size_t  mat_elems = (size_t)num_clusters * (size_t)num_clusters;
+    double *D = (double *)malloc(mat_elems * sizeof(double));
     if (D == NULL)
     {
         fclose(fin);
         return -1;
     }
 
-    for (int i = 0; i < num_clusters * num_clusters; i++)
+    for (size_t i = 0; i < mat_elems; i++)
     {
         D[i] = -1.0;
     }
@@ -241,12 +254,17 @@ static int load_distance_matrix(
     rewind(fin);
     while (fgets(line, sizeof(line), fin))
     {
-        int i, j;
-        double d;
-        if (sscanf(line, "%d %d %lf", &i, &j, &d) == 3)
+        if (line[0] == '#')
         {
-            D[i * num_clusters + j] = d;
-            D[j * num_clusters + i] = d;
+            continue;
+        }
+        int i = -1, j = -1;
+        double d = -1.0;
+        if (sscanf(line, "%d %d %lf", &i, &j, &d) == 3 &&
+            i >= 0 && i < num_clusters && j >= 0 && j < num_clusters && d >= 0.0)
+        {
+            D[(size_t)i * (size_t)num_clusters + (size_t)j] = d;
+            D[(size_t)j * (size_t)num_clusters + (size_t)i] = d;
         }
     }
     fclose(fin);
@@ -267,7 +285,7 @@ static PointND *init_random_points(
     int num_clusters,
     int dimensions)
 {
-    PointND *P = (PointND *)malloc((size_t)num_clusters * sizeof(PointND));
+    PointND *P = (PointND *)calloc((size_t)num_clusters, sizeof(PointND));
     if (P == NULL)
     {
         return NULL;
@@ -278,12 +296,18 @@ static PointND *init_random_points(
     {
         P[i].dim = dimensions;
         P[i].coords = (double *)malloc((size_t)dimensions * sizeof(double));
-        if (P[i].coords != NULL)
+        if (P[i].coords == NULL)
         {
-            for (int k = 0; k < dimensions; k++)
+            for (int m = 0; m < i; m++)
             {
-                P[i].coords[k] = (rand_double() - 0.5) * 20.0;
+                free(P[m].coords);
             }
+            free(P);
+            return NULL;
+        }
+        for (int k = 0; k < dimensions; k++)
+        {
+            P[i].coords[k] = (rand_double() - 0.5) * 20.0;
         }
     }
 
@@ -322,7 +346,7 @@ static void free_points(
  * @num_clusters: Number of points.
  * @dimensions:   Dimensionality.
  * @initial_T:    Initial temperature.
- * @cooling_rate: Multiplicative cooling factor.
+ * @cooling_rate: Multiplicative cooling factor (or <= 0 to auto-scale across iterations).
  * @iterations:   Max iteration count.
  */
 static void run_simulated_annealing(
@@ -334,16 +358,34 @@ static void run_simulated_annealing(
     double        cooling_rate,
     int           iterations)
 {
+    if (iterations <= 0 || initial_T <= 0.0)
+    {
+        return;
+    }
+
+    size_t  C = (size_t)num_clusters;
+    double *dist_sq = (double *)calloc(C * C, sizeof(double));
+    double *new_d2_row = (double *)malloc(C * sizeof(double));
+    if (dist_sq == NULL || new_d2_row == NULL)
+    {
+        free(dist_sq);
+        free(new_d2_row);
+        return;
+    }
+
     double E = 0.0;
     int pair_count = 0;
     for (int i = 0; i < num_clusters; i++)
     {
         for (int j = i + 1; j < num_clusters; j++)
         {
-            double target = D[i * num_clusters + j];
+            double curr = dist_nd(P[i], P[j]);
+            double d2 = curr * curr;
+            dist_sq[(size_t)i * C + (size_t)j] = d2;
+            dist_sq[(size_t)j * C + (size_t)i] = d2;
+            double target = D[(size_t)i * C + (size_t)j];
             if (target >= 0.0)
             {
-                double curr = dist_nd(P[i], P[j]);
                 E += (curr - target) * (curr - target);
                 pair_count++;
             }
@@ -353,42 +395,55 @@ static void run_simulated_annealing(
     if (pair_count == 0)
     {
         fprintf(stderr, "No pairs to optimize\n");
+        free(dist_sq);
+        free(new_d2_row);
         return;
     }
 
     printf("Initial Energy: %.6f\n", E);
 
-    PointND new_p;
-    new_p.dim = dimensions;
-    new_p.coords = (double *)malloc((size_t)dimensions * sizeof(double));
-    if (new_p.coords == NULL)
+    double eff_rate = cooling_rate;
+    if (eff_rate <= 0.0 || eff_rate >= 1.0)
     {
-        return;
+        double t_ratio = 1e-5 / fmax(initial_T, 1e-4);
+        if (t_ratio >= 1.0)
+        {
+            t_ratio = 0.1;
+        }
+        eff_rate = pow(t_ratio, 1.0 / (double)(iterations > 1 ? iterations : 1));
     }
 
     double T = initial_T;
     for (int k = 0; k < iterations; k++)
     {
-        int idx = rand() % num_clusters;
-        memcpy(new_p.coords, P[idx].coords, (size_t)dimensions * sizeof(double));
-
-        for (int d = 0; d < dimensions; d++)
-        {
-            new_p.coords[d] += (rand_double() - 0.5) * T;
-        }
+        int    idx = rand() % num_clusters;
+        int    dim_d = rand() % dimensions;
+        double old_coord = P[idx].coords[dim_d];
+        double new_coord = old_coord + (rand_double() - 0.5) * T;
 
         double dE = 0.0;
         for (int j = 0; j < num_clusters; j++)
         {
             if (idx == j)
             {
+                new_d2_row[j] = 0.0;
                 continue;
             }
-            double target = D[idx * num_clusters + j];
+            double old_d2 = dist_sq[(size_t)idx * C + (size_t)j];
+            double old_diff = old_coord - P[j].coords[dim_d];
+            double new_diff = new_coord - P[j].coords[dim_d];
+            double nd2 = old_d2 - old_diff * old_diff + new_diff * new_diff;
+            if (nd2 < 0.0)
+            {
+                nd2 = 0.0;
+            }
+            new_d2_row[j] = nd2;
+
+            double target = D[(size_t)idx * C + (size_t)j];
             if (target >= 0.0)
             {
-                double old_dist = dist_nd(P[idx], P[j]);
-                double new_dist = dist_nd(new_p, P[j]);
+                double old_dist = sqrt(old_d2);
+                double new_dist = sqrt(nd2);
                 dE += (new_dist - target) * (new_dist - target) -
                       (old_dist - target) * (old_dist - target);
             }
@@ -396,11 +451,16 @@ static void run_simulated_annealing(
 
         if (dE < 0.0 || exp(-dE / T) > rand_double())
         {
-            memcpy(P[idx].coords, new_p.coords, (size_t)dimensions * sizeof(double));
+            P[idx].coords[dim_d] = new_coord;
+            for (int j = 0; j < num_clusters; j++)
+            {
+                dist_sq[(size_t)idx * C + (size_t)j] = new_d2_row[j];
+                dist_sq[(size_t)j * C + (size_t)idx] = new_d2_row[j];
+            }
             E += dE;
         }
 
-        T *= cooling_rate;
+        T *= eff_rate;
         if (T < 1e-5)
         {
             break;
@@ -408,19 +468,22 @@ static void run_simulated_annealing(
     }
 
     printf("Final Energy: %.6f\n", E);
-    free(new_p.coords);
+    free(dist_sq);
+    free(new_d2_row);
 }
 
 /**
  * write_coordinates_file() - Export reconstructed coordinates to text file.
  * @output_file:  Output file path.
  * @P:            Points array.
+ * @D:            Pairwise target distance matrix.
  * @num_clusters: Point count.
  * @dimensions:   Dimensionality.
  */
 static void write_coordinates_file(
     const char    *output_file,
     const PointND *P,
+    const double  *D,
     int            num_clusters,
     int            dimensions)
 {
@@ -431,6 +494,26 @@ static void write_coordinates_file(
         return;
     }
 
+    int active_c = 0;
+    for (int i = 0; i < num_clusters; i++)
+    {
+        int has_edge = (num_clusters == 1) ? 1 : 0;
+        for (int j = 0; j < num_clusters; j++)
+        {
+            if (D[(size_t)i * (size_t)num_clusters + (size_t)j] >= 0.0)
+            {
+                has_edge = 1;
+                break;
+            }
+        }
+        if (has_edge)
+        {
+            active_c++;
+        }
+    }
+
+    fprintf(fout, "# Stats:\n# Total Clusters %d\n# Actual clusters: %d\n",
+            num_clusters, active_c);
     fprintf(fout, "# ID");
     for (int d = 0; d < dimensions; d++)
     {
@@ -486,31 +569,22 @@ int main(
     char *output_file = argv[3];
 
     double T = 10.0;
-    double cooling_rate = 0.995;
+    double cooling_rate = -1.0;
     int iterations = 100000;
 
     for (int i = 4; i < argc; i++)
     {
-        if (strcmp(argv[i], "-temp") == 0)
+        if (strcmp(argv[i], "-temp") == 0 && i + 1 < argc)
         {
-            if (i + 1 < argc)
-            {
-                T = atof(argv[++i]);
-            }
+            T = atof(argv[++i]);
         }
-        else if (strcmp(argv[i], "-rate") == 0)
+        else if (strcmp(argv[i], "-rate") == 0 && i + 1 < argc)
         {
-            if (i + 1 < argc)
-            {
-                cooling_rate = atof(argv[++i]);
-            }
+            cooling_rate = atof(argv[++i]);
         }
-        else if (strcmp(argv[i], "-iter") == 0)
+        else if (strcmp(argv[i], "-iter") == 0 && i + 1 < argc)
         {
-            if (i + 1 < argc)
-            {
-                iterations = atoi(argv[++i]);
-            }
+            iterations = atoi(argv[++i]);
         }
     }
 
@@ -538,7 +612,7 @@ int main(
     }
 
     run_simulated_annealing(P, D, num_clusters, dimensions, T, cooling_rate, iterations);
-    write_coordinates_file(output_file, P, num_clusters, dimensions);
+    write_coordinates_file(output_file, P, D, num_clusters, dimensions);
 
     free_points(P, num_clusters);
     free(D);

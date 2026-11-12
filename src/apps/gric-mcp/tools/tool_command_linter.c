@@ -6,6 +6,7 @@
 #include "mcp_tools.h"
 #include "mcp_registry.h"
 #include <ctype.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -196,6 +197,46 @@ static int is_known_cluster_opt(
 
     return 0;
 }
+
+static void check_cluster_rlim_arg(
+    const char *rlim_str,
+    cJSON      *parsed_opts,
+    cJSON      *errors)
+{
+    if (rlim_str == NULL)
+    {
+        add_diagnostic(
+            errors, "MISSING_ARG",
+            "Missing required positional argument <rlim> (cluster radius cutoff).");
+        return;
+    }
+
+    const char *num_start = rlim_str;
+    int is_auto = 0;
+    if (rlim_str[0] == 'a' || rlim_str[0] == 'A')
+    {
+        is_auto = 1;
+        num_start = rlim_str + 1;
+    }
+
+    char *end = NULL;
+    double rlim_val = (*num_start != '\0') ? strtod(num_start, &end) : 0.0;
+    if (*num_start == '\0' || end == num_start || *end != '\0' ||
+        !isfinite(rlim_val) || rlim_val <= 0.0)
+    {
+        add_diagnostic(
+            errors, "INVALID_RADIUS",
+            "Radius (rlim) must be a positive float or a<float> (e.g. a1.0), got '%s'.",
+            rlim_str);
+        return;
+    }
+
+    cJSON_AddNumberToObject(parsed_opts, "rlim", rlim_val);
+    if (is_auto)
+    {
+        cJSON_AddBoolToObject(parsed_opts, "auto_rlim", 1);
+    }
+} // check_cluster_rlim_arg
 
 /**
  * validate_cluster_command() - Validate argument vector for gric-cluster.
@@ -397,26 +438,7 @@ static void validate_cluster_command(
     }
 
     /* Validate required positional arguments */
-    if (rlim_str == NULL)
-    {
-        add_diagnostic(
-            errors, "MISSING_ARG",
-            "Missing required positional argument <rlim> (cluster radius cutoff).");
-    }
-    else
-    {
-        double rlim_val = atof(rlim_str);
-        if (rlim_val <= 0.0)
-        {
-            add_diagnostic(
-                errors, "INVALID_RADIUS",
-                "Radius (rlim) must be a positive float (> 0.0), got '%s'.", rlim_str);
-        }
-        else
-        {
-            cJSON_AddNumberToObject(parsed_opts, "rlim", rlim_val);
-        }
-    }
+    check_cluster_rlim_arg(rlim_str, parsed_opts, errors);
 
     if (input_str == NULL)
     {

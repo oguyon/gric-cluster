@@ -55,6 +55,8 @@ static int parse_param(
     const char *raw,
     ParamEntry *entry)
 {
+    memset(entry, 0, sizeof(*entry));
+
     char buf[512];
     strncpy(buf, raw, sizeof(buf) - 1);
     buf[sizeof(buf) - 1] = '\0';
@@ -76,7 +78,7 @@ static int parse_param(
 
     if (strcmp(clean, "void") == 0)
     {
-        strncpy(entry->type_prefix, "void", sizeof(entry->type_prefix) - 1);
+        snprintf(entry->type_prefix, sizeof(entry->type_prefix), "void");
         entry->param_name[0] = '\0';
         return 0;
     }
@@ -102,21 +104,32 @@ static int parse_param(
     {
         *last_space = '\0';
         name_start = trim(last_space + 1);
+        snprintf(entry->type_prefix, sizeof(entry->type_prefix), "%s", trim(clean));
     }
     else if (last_star != NULL)
     {
-        *last_star = '\0';
+        char *first_star = last_star;
+        while (first_star > clean && *(first_star - 1) == '*')
+        {
+            first_star--;
+        }
+        size_t nstars = (size_t)(last_star - first_star + 1);
+        if (nstars > 16)
+        {
+            nstars = 16;
+        }
         name_start = trim(last_star + 1);
-        /* Append star back to type prefix */
-        strcat(clean, " *");
+        *first_star = '\0';
+        snprintf(
+            entry->type_prefix, sizeof(entry->type_prefix),
+            "%s %.*s", trim(clean), (int)nstars, "****************");
     }
     else
     {
         return -1;
     }
 
-    strncpy(entry->type_prefix, trim(clean), sizeof(entry->type_prefix) - 1);
-    strncpy(entry->param_name, name_start, sizeof(entry->param_name) - 1);
+    snprintf(entry->param_name, sizeof(entry->param_name), "%s", name_start);
 
     return 0;
 } // parse_param
@@ -168,7 +181,7 @@ int mcp_tool_align_parameters(
     strncpy(params_buf, open_paren + 1, params_len);
     params_buf[params_len] = '\0';
 
-    ParamEntry entries[MAX_PARAMS];
+    ParamEntry entries[MAX_PARAMS] = {0};
     int param_count = 0;
     size_t max_type_len = 0;
 
@@ -203,18 +216,36 @@ int mcp_tool_align_parameters(
 
     /* Build aligned output string */
     char output[4096];
-    int offset = snprintf(output, sizeof(output), "%s\n", header);
+    size_t offset = 0;
+    int written = snprintf(output, sizeof(output), "%s\n", header);
+    if (written > 0 && (size_t)written < sizeof(output))
+    {
+        offset = (size_t)written;
+    }
+    else
+    {
+        offset = sizeof(output) - 1;
+    }
 
     for (int ii = 0; ii < param_count; ii++)
     {
         int pad = (int)(max_type_len - strlen(entries[ii].type_prefix) + 1);
-        offset += snprintf(
-            output + offset, sizeof(output) - (size_t)offset,
+        written = snprintf(
+            output + offset, sizeof(output) - offset,
             "    %s%*s%s%s\n",
             entries[ii].type_prefix,
             pad, "",
             entries[ii].param_name,
             (ii == param_count - 1) ? ")" : ",");
+        if (written > 0 && (size_t)written < sizeof(output) - offset)
+        {
+            offset += (size_t)written;
+        }
+        else
+        {
+            offset = sizeof(output) - 1;
+            break;
+        }
     } // for ii
 
     cJSON_AddStringToObject(res, "status", "FORMATTED");

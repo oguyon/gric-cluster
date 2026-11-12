@@ -635,74 +635,85 @@ static void print_help_raw(
     printf("\n");
 }
 
-void print_help_keyword(
-    const char *keyword)
+static void capture_and_page_help(
+    const char *keyword,
+    char       *progname,
+    int         is_keyword)
 {
+    fflush(stdout);
     FILE *tmp = tmpfile();
-    if (tmp != NULL)
+    if (tmp == NULL)
     {
-        int saved_stdout = dup(STDOUT_FILENO);
-        int tmp_fd = fileno(tmp);
-        dup2(tmp_fd, STDOUT_FILENO);
-
-        print_help_keyword_raw(keyword);
-        fflush(stdout);
-
-        dup2(saved_stdout, STDOUT_FILENO);
-        close(saved_stdout);
-
-        fseek(tmp, 0, SEEK_END);
-        long sz = ftell(tmp);
-        fseek(tmp, 0, SEEK_SET);
-
-        char *buf = malloc((size_t)sz + 1);
-        if (buf != NULL)
+        if (is_keyword)
         {
-            size_t read_bytes = fread(buf, 1, (size_t)sz, tmp);
-            buf[read_bytes] = '\0';
-            cli_print_pager(buf);
-            free(buf);
+            print_help_keyword_raw(keyword);
+        }
+        else
+        {
+            print_help_raw(progname);
+        }
+        return;
+    }
+
+    int saved_stdout = dup(STDOUT_FILENO);
+    int tmp_fd = fileno(tmp);
+    if (saved_stdout < 0 || tmp_fd < 0 || dup2(tmp_fd, STDOUT_FILENO) < 0)
+    {
+        if (saved_stdout >= 0)
+        {
+            close(saved_stdout);
         }
         fclose(tmp);
+        if (is_keyword)
+        {
+            print_help_keyword_raw(keyword);
+        }
+        else
+        {
+            print_help_raw(progname);
+        }
+        return;
+    }
+
+    if (is_keyword)
+    {
+        print_help_keyword_raw(keyword);
     }
     else
     {
-        print_help_keyword_raw(keyword);
+        print_help_raw(progname);
     }
+    fflush(stdout);
+
+    (void)dup2(saved_stdout, STDOUT_FILENO);
+    close(saved_stdout);
+
+    if (fseek(tmp, 0, SEEK_END) == 0)
+    {
+        long sz = ftell(tmp);
+        if (sz >= 0 && fseek(tmp, 0, SEEK_SET) == 0)
+        {
+            char *buf = (char *)malloc((size_t)sz + 1);
+            if (buf != NULL)
+            {
+                size_t read_bytes = fread(buf, 1, (size_t)sz, tmp);
+                buf[read_bytes] = '\0';
+                cli_print_pager(buf);
+                free(buf);
+            }
+        }
+    }
+    fclose(tmp);
+} // capture_and_page_help
+
+void print_help_keyword(
+    const char *keyword)
+{
+    capture_and_page_help(keyword, NULL, 1);
 }
 
 void print_help(
     char *progname)
 {
-    FILE *tmp = tmpfile();
-    if (tmp != NULL)
-    {
-        int saved_stdout = dup(STDOUT_FILENO);
-        int tmp_fd = fileno(tmp);
-        dup2(tmp_fd, STDOUT_FILENO);
-
-        print_help_raw(progname);
-        fflush(stdout);
-
-        dup2(saved_stdout, STDOUT_FILENO);
-        close(saved_stdout);
-
-        fseek(tmp, 0, SEEK_END);
-        long sz = ftell(tmp);
-        fseek(tmp, 0, SEEK_SET);
-
-        char *buf = malloc((size_t)sz + 1);
-        if (buf != NULL)
-        {
-            size_t read_bytes = fread(buf, 1, (size_t)sz, tmp);
-            buf[read_bytes] = '\0';
-            cli_print_pager(buf);
-            free(buf);
-        }
-        fclose(tmp);
-    }
-    else
-    {
-        print_help_raw(progname);
-    }
+    capture_and_page_help(NULL, progname, 0);
 }

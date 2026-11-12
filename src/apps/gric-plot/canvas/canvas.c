@@ -8,6 +8,7 @@
 
 #include "canvas.h"
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -22,11 +23,6 @@ static FILE  *svg_out_file = NULL;
 /**
  * canvas_set_svg_output() - Configure destination stream for companion SVG generation.
  * @fp: Open writable file pointer for SVG rendering, or NULL to disable SVG output.
- *
- * Purpose & Context ("What is this used for?"):
- * When gric-plot generates visual diagnostic plots, it can simultaneously emit a vector
- * SVG file alongside the raster PNG output. This function registers the target FILE stream
- * so that subsequent drawing calls (rectangles, lines, text) echo their SVG equivalents.
  */
 void canvas_set_svg_output(
     FILE *fp)
@@ -37,11 +33,6 @@ void canvas_set_svg_output(
 /**
  * canvas_set_font_scale() - Set global scaling multiplier for software font rendering.
  * @scale: Font scaling factor (1.0 = standard 8x16 bitmap size).
- *
- * Purpose & Context ("What is this used for?"):
- * Adjusts the rendering magnification of embedded bitmap fonts across all text labels,
- * axis ticks, and titles. Used by gric-plot when generating high-resolution or compact
- * canvas outputs to ensure annotations remain crisp and readable.
  */
 void canvas_set_font_scale(
     double scale)
@@ -53,10 +44,6 @@ void canvas_set_font_scale(
  * parse_color() - Decode a hexadecimal color string into RGB byte components.
  * @hex: Hex color string (with or without leading '#', e.g., "#FF8800" or "00AAFF").
  *
- * Purpose & Context ("What is this used for?"):
- * Used to interpret user-supplied command-line color options and theme configurations
- * for plotting cluster assignments, trajectory paths, and diagnostic overlays.
- *
  * Return: ColorRGB structure populated with red, green, and blue byte values (0-255).
  */
 ColorRGB parse_color(
@@ -65,18 +52,20 @@ ColorRGB parse_color(
     ColorRGB     c = {0, 0, 0};
     unsigned int r, g, b;
 
+    if (hex == NULL)
+    {
+        return c;
+    }
     if (hex[0] == '#')
     {
         hex++;
     }
-
     if (sscanf(hex, "%02x%02x%02x", &r, &g, &b) == 3)
     {
-        c.r = r;
-        c.g = g;
-        c.b = b;
+        c.r = (unsigned char)r;
+        c.g = (unsigned char)g;
+        c.b = (unsigned char)b;
     }
-
     return c;
 }
 
@@ -85,32 +74,37 @@ ColorRGB parse_color(
  * @w: Width of canvas in pixels.
  * @h: Height of canvas in pixels.
  *
- * Purpose & Context ("What is this used for?"):
- * Creates the primary rendering surface for gric-plot. Allocates a 24-bit RGB pixel buffer
- * and initializes it with an opaque white background (RGB 255, 255, 255).
- *
  * Return: Pointer to freshly allocated Canvas structure, or NULL if allocation fails.
  */
 Canvas *init_canvas(
     int w,
     int h)
 {
+    if (w <= 0 || h <= 0 || (size_t)w > SIZE_MAX / 3 / (size_t)h)
+    {
+        return NULL;
+    }
+    size_t  nbytes = (size_t)w * (size_t)h * 3;
     Canvas *c = (Canvas *)malloc(sizeof(Canvas));
-
+    if (c == NULL)
+    {
+        return NULL;
+    }
+    c->data = (unsigned char *)malloc(nbytes);
+    if (c->data == NULL)
+    {
+        free(c);
+        return NULL;
+    }
     c->width = w;
     c->height = h;
-    c->data = (unsigned char *)malloc(w * h * 3);
-    memset(c->data, 255, w * h * 3);
-
+    memset(c->data, 255, nbytes);
     return c;
 }
 
 /**
  * free_canvas() - Release canvas pixel buffer and structure memory.
  * @c: Pointer to Canvas structure to deallocate.
- *
- * Purpose & Context ("What is this used for?"):
- * Cleans up allocated raster memory after PNG export or on failure cleanup paths.
  */
 void free_canvas(
     Canvas *c)
@@ -128,10 +122,6 @@ void free_canvas(
  * @x:   Horizontal pixel coordinate (0-indexed from left).
  * @y:   Vertical pixel coordinate (0-indexed from top).
  * @col: ColorRGB value to write.
- *
- * Purpose & Context ("What is this used for?"):
- * Fundamental primitive for software rasterization in gric-plot. Performs bounds checking
- * to clip coordinates outside [0, width) x [0, height) and writes raw RGB bytes.
  */
 void set_pixel_opaque(
     Canvas   *c,
@@ -139,12 +129,11 @@ void set_pixel_opaque(
     int       y,
     ColorRGB  col)
 {
-    if (x < 0 || x >= c->width || y < 0 || y >= c->height)
+    if (c == NULL || c->data == NULL || x < 0 || x >= c->width || y < 0 || y >= c->height)
     {
         return;
     }
-
-    int idx = (y * c->width + x) * 3;
+    size_t idx = ((size_t)y * (size_t)c->width + (size_t)x) * 3;
     c->data[idx] = col.r;
     c->data[idx + 1] = col.g;
     c->data[idx + 2] = col.b;
@@ -158,11 +147,6 @@ void set_pixel_opaque(
  * @w:   Rectangle width in pixels.
  * @h:   Rectangle height in pixels.
  * @col: Solid RGB fill color.
- *
- * Purpose & Context ("What is this used for?"):
- * Used across gric-plot for rendering background cards, histogram bins, colorbar
- * gradients, and matrix heat-map cells. If canvas pointer is NULL but an SVG output
- * stream is configured, renders an equivalent SVG <rect> element.
  */
 void draw_filled_rect(
     Canvas   *c,
@@ -201,11 +185,6 @@ void draw_filled_rect(
  * @x1:  Ending horizontal coordinate.
  * @y1:  Ending vertical coordinate.
  * @col: Stroke RGB color.
- *
- * Purpose & Context ("What is this used for?"):
- * Used for drawing plot axes, tick marks, grid lines, and cluster boundary borders.
- * Employs standard integer Bresenham line stepping for raster drawing, or an SVG
- * <line> element when targeting vector output.
  */
 void draw_line(
     Canvas   *c,
@@ -263,10 +242,6 @@ void draw_line(
  * @r:         Outer radius in pixels.
  * @thickness: Radial stroke thickness in pixels.
  * @col:       Ring stroke RGB color.
- *
- * Purpose & Context ("What is this used for?"):
- * Used to highlight cluster centroids, landmark anchor points, and outlier nodes
- * in 2D projection scatter plots. Renders concentric integer circle rings.
  */
 void draw_circle(
     Canvas   *c,
@@ -326,11 +301,6 @@ void draw_circle(
  * @col:   Foreground text color.
  * @scale: Scaling multiplier (e.g. 1.0 = 8x16, 2.0 = 16x32).
  * @bold:  Non-zero to simulate bold weight by smearing glyph 1 pixel right.
- *
- * Purpose & Context ("What is this used for?"):
- * Software font rasterizer used to annotate charts and plots without relying on external
- * TrueType font libraries. Uses a built-in 8x16 monochrome font table with a 4x4 sub-pixel
- * supersampling grid to achieve smooth anti-aliased font rendering at any continuous scale.
  */
 void draw_char(
     Canvas   *c,
@@ -615,11 +585,6 @@ void draw_string_rotated90(
  * @h:     Height of histogram bounding box in pixels.
  * @data:  Array of bin counts.
  * @count: Total number of bins.
- *
- * Purpose & Context ("What is this used for?"):
- * Diagnostic visualization of cluster distance metrics in gric-plot. Renders a log-10
- * scaled bar chart showing frequency counts across distance bins, with labeled logarithmic
- * decade gridlines and bin index annotations.
  */
 void draw_histogram(
     Canvas *c,
@@ -630,6 +595,11 @@ void draw_histogram(
     long   *data,
     int     count)
 {
+    if (data == NULL || count <= 0)
+    {
+        return;
+    }
+    int safe_count = (count < 10000) ? count : 10000;
     ColorRGB bg = {250, 250, 250};
     ColorRGB border = {0, 0, 0};
     ColorRGB grid = {200, 200, 200};
@@ -644,7 +614,7 @@ void draw_histogram(
     long max_val = 0;
     int  max_idx = 0;
 
-    for (int i = 0; i < count; i++)
+    for (int i = 0; i < safe_count; i++)
     {
         if (data[i] > 0)
         {
@@ -661,7 +631,7 @@ void draw_histogram(
         return;
     }
 
-    int    display_count = max_idx + 2;
+    int    display_count = (max_idx + 2 < safe_count) ? (max_idx + 2) : safe_count;
     double log_max = log10((double)max_val);
 
     if (log_max < 1.0)
@@ -741,10 +711,6 @@ void draw_histogram(
  * @h:     Height of bounding box in pixels.
  * @data:  Array of member counts indexed by cluster ID.
  * @count: Number of clusters.
- *
- * Purpose & Context ("What is this used for?"):
- * Plots sample distribution across all discovered clusters, enabling quick identification
- * of singleton clusters, empty clusters, or heavily populated clusters.
  */
 void draw_cluster_histogram(
     Canvas *c,
@@ -755,6 +721,14 @@ void draw_cluster_histogram(
     long   *data,
     int     count)
 {
+    if (data == NULL || count <= 0)
+    {
+        return;
+    }
+    if (count > 10000)
+    {
+        count = 10000;
+    }
     ColorRGB bg = {250, 250, 250};
     ColorRGB border = {0, 0, 0};
     ColorRGB grid = {200, 200, 200};
@@ -855,13 +829,22 @@ void draw_dcc_matrix(
     const char *dcc_file,
     int         num_clusters)
 {
-    if (num_clusters <= 0 || !dcc_file[0])
+    if (num_clusters > 10000)
+    {
+        num_clusters = 10000;
+    }
+    if (num_clusters <= 0 || dcc_file == NULL || !dcc_file[0])
     {
         return;
     }
 
-    double *matrix = (double *)malloc(num_clusters * num_clusters * sizeof(double));
-    for (long k = 0; k < num_clusters * num_clusters; k++)
+    size_t  total_cells = (size_t)num_clusters * (size_t)num_clusters;
+    double *matrix = (double *)malloc(total_cells * sizeof(double));
+    if (matrix == NULL)
+    {
+        return;
+    }
+    for (size_t k = 0; k < total_cells; k++)
     {
         matrix[k] = -1.0;
     }
@@ -996,9 +979,19 @@ int save_png(
     Canvas     *c,
     const char *filename)
 {
+    if (c == NULL || c->data == NULL || filename == NULL || c->width <= 0 || c->height <= 0)
+    {
+        return 1;
+    }
+    png_bytep *row_pointers = (png_bytep *)malloc((size_t)c->height * sizeof(png_bytep));
+    if (row_pointers == NULL)
+    {
+        return 1;
+    }
     FILE *fp = fopen(filename, "wb");
     if (!fp)
     {
+        free(row_pointers);
         return 1;
     }
 
@@ -1006,6 +999,7 @@ int save_png(
     if (!png)
     {
         fclose(fp);
+        free(row_pointers);
         return 1;
     }
 
@@ -1014,6 +1008,7 @@ int save_png(
     {
         png_destroy_write_struct(&png, NULL);
         fclose(fp);
+        free(row_pointers);
         return 1;
     }
 
@@ -1021,6 +1016,7 @@ int save_png(
     {
         png_destroy_write_struct(&png, &info);
         fclose(fp);
+        free(row_pointers);
         return 1;
     }
 
@@ -1029,10 +1025,9 @@ int save_png(
                  PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
     png_write_info(png, info);
 
-    png_bytep row_pointers[c->height];
     for (int y = 0; y < c->height; y++)
     {
-        row_pointers[y] = &c->data[y * c->width * 3];
+        row_pointers[y] = &c->data[(size_t)y * (size_t)c->width * 3];
     }
 
     png_write_image(png, row_pointers);
@@ -1040,6 +1035,7 @@ int save_png(
 
     png_destroy_write_struct(&png, &info);
     fclose(fp);
+    free(row_pointers);
 
     return 0;
 }

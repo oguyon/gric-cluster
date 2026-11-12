@@ -12,18 +12,12 @@
 void init_config(
     BenchmarkConfig *config)
 {
+    memset(config, 0, sizeof(*config));
     config->nsamples = 20000;
-    strcpy(config->rlim, "0.10");
-    config->rlim_set = 0;
+    snprintf(config->rlim, sizeof(config->rlim), "0.10");
     config->maxcl = 2500;
     config->maxim = 100000;
-    config->maxim_set = 0;
-    strcpy(config->type, "txt");
-    config->reuse_mp4 = 0;
-    config->pattern_count = 0;
-    config->extra_options_count = 0;
-    config->build_first = 0;
-    config->use_entropy = 0;
+    snprintf(config->type, sizeof(config->type), "txt");
 } // init_config
 
 static void filter_single_flag(
@@ -256,14 +250,14 @@ int resolve_benchmark_paths(
 
     if (in_benchmarks_dir)
     {
-        strcpy(paths->read_prefix, "");
-        strcpy(paths->write_prefix, "../benchmarks-out/");
+        paths->read_prefix[0] = '\0';
+        snprintf(paths->write_prefix, sizeof(paths->write_prefix), "../benchmarks-out/");
         mkdir("../benchmarks-out", 0755);
     }
     else
     {
-        strcpy(paths->read_prefix, "benchmarks/");
-        strcpy(paths->write_prefix, "benchmarks-out/");
+        snprintf(paths->read_prefix, sizeof(paths->read_prefix), "benchmarks/");
+        snprintf(paths->write_prefix, sizeof(paths->write_prefix), "benchmarks-out/");
         mkdir("benchmarks", 0755);
         mkdir("benchmarks-out", 0755);
     }
@@ -275,13 +269,13 @@ int resolve_benchmark_paths(
         size_t len = (size_t)(last_slash - argv0 + 1);
         if (len < sizeof(paths->bin_dir))
         {
-            strncpy(paths->bin_dir, argv0, len);
+            memcpy(paths->bin_dir, argv0, len);
             paths->bin_dir[len] = '\0';
         }
     }
     else
     {
-        strcpy(paths->bin_dir, "../build/");
+        snprintf(paths->bin_dir, sizeof(paths->bin_dir), "../build/");
     }
 
     snprintf(paths->mkseq_path, sizeof(paths->mkseq_path), "%sgric-mktxtseq", paths->bin_dir);

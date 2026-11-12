@@ -13,7 +13,30 @@
 #include <string.h>
 #include <time.h>
 #include <math.h>
+#ifdef _OPENMP
 #include <omp.h>
+#else
+static inline double omp_get_wtime(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+#endif
+
+static void *sq16_aligned_zero_alloc(
+    size_t alignment,
+    size_t size)
+{
+    size = (size == 0) ? alignment : ((size + alignment - 1) / alignment) * alignment;
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, alignment, size) != 0 || ptr == NULL)
+    {
+        return NULL;
+    }
+    memset(ptr, 0, size);
+    return ptr;
+}
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
@@ -334,16 +357,36 @@ static inline uint32_t sq16_bps_fastscan_32x(
     return (pass1 << 16) | pass0;
 }
 
-int main(int argc, char **argv)
+static inline uint64_t count_heap_matches(
+    const MaxHeap *heap,
+    const int32_t *gt_row)
+{
+    uint64_t matches = 0;
+    for (int k = 0; k < TOP_K; k++)
+    {
+        int gt_id = gt_row[k];
+        for (int h = 1; h <= heap->count; h++)
+        {
+            if (heap->nodes[h].frame_id == gt_id)
+            {
+                matches++;
+                break;
+            }
+        }
+    }
+    return matches;
+}
+
+int main(
+    int    argc,
+    char **argv)
 {
     (void)argc;
     (void)argv;
-
     printf("================================================================================\n");
     printf("  SQ16 Memory Compression & Pruning Benchmark (512D Torus, N=30,000, k=50)   \n");
     printf("================================================================================\n\n");
 
-    /* 1. Load Raw Dataset */
     const char *data_path = "workspace/512Dtorus.bin";
     FILE *fp = fopen(data_path, "rb");
     if (!fp)
@@ -359,27 +402,32 @@ int main(int argc, char **argv)
         return 1;
     }
     float *dataset = (float *)malloc((size_t)NUM_FRAMES * DIM * sizeof(float));
-    if (fread(dataset, sizeof(float), (size_t)NUM_FRAMES * DIM, fp) != (size_t)NUM_FRAMES * DIM)
+    if (!dataset || fread(dataset, sizeof(float), (size_t)NUM_FRAMES * DIM, fp) !=
+        (size_t)NUM_FRAMES * DIM)
     {
         fprintf(stderr, "Error reading dataset payload\n");
+        free(dataset);
         fclose(fp);
         return 1;
     }
     fclose(fp);
 
-    /* 2. Load Cluster Model */
     fp = fopen("workspace/512Dtorus.clusterdat/anchors.bin", "rb");
     if (!fp || gric_bin_read_header(fp, &hdr, NULL) != 0)
     {
         fprintf(stderr, "Error reading anchors.bin\n");
-        if (fp) fclose(fp);
+        if (fp)
+        {
+            fclose(fp);
+        }
         return 1;
     }
     float *anchors = (float *)malloc((size_t)NUM_CLUSTERS * DIM * sizeof(float));
-    if (fread(anchors, sizeof(float), (size_t)NUM_CLUSTERS * DIM, fp) !=
+    if (!anchors || fread(anchors, sizeof(float), (size_t)NUM_CLUSTERS * DIM, fp) !=
         (size_t)NUM_CLUSTERS * DIM)
     {
         fprintf(stderr, "Error reading anchors payload\n");
+        free(anchors);
         fclose(fp);
         return 1;
     }
@@ -389,13 +437,17 @@ int main(int argc, char **argv)
     if (!fp || gric_bin_read_header(fp, &hdr, NULL) != 0)
     {
         fprintf(stderr, "Error reading cluster_counts.bin\n");
-        if (fp) fclose(fp);
+        if (fp)
+        {
+            fclose(fp);
+        }
         return 1;
     }
     int32_t *cluster_counts = (int32_t *)malloc(NUM_CLUSTERS * sizeof(int32_t));
-    if (fread(cluster_counts, sizeof(int32_t), NUM_CLUSTERS, fp) != NUM_CLUSTERS)
+    if (!cluster_counts || fread(cluster_counts, sizeof(int32_t), NUM_CLUSTERS, fp) != NUM_CLUSTERS)
     {
         fprintf(stderr, "Error reading cluster_counts payload\n");
+        free(cluster_counts);
         fclose(fp);
         return 1;
     }
@@ -405,13 +457,18 @@ int main(int argc, char **argv)
     if (!fp || gric_bin_read_header(fp, &hdr, NULL) != 0)
     {
         fprintf(stderr, "Error reading frame_membership.bin\n");
-        if (fp) fclose(fp);
+        if (fp)
+        {
+            fclose(fp);
+        }
         return 1;
     }
     uint32_t *frame_cluster_map = (uint32_t *)malloc(NUM_FRAMES * sizeof(uint32_t));
-    if (fread(frame_cluster_map, sizeof(uint32_t), NUM_FRAMES, fp) != NUM_FRAMES)
+    if (!frame_cluster_map ||
+        fread(frame_cluster_map, sizeof(uint32_t), NUM_FRAMES, fp) != NUM_FRAMES)
     {
         fprintf(stderr, "Error reading frame_membership payload\n");
+        free(frame_cluster_map);
         fclose(fp);
         return 1;
     }
@@ -421,7 +478,10 @@ int main(int argc, char **argv)
     if (!fp || gric_bin_read_header(fp, &hdr, NULL) != 0)
     {
         fprintf(stderr, "Error reading cluster_radii.bin\n");
-        if (fp) fclose(fp);
+        if (fp)
+        {
+            fclose(fp);
+        }
         return 1;
     }
     float *radii_f = (float *)malloc(NUM_CLUSTERS * sizeof(float));
@@ -525,8 +585,7 @@ int main(int argc, char **argv)
     /* Build Baseline Full SQ16 Blocks (512 dims) */
     size_t sq16_full_bytes =
         (size_t)total_blocks * (size_t)DIM * FASTSCAN_BLOCK_SIZE * sizeof(int16_t);
-    int16_t *sq16_transposed =
-        (int16_t *)calloc(sq16_full_bytes / sizeof(int16_t), sizeof(int16_t));
+    int16_t *sq16_transposed = (int16_t *)sq16_aligned_zero_alloc(64, sq16_full_bytes);
     double full_sq16_mb = (double)sq16_full_bytes / (1024.0 * 1024.0);
 
     for (int c = 0; c < NUM_CLUSTERS; c++)
@@ -590,18 +649,14 @@ int main(int argc, char **argv)
     /* Transposed Blocks for 128D and 64D */
     size_t sq16_128_bytes = (size_t)total_blocks * 128 * 32 * sizeof(int16_t);
     size_t tail_128_bytes = (size_t)total_blocks * 32 * sizeof(float);
-    int16_t *sq16_transposed_128 =
-        (int16_t *)calloc(sq16_128_bytes / sizeof(int16_t), sizeof(int16_t));
-    float *tail_transposed_128 =
-        (float *)calloc(tail_128_bytes / sizeof(float), sizeof(float));
+    int16_t *sq16_transposed_128 = (int16_t *)sq16_aligned_zero_alloc(64, sq16_128_bytes);
+    float *tail_transposed_128 = (float *)sq16_aligned_zero_alloc(64, tail_128_bytes);
     double pca_128_mb = (double)(sq16_128_bytes + tail_128_bytes) / (1024.0 * 1024.0);
 
     size_t sq16_64_bytes = (size_t)total_blocks * 64 * 32 * sizeof(int16_t);
     size_t tail_64_bytes = (size_t)total_blocks * 32 * sizeof(float);
-    int16_t *sq16_transposed_64 =
-        (int16_t *)calloc(sq16_64_bytes / sizeof(int16_t), sizeof(int16_t));
-    float *tail_transposed_64 =
-        (float *)calloc(tail_64_bytes / sizeof(float), sizeof(float));
+    int16_t *sq16_transposed_64 = (int16_t *)sq16_aligned_zero_alloc(64, sq16_64_bytes);
+    float *tail_transposed_64 = (float *)sq16_aligned_zero_alloc(64, tail_64_bytes);
     double pca_64_mb = (double)(sq16_64_bytes + tail_64_bytes) / (1024.0 * 1024.0);
 
     for (int c = 0; c < NUM_CLUSTERS; c++)
@@ -649,9 +704,8 @@ int main(int argc, char **argv)
         }
     }
 
-    /* Build Bit-Plane Sliced (BPS) 8-bit Hot Plane Blocks */
     size_t bps_bytes = (size_t)total_blocks * DIM * 32 * sizeof(uint8_t);
-    uint8_t *bps_transposed_hi = (uint8_t *)calloc(bps_bytes, sizeof(uint8_t));
+    uint8_t *bps_transposed_hi = (uint8_t *)sq16_aligned_zero_alloc(64, bps_bytes);
     double bps_mb = (double)bps_bytes / (1024.0 * 1024.0);
 
     for (size_t idx = 0; idx < (size_t)total_blocks * DIM * 32; idx++)
@@ -742,20 +796,7 @@ int main(int argc, char **argv)
                         }
                     }
                 } // for (int c = 0; c < NUM_CLUSTERS; c++)
-
-                /* Verify Top-k Recall */
-                for (int k = 0; k < TOP_K; k++)
-                {
-                    int gt_id = gt_neighbors[q * TOP_K + k];
-                    for (int h = 1; h <= heap.count; h++)
-                    {
-                        if (heap.nodes[h].frame_id == gt_id)
-                        {
-                            total_matches++;
-                            break;
-                        }
-                    }
-                }
+                total_matches += count_heap_matches(&heap, gt_neighbors + q * TOP_K);
             } // for (int q = 0; q < NUM_FRAMES; q++)
         } // omp parallel
 
@@ -852,19 +893,7 @@ int main(int argc, char **argv)
                         }
                     }
                 } // for (int c = 0; c < NUM_CLUSTERS; c++)
-
-                for (int k = 0; k < TOP_K; k++)
-                {
-                    int gt_id = gt_neighbors[q * TOP_K + k];
-                    for (int h = 1; h <= heap.count; h++)
-                    {
-                        if (heap.nodes[h].frame_id == gt_id)
-                        {
-                            total_matches++;
-                            break;
-                        }
-                    }
-                }
+                total_matches += count_heap_matches(&heap, gt_neighbors + q * TOP_K);
             } // for (int q = 0; q < NUM_FRAMES; q++)
         } // omp parallel
 
@@ -960,19 +989,7 @@ int main(int argc, char **argv)
                         }
                     }
                 } // for (int c = 0; c < NUM_CLUSTERS; c++)
-
-                for (int k = 0; k < TOP_K; k++)
-                {
-                    int gt_id = gt_neighbors[q * TOP_K + k];
-                    for (int h = 1; h <= heap.count; h++)
-                    {
-                        if (heap.nodes[h].frame_id == gt_id)
-                        {
-                            total_matches++;
-                            break;
-                        }
-                    }
-                }
+                total_matches += count_heap_matches(&heap, gt_neighbors + q * TOP_K);
             } // for (int q = 0; q < NUM_FRAMES; q++)
         } // omp parallel
 
@@ -1061,19 +1078,7 @@ int main(int argc, char **argv)
                         }
                     }
                 } // for (int c = 0; c < NUM_CLUSTERS; c++)
-
-                for (int k = 0; k < TOP_K; k++)
-                {
-                    int gt_id = gt_neighbors[q * TOP_K + k];
-                    for (int h = 1; h <= heap.count; h++)
-                    {
-                        if (heap.nodes[h].frame_id == gt_id)
-                        {
-                            total_matches++;
-                            break;
-                        }
-                    }
-                }
+                total_matches += count_heap_matches(&heap, gt_neighbors + q * TOP_K);
             } // for (int q = 0; q < NUM_FRAMES; q++)
         } // omp parallel
 
@@ -1167,19 +1172,7 @@ int main(int argc, char **argv)
                         }
                     }
                 } // for (int c = 0; c < NUM_CLUSTERS; c++)
-
-                for (int k = 0; k < TOP_K; k++)
-                {
-                    int gt_id = gt_neighbors[q * TOP_K + k];
-                    for (int h = 1; h <= heap.count; h++)
-                    {
-                        if (heap.nodes[h].frame_id == gt_id)
-                        {
-                            total_matches++;
-                            break;
-                        }
-                    }
-                }
+                total_matches += count_heap_matches(&heap, gt_neighbors + q * TOP_K);
             } // for (int q = 0; q < NUM_FRAMES; q++)
         } // omp parallel
 

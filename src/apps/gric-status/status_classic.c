@@ -168,10 +168,11 @@ void print_help_standard(
     const char *progname,
     int         color)
 {
+    fflush(stdout);
     FILE *tmp = tmpfile();
-    if (tmp != NULL)
+    int   saved_stdout = (tmp != NULL) ? dup(STDOUT_FILENO) : -1;
+    if (tmp != NULL && saved_stdout >= 0)
     {
-        int saved_stdout = dup(STDOUT_FILENO);
         int tmp_fd = fileno(tmp);
         dup2(tmp_fd, STDOUT_FILENO);
 
@@ -185,18 +186,25 @@ void print_help_standard(
         long sz = ftell(tmp);
         fseek(tmp, 0, SEEK_SET);
 
-        char *buf = malloc((size_t)sz + 1);
-        if (buf != NULL)
+        if (sz > 0)
         {
-            size_t read_bytes = fread(buf, 1, (size_t)sz, tmp);
-            buf[read_bytes] = '\0';
-            cli_print_pager(buf);
-            free(buf);
+            char *buf = malloc((size_t)sz + 1);
+            if (buf != NULL)
+            {
+                size_t read_bytes = fread(buf, 1, (size_t)sz, tmp);
+                buf[read_bytes] = '\0';
+                cli_print_pager(buf);
+                free(buf);
+            }
         }
         fclose(tmp);
     }
     else
     {
+        if (tmp != NULL)
+        {
+            fclose(tmp);
+        }
         print_help_standard_raw(progname, color);
     }
 } // print_help_standard

@@ -466,7 +466,7 @@ void format_5char_float(
     }
     else
     {
-        strcpy(out, temp);
+        memcpy(out, temp, 6);
     }
 }
 
@@ -483,14 +483,14 @@ void format_5char_int(
     snprintf(temp, sizeof(temp), "%5lu", (unsigned long)val);
     temp[5] = '\0';
 
-    int len = strlen(temp);
+    int len = (int)strlen(temp);
     if (len < 5)
     {
         snprintf(out, 6, "%-5s", temp);
     }
     else
     {
-        strcpy(out, temp);
+        memcpy(out, temp, 6);
     }
 }
 

@@ -317,84 +317,69 @@ int main(
 
     if (outfile == NULL)
     {
-        fprintf(stderr,
-                "Usage: gen_bouncing_balls [opts] "
-                "output.fits\n");
-        fprintf(stderr,
-                "  -n <int>    balls (1)\n"
-                "  -r <float>  radius (5.0)\n"
-                "  -W <int>    width (32)\n"
-                "  -H <int>    height (32)\n"
-                "  -f <int>    frames (10000)\n"
-                "  -s <int>    seed (42)\n"
-                "  -b / -no-ball-collision\n"
-                "              Disable ball-to-ball collisions\n");
+        fprintf(stderr, "Usage: gen_bouncing_balls [opts] output.fits\n"
+                        "  -n <int>    balls (1)\n  -r <float>  radius (5.0)\n"
+                        "  -W <int>    width (32)\n  -H <int>    height (32)\n"
+                        "  -f <int>    frames (10000)\n  -s <int>    seed (42)\n"
+                        "  -b / -no-ball-collision  Disable ball-to-ball collisions\n");
         return 1;
     }
 
-    printf("Bouncing balls: %d balls, r=%.1f, "
-           "%dx%d, %d frames, seed=%d, collisions=%d\n",
+    if (nballs <= 0 || radius <= 0.0 || W <= 0 || H <= 0 || nframes <= 0 ||
+        2.0 * radius >= (double)W || 2.0 * radius >= (double)H)
+    {
+        fprintf(stderr, "Error: invalid dimensions, frame count, or ball radius\n");
+        return 1;
+    }
+
+    printf("Bouncing balls: %d balls, r=%.1f, %dx%d, %d frames, seed=%d, collisions=%d\n",
            nballs, radius, W, H, nframes, seed, ball_collisions);
 
-    srand((unsigned int) seed);
+    srand((unsigned int)seed);
 
-    Ball *balls = malloc(
-        (size_t) nballs * sizeof(Ball));
-    if (balls == NULL)
+    Ball *balls = malloc((size_t)nballs * sizeof(Ball));
+    float *frame = malloc((size_t)W * (size_t)H * sizeof(float));
+    if (balls == NULL || frame == NULL)
     {
         fprintf(stderr, "malloc failed\n");
+        free(frame);
+        free(balls);
         return 1;
     }
 
     init_balls(balls, nballs, radius, W, H);
 
-    /* Allocate frame buffer */
-    float *frame = malloc(
-        (size_t)(W * H) * sizeof(float));
-    if (frame == NULL)
-    {
-        fprintf(stderr, "malloc failed\n");
-        free(balls);
-        return 1;
-    }
-
     /* Create FITS output */
     fitsfile *fptr = NULL;
     int status = 0;
     char bangpath[4096];
-    snprintf(bangpath, sizeof(bangpath),
-             "!%s", outfile);
+    snprintf(bangpath, sizeof(bangpath), "!%s", outfile);
 
     fits_create_file(&fptr, bangpath, &status);
     if (status)
     {
-        fprintf(stderr, "FITS create error %d\n",
-                status);
+        fprintf(stderr, "FITS create error %d\n", status);
         free(frame);
         free(balls);
         return 1;
     }
 
     long naxes[3] = { W, H, nframes };
-    fits_create_img(fptr, FLOAT_IMG, 3,
-                    naxes, &status);
+    fits_create_img(fptr, FLOAT_IMG, 3, naxes, &status);
 
     /* Write frames one at a time */
     long fpixel[3] = { 1, 1, 1 };
-    long npix = (long)(W * H);
+    long npix = (long)W * (long)H;
 
-    for (int fi = 0; fi < nframes; fi++)
+    for (int fi = 0; fi < nframes && status == 0; fi++)
     {
         render_frame(frame, balls, nballs, W, H);
 
         fpixel[2] = fi + 1;
-        fits_write_pix(fptr, TFLOAT, fpixel,
-                       npix, frame, &status);
+        fits_write_pix(fptr, TFLOAT, fpixel, npix, frame, &status);
         if (status)
         {
-            fprintf(stderr,
-                    "FITS write error at frame %d\n",
-                    fi);
+            fprintf(stderr, "FITS write error at frame %d\n", fi);
             break;
         }
 
@@ -402,16 +387,15 @@ int main(
 
         if ((fi + 1) % 1000 == 0)
         {
-            printf("  %d / %d frames\n",
-                   fi + 1, nframes);
+            printf("  %d / %d frames\n", fi + 1, nframes);
         }
     }
 
-    fits_close_file(fptr, &status);
-    if (status)
+    int close_status = 0;
+    fits_close_file(fptr, &close_status);
+    if (status || close_status)
     {
-        fprintf(stderr, "FITS close error %d\n",
-                status);
+        fprintf(stderr, "FITS error (write=%d, close=%d)\n", status, close_status);
     }
     else
     {
@@ -420,5 +404,5 @@ int main(
 
     free(frame);
     free(balls);
-    return 0;
+    return (status || close_status) ? 1 : 0;
 }

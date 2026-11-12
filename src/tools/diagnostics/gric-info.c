@@ -45,10 +45,17 @@ static void print_help_raw(
 static void print_help(
     const char *progname)
 {
+    fflush(stdout);
     FILE *tmp = tmpfile();
     if (tmp != NULL)
     {
         int saved_stdout = dup(STDOUT_FILENO);
+        if (saved_stdout < 0)
+        {
+            fclose(tmp);
+            print_help_raw(progname);
+            return;
+        }
         int tmp_fd = fileno(tmp);
         dup2(tmp_fd, STDOUT_FILENO);
 
@@ -62,13 +69,16 @@ static void print_help(
         long sz = ftell(tmp);
         fseek(tmp, 0, SEEK_SET);
 
-        char *buf = malloc((size_t)sz + 1);
-        if (buf != NULL)
+        if (sz > 0)
         {
-            size_t read_bytes = fread(buf, 1, (size_t)sz, tmp);
-            buf[read_bytes] = '\0';
-            cli_print_pager(buf);
-            free(buf);
+            char *buf = malloc((size_t)sz + 1);
+            if (buf != NULL)
+            {
+                size_t read_bytes = fread(buf, 1, (size_t)sz, tmp);
+                buf[read_bytes] = '\0';
+                cli_print_pager(buf);
+                free(buf);
+            }
         }
         fclose(tmp);
     }

@@ -10,8 +10,11 @@
 #include <math.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 
 #define ANSI_BOLD_CYAN    "\x1b[1;36m"
 #define ANSI_BOLD_GREEN   "\x1b[1;32m"
@@ -31,6 +34,121 @@ typedef struct
 } TuneResult;
 
 /**
+ * spawn_cmd_pipe() - Spawn argv_exec without a shell and return stdout/stderr stream.
+ */
+static FILE *spawn_cmd_pipe(
+    char *const argv_exec[],
+    pid_t      *pid_out)
+{
+    int pfd[2];
+    if (pipe(pfd) != 0)
+    {
+        return NULL;
+    }
+    fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+
+    pid_t pid = fork();
+    if (pid < 0)
+    {
+        close(pfd[0]);
+        close(pfd[1]);
+        return NULL;
+    }
+    if (pid == 0)
+    {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        dup2(pfd[1], STDERR_FILENO);
+        close(pfd[1]);
+        execvp(argv_exec[0], argv_exec);
+        _exit(127);
+    }
+
+    close(pfd[1]);
+    FILE *fp = fdopen(pfd[0], "r");
+    if (fp == NULL)
+    {
+        close(pfd[0]);
+        waitpid(pid, NULL, 0);
+        return NULL;
+    }
+    *pid_out = pid;
+    return fp;
+}
+
+/**
+ * resolve_cluster_bin() - Locate sibling gric-cluster relative to argv[0] before PATH.
+ */
+static void resolve_cluster_bin(
+    const char *argv0,
+    char       *out,
+    size_t      out_sz)
+{
+    if (argv0 != NULL)
+    {
+        const char *slash = strrchr(argv0, '/');
+        if (slash != NULL)
+        {
+            size_t dir_len = (size_t)(slash - argv0);
+            if (dir_len + 16 < out_sz)
+            {
+                snprintf(out, out_sz, "%.*s/gric-cluster", (int)dir_len, argv0);
+                if (access(out, X_OK) == 0)
+                {
+                    return;
+                }
+            }
+        }
+    }
+    if (access("build/gric-cluster", X_OK) == 0)
+    {
+        snprintf(out, out_sz, "build/gric-cluster");
+    }
+    else if (access("./gric-cluster", X_OK) == 0)
+    {
+        snprintf(out, out_sz, "./gric-cluster");
+    }
+    else
+    {
+        snprintf(out, out_sz, "gric-cluster");
+    }
+}
+
+/**
+ * scan_median_dist() - Run gric-cluster -scandist and parse Median distance.
+ */
+static double scan_median_dist(
+    const char *bin_path,
+    const char *input_file,
+    int         nsamples)
+{
+    char n_str[32];
+    snprintf(n_str, sizeof(n_str), "%d", nsamples);
+    char *args[] = {
+        (char *)bin_path, "-scandist", (char *)input_file, "-maxim", n_str, NULL
+    };
+    pid_t pid = -1;
+    FILE *fp = spawn_cmd_pipe(args, &pid);
+    if (!fp)
+    {
+        return -1.0;
+    }
+    double median_dist = -1.0;
+    char   line[1024];
+    while (fgets(line, sizeof(line), fp))
+    {
+        if (strstr(line, "Median:"))
+        {
+            sscanf(line, "Median: %lf", &median_dist);
+        }
+    }
+    fclose(fp);
+    waitpid(pid, NULL, 0);
+    return median_dist;
+}
+
+/**
  * run_profiler() - Run gric-cluster with specific settings and extract metrics.
  */
 static int run_profiler(
@@ -40,23 +158,46 @@ static int run_profiler(
     double      rlim,
     int         nsamples,
     int         maxcl,
-    const char *extra_flags,
+    const char *extra_flag,
     TuneResult *res)
 {
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd),
-             "%s %.4f %s -maxim %d -ncpu 4 -maxcl %d -tiles %s -no_dcc %s 2>&1",
-             bin_path, rlim, input_file, nsamples, maxcl, tiles, extra_flags);
+    char rlim_str[32];
+    char n_str[32];
+    char k_str[32];
+    snprintf(rlim_str, sizeof(rlim_str), "%.4f", rlim);
+    snprintf(n_str, sizeof(n_str), "%d", nsamples);
+    snprintf(k_str, sizeof(k_str), "%d", maxcl);
+
+    char *args[14];
+    int   ac = 0;
+    args[ac++] = (char *)bin_path;
+    args[ac++] = rlim_str;
+    args[ac++] = (char *)input_file;
+    args[ac++] = "-maxim";
+    args[ac++] = n_str;
+    args[ac++] = "-ncpu";
+    args[ac++] = "4";
+    args[ac++] = "-maxcl";
+    args[ac++] = k_str;
+    args[ac++] = "-tiles";
+    args[ac++] = (char *)tiles;
+    args[ac++] = "-no_dcc";
+    if (extra_flag != NULL && extra_flag[0] != '\0')
+    {
+        args[ac++] = (char *)extra_flag;
+    }
+    args[ac] = NULL;
 
     struct timespec start, end;
     clock_gettime(CLOCK_MONOTONIC, &start);
-    FILE *fp = popen(cmd, "r");
+    pid_t pid = -1;
+    FILE *fp = spawn_cmd_pipe(args, &pid);
     if (!fp)
     {
         return -1;
     }
 
-    strcpy(res->name, tiles);
+    snprintf(res->name, sizeof(res->name), "%s", tiles);
     res->rlim = rlim;
     res->clusters = 0;
     res->rms = 0.0;
@@ -101,12 +242,14 @@ static int run_profiler(
             }
         }
     }
-    pclose(fp);
+    fclose(fp);
+    int status = 0;
+    waitpid(pid, &status, 0);
     clock_gettime(CLOCK_MONOTONIC, &end);
 
     res->wall_time = (end.tv_sec - start.tv_sec) * 1000.0 +
                      (end.tv_nsec - start.tv_nsec) / 1000000.0;
-    return 0;
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
 }
 
 int main(
@@ -133,22 +276,14 @@ int main(
         }
     }
 
-    if (!input_file)
+    if (!input_file || nsamples <= 0 || maxcl <= 0)
     {
         printf("Usage: %s <input_file> [-n <nsamples>] [-k <maxcl>]\n", argv[0]);
         return 1;
     }
 
-    char bin_path[256] = "build/gric-cluster";
-    struct stat st;
-    if (stat(bin_path, &st) != 0)
-    {
-        strcpy(bin_path, "./gric-cluster");
-        if (stat(bin_path, &st) != 0)
-        {
-            strcpy(bin_path, "gric-cluster");
-        }
-    }
+    char bin_path[PATH_MAX];
+    resolve_cluster_bin(argv[0], bin_path, sizeof(bin_path));
 
     printf(ANSI_BOLD_CYAN "Starting Parameter Calibration Utility (gric-tune)...\n"
            ANSI_COLOR_RESET);
@@ -157,25 +292,7 @@ int main(
     printf("Samples:       %d frames\n\n", nsamples);
 
     printf("Step 1: Running distance statistics scan...\n");
-    char cmd[512];
-    snprintf(cmd, sizeof(cmd), "%s -scandist %s -maxim %d 2>&1", bin_path, input_file, nsamples);
-    FILE *fp = popen(cmd, "r");
-    if (!fp)
-    {
-        fprintf(stderr, "Error: Failed to run command: %s\n", cmd);
-        return 1;
-    }
-    double median_dist = -1.0;
-    char line[1024];
-    while (fgets(line, sizeof(line), fp))
-    {
-        if (strstr(line, "Median:"))
-        {
-            sscanf(line, "Median: %lf", &median_dist);
-        }
-    }
-    pclose(fp);
-
+    double median_dist = scan_median_dist(bin_path, input_file, nsamples);
     if (median_dist < 0.0)
     {
         fprintf(stderr, "Error: Failed to extract median distance from scan.\n");
@@ -216,7 +333,7 @@ int main(
 
     printf("Step 5: Profiling Trajectory Fusion Lookback (2x2, H=1000)...\n");
     if (run_profiler(bin_path, input_file, "2x2", rlim_2x2, nsamples, maxcl,
-                     "\"-pred[2,1000,2]\"", &res_2x2_h1k) != 0)
+                     "-pred[2,1000,2]", &res_2x2_h1k) != 0)
     {
         fprintf(stderr, "Error profiling H=1000 configuration.\n");
         return 1;
@@ -224,7 +341,7 @@ int main(
 
     printf("Step 6: Profiling Trajectory Fusion Lookback (2x2, H=10000)...\n");
     if (run_profiler(bin_path, input_file, "2x2", rlim_2x2, nsamples, maxcl,
-                     "\"-pred[2,10000,2]\"", &res_2x2_h10k) != 0)
+                     "-pred[2,10000,2]", &res_2x2_h10k) != 0)
     {
         fprintf(stderr, "Error profiling H=10000 configuration.\n");
         return 1;

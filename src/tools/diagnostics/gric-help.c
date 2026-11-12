@@ -435,15 +435,18 @@ static const ProgramHelpDoc PROGRAM_DOCS[] = {
         .canonical_name = "gric-knn-avg",
         .aliases = {"knn-avg", "knn_avg", "gric-knn-avg", NULL},
         .banner = "gric-knn-avg - Reconstruct frames and averages using k-NN graphs",
-        .usage = "gric-knn-avg <input_data> <knn_graph_file> [options]",
+        .usage = "gric-knn-avg <knn_result_dir> <dataset_B> [options]",
         .description = "Computes k-NN locally weighted frame reconstructions and averaged\n"
-                       "  feature profiles using k-NN graph connectivity output.",
+                       "  feature profiles using k-NN indices/distances from <knn_result_dir>\n"
+                       "  applied to target dataset <dataset_B>.",
         .options =
-            "  -k <int>             Number of graph neighbors to average\n"
-            "  -weights <mode>      Weighting kernel (uniform|gaussian|inverse_dist)\n"
-            "  -o, --output <path>  Output destination for averaged frames",
+            "  -o <output_D>        Output destination file (default: <knn_dir>/knn_recon.bin)\n"
+            "  -w <mode>            Weighting kernel (uniform|idw, default: uniform)\n"
+            "  -alpha <float>       Inverse-distance power exponent (default: 1.0)\n"
+            "  -v                   Enable verbose reconstruction progress\n"
+            "  -h                   Display usage synopsis",
         .examples =
-            "  $ gric-knn-avg input.fits knn_graph.bin -k 10 -o reconstructed.fits"
+            "  $ gric-knn-avg knn_out/ target.bin -o reconstructed.bin -w idw -alpha 1.0"
     },
     {
         .canonical_name = "gric-dimdensity",
@@ -515,14 +518,13 @@ static const ProgramHelpDoc PROGRAM_DOCS[] = {
         .canonical_name = "gric-tune",
         .aliases = {"tune", "gric-tune", NULL},
         .banner = "gric-tune - Parameter search and tuning utility for gric-cluster",
-        .usage = "gric-tune <input_file> [options]",
-        .description = "Explores parameter spaces across datasets to identify optimal\n"
-                       "  hyperparameters for target clustering quality and throughput.",
+        .usage = "gric-tune <input_file> [-n <nsamples>] [-k <maxcl>]",
+        .description = "Profiles tiling grids and trajectory fusion horizons on <input_file>\n"
+                       "  to recommend clustering parameters.",
         .options =
-            "  -rlim_range <range>  Range of radius thresholds (min,max,step)\n"
-            "  -tm_range <range>    Range of transition matrix weights (min,max,step)\n"
-            "  -metric <type>       Optimization metric (speed|quality|balance)",
-        .examples = "  $ gric-tune dataset.txt -rlim_range 0.1,1.0,0.05"
+            "  -n <nsamples>        Number of frames to sample (default: 2000)\n"
+            "  -k <maxcl>           Maximum cluster capacity (default: 2000)",
+        .examples = "  $ gric-tune dataset.fits -n 2000 -k 2000"
     },
     {
         .canonical_name = "gric-cluster-analysis",
@@ -663,11 +665,17 @@ int main(
     char *argv[])
 {
     cli_colors_init();
+    fflush(stdout);
 
     FILE *tmp = tmpfile();
     if (tmp != NULL)
     {
         int saved_stdout = dup(STDOUT_FILENO);
+        if (saved_stdout < 0)
+        {
+            fclose(tmp);
+            return run_help(argc, argv);
+        }
         int tmp_fd = fileno(tmp);
         dup2(tmp_fd, STDOUT_FILENO);
 
@@ -681,19 +689,20 @@ int main(
         long sz = ftell(tmp);
         fseek(tmp, 0, SEEK_SET);
 
-        char *buf = malloc((size_t)sz + 1);
-        if (buf != NULL)
+        if (sz > 0)
         {
-            size_t read_bytes = fread(buf, 1, (size_t)sz, tmp);
-            buf[read_bytes] = '\0';
-            cli_print_pager(buf);
-            free(buf);
+            char *buf = malloc((size_t)sz + 1);
+            if (buf != NULL)
+            {
+                size_t read_bytes = fread(buf, 1, (size_t)sz, tmp);
+                buf[read_bytes] = '\0';
+                cli_print_pager(buf);
+                free(buf);
+            }
         }
         fclose(tmp);
         return res;
     }
-    else
-    {
-        return run_help(argc, argv);
-    }
+
+    return run_help(argc, argv);
 }

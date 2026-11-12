@@ -34,7 +34,7 @@ extern int    s_job_count;
  * ensure_tmux_session() - Ensure dedicated background tmux session is alive.
  * @config: Server configuration.
  *
- * Return: 0 on success, -1 on failure.
+ * Return: 1 on success, 0 on failure.
  */
 int ensure_tmux_session(
     const ServerConfig *config);
@@ -46,12 +46,18 @@ void stop_tmux_session(
     void);
 
 /**
- * format_shm_telemetry_json() - Read ImageStreamIO SHM telemetry into JSON string.
- * @shm_path: Path to shared memory file or name.
+ * server_reap_jobs() - Poll and reap completed background CLI and streamer processes.
+ */
+void server_reap_jobs(
+    void);
+
+/**
+ * format_shm_telemetry_json() - Read GRIC SHM telemetry into JSON string.
+ * @shm_path: Path or name of shared memory status file.
  * @out_buf:  Output JSON buffer.
  * @out_size: Output buffer capacity in bytes.
  *
- * Return: Number of bytes written, or -1 on error.
+ * Return: Number of bytes written (>0), or 0 on error.
  */
 int format_shm_telemetry_json(
     const char *shm_path,

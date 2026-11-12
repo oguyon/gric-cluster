@@ -11,14 +11,17 @@
  * - split_args: Helper to parse and split command line arguments.
  * - parse_metrics: Extracts and parses clustering performance metrics from log outputs.
  */
+#define _DEFAULT_SOURCE
 #include "benchmark.h"
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static const char *known_patterns[] =
@@ -133,12 +136,13 @@ void print_help(
  * @param log_path Path to the log file (or "/dev/null").
  * @return 0 on success, non-zero on failure.
  */
-int run_command_redirect(
+int run_command_timed(
     const char  *path,
     char *const  argv[],
-    const char  *log_path)
+    const char  *log_path,
+    double      *out_wall_ms,
+    long        *out_maxrss_kb)
 {
-    /* Print the command in color to stdout */
     printf("%sCMD:%s", ANSI_BOLD_CYAN, ANSI_COLOR_RESET);
     for (int ii = 0; argv[ii] != NULL; ii++)
     {
@@ -153,6 +157,10 @@ int run_command_redirect(
     }
     printf("\n");
 
+    struct timespec t0 = {0, 0};
+    struct timespec t1 = {0, 0};
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+
     pid_t pid = fork();
     if (pid < 0)
     {
@@ -162,12 +170,11 @@ int run_command_redirect(
 
     if (pid == 0)
     {
-        /* Child process */
         int fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (fd < 0)
         {
             perror("open log file");
-            exit(1);
+            _exit(1);
         }
         dup2(fd, STDOUT_FILENO);
         dup2(fd, STDERR_FILENO);
@@ -175,15 +182,31 @@ int run_command_redirect(
 
         execvp(path, argv);
         perror("execvp");
-        exit(1);
+        _exit(1);
     }
 
-    /* Parent process */
-    int status;
-    if (waitpid(pid, &status, 0) < 0)
+    int           status = 0;
+    struct rusage ru;
+    memset(&ru, 0, sizeof(ru));
+    if (wait4(pid, &status, 0, &ru) < 0)
     {
-        perror("waitpid");
+        perror("wait4");
         return -1;
+    }
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+
+    if (out_wall_ms != NULL)
+    {
+        *out_wall_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
+                       (double)(t1.tv_nsec - t0.tv_nsec) / 1.0e6;
+    }
+    if (out_maxrss_kb != NULL)
+    {
+#if defined(__APPLE__)
+        *out_maxrss_kb = (long)(ru.ru_maxrss / 1024L);
+#else
+        *out_maxrss_kb = (long)ru.ru_maxrss;
+#endif
     }
 
     if (WIFEXITED(status))
@@ -191,6 +214,14 @@ int run_command_redirect(
         return WEXITSTATUS(status);
     }
     return -1;
+}
+
+int run_command_redirect(
+    const char  *path,
+    char *const  argv[],
+    const char  *log_path)
+{
+    return run_command_timed(path, argv, log_path, NULL, NULL);
 } // run_command_redirect
 
 /**
@@ -321,24 +352,18 @@ void parse_metrics(
     char        *out_clusters,
     char        *out_mem)
 {
+    snprintf(out_time, 64, "N/A");
+    snprintf(out_dists, 64, "N/A");
+    snprintf(out_dists_sample, 64, "N/A");
+    snprintf(out_dists_intercluster, 64, "N/A");
+    snprintf(out_clusters, 64, "N/A");
+    snprintf(out_mem, 64, "N/A");
+
     FILE *fp = fopen(log_path, "r");
     if (fp == NULL)
     {
-        strcpy(out_time, "N/A");
-        strcpy(out_dists, "N/A");
-        strcpy(out_dists_sample, "N/A");
-        strcpy(out_dists_intercluster, "N/A");
-        strcpy(out_clusters, "N/A");
-        strcpy(out_mem, "N/A");
         return;
     }
-
-    strcpy(out_time, "N/A");
-    strcpy(out_dists, "N/A");
-    strcpy(out_dists_sample, "N/A");
-    strcpy(out_dists_intercluster, "N/A");
-    strcpy(out_clusters, "N/A");
-    strcpy(out_mem, "N/A");
 
     char line[1024];
     while (fgets(line, sizeof(line), fp) != NULL)

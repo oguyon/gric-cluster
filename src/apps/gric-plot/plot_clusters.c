@@ -145,22 +145,17 @@ int main(
     }
 
     char queries_output_filename[1024];
-    strncpy(queries_output_filename, output_filename, sizeof(queries_output_filename) - 1);
-    queries_output_filename[sizeof(queries_output_filename) - 1] = '\0';
-    char *ext_q = strrchr(queries_output_filename, '.');
+    const char *ext_q = strrchr(output_filename, '.');
     if (ext_q != NULL)
     {
-        char temp_ext[64];
-        strncpy(temp_ext, ext_q, sizeof(temp_ext) - 1);
-        temp_ext[sizeof(temp_ext) - 1] = '\0';
-        strcpy(ext_q, ".queries");
-        strncat(queries_output_filename, temp_ext,
-                sizeof(queries_output_filename) - strlen(queries_output_filename) - 1);
+        int stem_len = (int)(ext_q - output_filename);
+        snprintf(queries_output_filename, sizeof(queries_output_filename),
+                 "%.*s.queries%s", stem_len, output_filename, ext_q);
     }
     else
     {
-        strncat(queries_output_filename, ".queries",
-                sizeof(queries_output_filename) - strlen(queries_output_filename) - 1);
+        snprintf(queries_output_filename, sizeof(queries_output_filename),
+                 "%s.queries", output_filename);
     }
 
     int ret = render_plots(points_filename, output_filename, queries_output_filename,

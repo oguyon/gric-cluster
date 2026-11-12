@@ -74,6 +74,83 @@ static void print_help(const char *progname)
     cli_print_color_mode();
 } // print_help
 
+#ifdef USE_IMAGESTREAMIO
+/**
+ * copy_slice_to_doubles() - Convert one ImageStreamIO slice of any dtype into @buffer.
+ */
+static int copy_slice_to_doubles(
+    const IMAGE *stream_image,
+    long         offset,
+    long         nelements,
+    double      *buffer)
+{
+    int dtype = stream_image->md[0].datatype;
+    switch (dtype)
+    {
+        case _DATATYPE_FLOAT:
+            for (long ii = 0; ii < nelements; ii++)
+            {
+                buffer[ii] = (double)((const float *)stream_image->array.F)[offset + ii];
+            }
+            return 0;
+        case _DATATYPE_DOUBLE:
+            memcpy(buffer, &((const double *)stream_image->array.D)[offset],
+                   (size_t)nelements * sizeof(double));
+            return 0;
+        case _DATATYPE_UINT8:
+            for (long ii = 0; ii < nelements; ii++)
+            {
+                buffer[ii] = (double)((const uint8_t *)stream_image->array.UI8)[offset + ii];
+            }
+            return 0;
+        case _DATATYPE_INT8:
+            for (long ii = 0; ii < nelements; ii++)
+            {
+                buffer[ii] = (double)((const int8_t *)stream_image->array.SI8)[offset + ii];
+            }
+            return 0;
+        case _DATATYPE_UINT16:
+            for (long ii = 0; ii < nelements; ii++)
+            {
+                buffer[ii] = (double)((const uint16_t *)stream_image->array.UI16)[offset + ii];
+            }
+            return 0;
+        case _DATATYPE_INT16:
+            for (long ii = 0; ii < nelements; ii++)
+            {
+                buffer[ii] = (double)((const int16_t *)stream_image->array.SI16)[offset + ii];
+            }
+            return 0;
+        case _DATATYPE_UINT32:
+            for (long ii = 0; ii < nelements; ii++)
+            {
+                buffer[ii] = (double)((const uint32_t *)stream_image->array.UI32)[offset + ii];
+            }
+            return 0;
+        case _DATATYPE_INT32:
+            for (long ii = 0; ii < nelements; ii++)
+            {
+                buffer[ii] = (double)((const int32_t *)stream_image->array.SI32)[offset + ii];
+            }
+            return 0;
+        case _DATATYPE_UINT64:
+            for (long ii = 0; ii < nelements; ii++)
+            {
+                buffer[ii] = (double)((const uint64_t *)stream_image->array.UI64)[offset + ii];
+            }
+            return 0;
+        case _DATATYPE_INT64:
+            for (long ii = 0; ii < nelements; ii++)
+            {
+                buffer[ii] = (double)((const int64_t *)stream_image->array.SI64)[offset + ii];
+            }
+            return 0;
+        default:
+            return -1;
+    }
+}
+#endif
+
 int main(
     int   argc,
     char *argv[])
@@ -195,84 +272,26 @@ int main(
             break;
         }
 
-        last_cnt0++;
+        last_cnt0 = __atomic_load_n(&stream_image.md[0].cnt0, __ATOMIC_ACQUIRE);
 
         long current_read_slice = 0;
         if (stream_image.md[0].naxis > 2)
         {
-            long depth = stream_image.md[0].size[2];
-            static long slice_idx = -1;
-            if (slice_idx == -1)
+            long     depth = (long)stream_image.md[0].size[2];
+            uint64_t c1 = __atomic_load_n(&stream_image.md[0].cnt1, __ATOMIC_ACQUIRE);
+            if (depth > 0)
             {
-                slice_idx = stream_image.md[0].cnt1;
+                current_read_slice = (c1 < (uint64_t)depth)
+                                         ? (long)c1
+                                         : (long)(c1 % (uint64_t)depth);
             }
-            else
-            {
-                slice_idx = (slice_idx + 1) % depth;
-            }
-
-            current_read_slice = slice_idx;
         }
 
         long offset = current_read_slice * nelements;
-        int dtype = stream_image.md[0].datatype;
-
-#define _DATATYPE_UINT8 1
-#define _DATATYPE_INT8 2
-#define _DATATYPE_UINT16 3
-#define _DATATYPE_INT16 4
-#define _DATATYPE_UINT32 5
-#define _DATATYPE_INT32 6
-#define _DATATYPE_UINT64 7
-#define _DATATYPE_INT64 8
-#define _DATATYPE_FLOAT 9
-#define _DATATYPE_DOUBLE 10
-
-        switch (dtype)
+        if (copy_slice_to_doubles(&stream_image, offset, nelements, buffer) != 0)
         {
-        case _DATATYPE_FLOAT:
-            for (long ii = 0; ii < nelements; ii++)
-            {
-                buffer[ii] = (double)((float *)stream_image.array.F)[offset + ii];
-            }
-            break;
-        case _DATATYPE_DOUBLE:
-            for (long ii = 0; ii < nelements; ii++)
-            {
-                buffer[ii] = ((double *)stream_image.array.D)[offset + ii];
-            }
-            break;
-        case _DATATYPE_UINT8:
-            for (long ii = 0; ii < nelements; ii++)
-            {
-                buffer[ii] = (double)((uint8_t *)stream_image.array.UI8)[offset + ii];
-            }
-            break;
-        case _DATATYPE_UINT16:
-            for (long ii = 0; ii < nelements; ii++)
-            {
-                buffer[ii] = (double)((uint16_t *)stream_image.array.UI16)[offset + ii];
-            }
-            break;
-        case _DATATYPE_INT16:
-            for (long ii = 0; ii < nelements; ii++)
-            {
-                buffer[ii] = (double)((int16_t *)stream_image.array.SI16)[offset + ii];
-            }
-            break;
-        case _DATATYPE_UINT32:
-            for (long ii = 0; ii < nelements; ii++)
-            {
-                buffer[ii] = (double)((uint32_t *)stream_image.array.UI32)[offset + ii];
-            }
-            break;
-        case _DATATYPE_INT32:
-            for (long ii = 0; ii < nelements; ii++)
-            {
-                buffer[ii] = (double)((int32_t *)stream_image.array.SI32)[offset + ii];
-            }
-            break;
-        default:
+            fprintf(stderr, "Error: Unsupported stream datatype %d\n",
+                    stream_image.md[0].datatype);
             break;
         }
 

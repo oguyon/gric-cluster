@@ -239,6 +239,45 @@ static int load_ascii_data(
     return 0;
 }
 
+/**
+ * pace_next_frame() - Sleep until @next_frame_time on CLOCK_MONOTONIC portably.
+ */
+static void pace_next_frame(
+    struct timespec *next_frame_time,
+    long long        us_per_frame)
+{
+    next_frame_time->tv_nsec += (long)(us_per_frame * 1000LL);
+    while (next_frame_time->tv_nsec >= 1000000000L)
+    {
+        next_frame_time->tv_sec += 1;
+        next_frame_time->tv_nsec -= 1000000000L;
+    }
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (now.tv_sec < next_frame_time->tv_sec ||
+        (now.tv_sec == next_frame_time->tv_sec && now.tv_nsec < next_frame_time->tv_nsec))
+    {
+#if defined(__linux__)
+        clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, next_frame_time, NULL);
+#else
+        struct timespec rel;
+        rel.tv_sec = next_frame_time->tv_sec - now.tv_sec;
+        rel.tv_nsec = next_frame_time->tv_nsec - now.tv_nsec;
+        if (rel.tv_nsec < 0)
+        {
+            rel.tv_sec -= 1;
+            rel.tv_nsec += 1000000000L;
+        }
+        nanosleep(&rel, NULL);
+#endif
+    }
+    else
+    {
+        *next_frame_time = now;
+    }
+}
+
 int main(
     int   argc,
     char *argv[])
@@ -479,25 +518,7 @@ int main(
             /* Absolute-time rate pacing (enforces maximum FPS ceiling without drift) */
             if (us_per_frame > 0)
             {
-                next_frame_time.tv_nsec += (long)(us_per_frame * 1000LL);
-                while (next_frame_time.tv_nsec >= 1000000000L)
-                {
-                    next_frame_time.tv_sec += 1;
-                    next_frame_time.tv_nsec -= 1000000000L;
-                }
-
-                struct timespec now;
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                if (now.tv_sec < next_frame_time.tv_sec ||
-                    (now.tv_sec == next_frame_time.tv_sec &&
-                     now.tv_nsec < next_frame_time.tv_nsec))
-                {
-                    clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next_frame_time, NULL);
-                }
-                else
-                {
-                    next_frame_time = now;
-                }
+                pace_next_frame(&next_frame_time, us_per_frame);
             }
 
             if (s_stop_requested)
@@ -574,6 +595,7 @@ int main(
     printf("\n%s[gric-txt2stream]%s Streaming finished: %ld frames streamed in %.3f s (%.1f FPS)\n",
            ansi_bold_green, ansi_reset, total_streamed, elapsed_sec, actual_fps);
 
+    ImageStreamIO_closeIm(&stream_image);
     free(data);
     return 0;
 #endif

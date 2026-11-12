@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static void print_usage(
     const char *progname)
@@ -48,6 +49,31 @@ static void print_help(
     printf("  %s-h, --help%s             Print this helper window\n",
            ansi_color_green, ansi_reset);
 } // print_help
+
+static void resolve_dir_defaults(
+    const char *dir_path,
+    char       *log_path,
+    char       *memb_path,
+    char       *dcc_path,
+    char       *anchors_path)
+{
+    if (dir_path == NULL)
+    {
+        return;
+    }
+    snprintf(log_path, 4096, "%s/cluster_run.log", dir_path);
+    if (access(log_path, R_OK) != 0)
+    {
+        snprintf(log_path, 4096, "%s/cluster.log", dir_path);
+    }
+    snprintf(memb_path, 4096, "%s/frame_membership.txt", dir_path);
+    if (access(memb_path, R_OK) != 0)
+    {
+        snprintf(memb_path, 4096, "%s/frame_membership.bin", dir_path);
+    }
+    snprintf(dcc_path, 4096, "%s/dcc.txt", dir_path);
+    snprintf(anchors_path, 4096, "%s/anchors.txt", dir_path);
+}
 
 int main(
     int    argc,
@@ -144,29 +170,23 @@ int main(
     char dcc_path[4096] = {0};
     char anchors_path[4096] = {0};
 
-    if (dir_path != NULL)
-    {
-        snprintf(log_path, sizeof(log_path), "%s/cluster_run.log", dir_path);
-        snprintf(memb_path, sizeof(memb_path), "%s/frame_membership.txt", dir_path);
-        snprintf(dcc_path, sizeof(dcc_path), "%s/dcc.txt", dir_path);
-        snprintf(anchors_path, sizeof(anchors_path), "%s/anchors.txt", dir_path);
-    }
+    resolve_dir_defaults(dir_path, log_path, memb_path, dcc_path, anchors_path);
 
     if (log_override != NULL)
     {
-        strncpy(log_path, log_override, sizeof(log_path) - 1);
+        snprintf(log_path, sizeof(log_path), "%s", log_override);
     }
     if (memb_override != NULL)
     {
-        strncpy(memb_path, memb_override, sizeof(memb_path) - 1);
+        snprintf(memb_path, sizeof(memb_path), "%s", memb_override);
     }
     if (dcc_override != NULL)
     {
-        strncpy(dcc_path, dcc_override, sizeof(dcc_path) - 1);
+        snprintf(dcc_path, sizeof(dcc_path), "%s", dcc_override);
     }
     if (anchors_override != NULL)
     {
-        strncpy(anchors_path, anchors_override, sizeof(anchors_path) - 1);
+        snprintf(anchors_path, sizeof(anchors_path), "%s", anchors_override);
     }
 
     AnalysisState state;

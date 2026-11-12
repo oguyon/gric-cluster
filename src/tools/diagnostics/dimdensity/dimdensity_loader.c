@@ -14,9 +14,43 @@
 #include <strings.h>
 #include <sys/stat.h>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #ifdef USE_CFITSIO
 #include <fitsio.h>
 #endif
+
+/**
+ * is_strict_int_tok() - Return 1 if token is a pure base-10 integer (no '.' or exponent).
+ */
+static int is_strict_int_tok(
+    const char *s,
+    size_t      len)
+{
+    size_t pos = 0;
+    if (len == 0)
+    {
+        return 0;
+    }
+    if (s[0] == '+' || s[0] == '-')
+    {
+        pos++;
+        if (pos >= len)
+        {
+            return 0;
+        }
+    }
+    for (; pos < len; pos++)
+    {
+        if (!isdigit((unsigned char)s[pos]))
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
 
 /**
  * compare_doubles() - Qsort comparator for sorting neighbor distances.
@@ -55,12 +89,25 @@ static void sort_distance_rows(
     }
 
     uint64_t n = data->num_samples;
-    int k = data->k_available;
+    int      k = data->k_available;
 
+#pragma omp parallel for schedule(static)
     for (uint64_t i = 0; i < n; i++)
     {
         double *row = &data->distances[i * (uint64_t)k];
-        qsort(row, (size_t)k, sizeof(double), compare_doubles);
+        int     sorted = 1;
+        for (int j = 1; j < k; j++)
+        {
+            if (row[j] < row[j - 1])
+            {
+                sorted = 0;
+                break;
+            }
+        }
+        if (!sorted)
+        {
+            qsort(row, (size_t)k, sizeof(double), compare_doubles);
+        }
     }
 }
 
@@ -332,6 +379,107 @@ static int load_fits_distances(
 #endif // USE_CFITSIO
 
 /**
+ * detect_ascii_layout() - Classify first data row into (has_id, is_paired, k_detected).
+ */
+static void detect_ascii_layout(
+    const char *line_start,
+    int        *has_id,
+    int        *is_paired,
+    int        *k_out)
+{
+    const char *tok_ptr[4096];
+    size_t      tok_len[4096];
+    int         ntok = 0;
+    const char *cur = line_start;
+
+    while (*cur != '\0' && ntok < 4096)
+    {
+        while (isspace((unsigned char)*cur))
+        {
+            cur++;
+        }
+        if (*cur == '\0' || *cur == '#')
+        {
+            break;
+        }
+        const char *beg = cur;
+        while (*cur != '\0' && !isspace((unsigned char)*cur))
+        {
+            cur++;
+        }
+        tok_ptr[ntok] = beg;
+        tok_len[ntok] = (size_t)(cur - beg);
+        ntok++;
+    }
+
+    *has_id = 0;
+    *is_paired = 0;
+    *k_out = ntok;
+    if (ntok <= 1)
+    {
+        return;
+    }
+
+    int tok0_int = is_strict_int_tok(tok_ptr[0], tok_len[0]);
+    if (tok0_int && ntok >= 3 && (ntok - 1) % 2 == 0)
+    {
+        int odd_all_int = 1;
+        int even_any_flt = 0;
+        for (int t = 1; t < ntok; t += 2)
+        {
+            if (!is_strict_int_tok(tok_ptr[t], tok_len[t]))
+            {
+                odd_all_int = 0;
+                break;
+            }
+            if (!is_strict_int_tok(tok_ptr[t + 1], tok_len[t + 1]))
+            {
+                even_any_flt = 1;
+            }
+        }
+        if (odd_all_int && even_any_flt)
+        {
+            *has_id = 1;
+            *is_paired = 1;
+            *k_out = (ntok - 1) / 2;
+            return;
+        }
+    }
+
+    if (tok0_int && ntok >= 2 && ntok % 2 == 0)
+    {
+        int even_all_int = 1;
+        int odd_all_flt = 1;
+        for (int t = 0; t < ntok; t += 2)
+        {
+            if (!is_strict_int_tok(tok_ptr[t], tok_len[t]))
+            {
+                even_all_int = 0;
+                break;
+            }
+            if (is_strict_int_tok(tok_ptr[t + 1], tok_len[t + 1]))
+            {
+                odd_all_flt = 0;
+            }
+        }
+        if (even_all_int && odd_all_flt)
+        {
+            *has_id = 0;
+            *is_paired = 1;
+            *k_out = ntok / 2;
+            return;
+        }
+    }
+
+    if (tok0_int && !is_strict_int_tok(tok_ptr[1], tok_len[1]))
+    {
+        *has_id = 1;
+        *is_paired = 0;
+        *k_out = ntok - 1;
+    }
+}
+
+/**
  * load_ascii_distances() - Load distances from formatted ASCII text table.
  * @path:    Path to ASCII file.
  * @data:    Pointer to KnnDistanceData structure.
@@ -351,11 +499,12 @@ static int load_ascii_distances(
         return -1;
     }
 
-    char line[65536];
+    char     line[65536];
     uint64_t count = 0;
-    int k_detected = 0;
+    int      k_detected = 0;
+    int      has_id = 0;
+    int      is_paired = 0;
 
-    // First pass: detect k and count sample rows
     while (fgets(line, sizeof(line), fp) != NULL)
     {
         char *p = line;
@@ -367,40 +516,12 @@ static int load_ascii_distances(
         {
             continue;
         }
-
         if (k_detected == 0)
         {
-            // Tokenize first data line to determine column structure
-            char line_copy[65536];
-            strncpy(line_copy, p, sizeof(line_copy) - 1);
-            line_copy[sizeof(line_copy) - 1] = '\0';
-
-            int token_count = 0;
-            char *tok = strtok(line_copy, " \t\r\n");
-            while (tok != NULL)
-            {
-                token_count++;
-                tok = strtok(NULL, " \t\r\n");
-            }
-
-            // If format is [id, n1, d1, n2, d2, ...], token_count is 1 + 2*k
-            if (token_count > 1 && (token_count - 1) % 2 == 0)
-            {
-                k_detected = (token_count - 1) / 2;
-            }
-            else if (token_count > 1)
-            {
-                // Format is [id, d1, d2, ...] or [d1, d2, ...]
-                k_detected = token_count - 1;
-            }
-            else
-            {
-                k_detected = 1;
-            }
-        } // if (k_detected == 0)
-
+            detect_ascii_layout(p, &has_id, &is_paired, &k_detected);
+        }
         count++;
-    } // while (fgets)
+    }
 
     if (count == 0 || k_detected <= 0)
     {
@@ -422,48 +543,46 @@ static int load_ascii_distances(
     uint64_t row_idx = 0;
     while (fgets(line, sizeof(line), fp) != NULL && row_idx < count)
     {
-        char *p = line;
-        while (isspace((unsigned char)*p))
+        char *cur = line;
+        while (isspace((unsigned char)*cur))
         {
-            p++;
+            cur++;
         }
-        if (*p == '#' || *p == '\0')
-        {
-            continue;
-        }
-
-        char *tok = strtok(p, " \t\r\n");
-        if (tok == NULL)
+        if (*cur == '#' || *cur == '\0')
         {
             continue;
         }
 
-        // Check if line format is [id, n1, d1, n2, d2, ...]
-        // By reading tokens sequentially
+        char *end = NULL;
+        if (has_id)
+        {
+            (void)strtod(cur, &end);
+            if (end == cur)
+            {
+                continue;
+            }
+            cur = end;
+        }
+
         double *row_dist = &data->distances[row_idx * (uint64_t)k_detected];
-
-        // Skip sample id token
         for (int j = 0; j < k_detected; j++)
         {
-            char *tok_neighbor = strtok(NULL, " \t\r\n");
-            char *tok_dist = strtok(NULL, " \t\r\n");
-
-            if (tok_neighbor != NULL && tok_dist != NULL)
+            if (is_paired)
             {
-                row_dist[j] = atof(tok_dist);
+                (void)strtod(cur, &end);
+                if (end == cur)
+                {
+                    row_dist[j] = 0.0;
+                    continue;
+                }
+                cur = end;
             }
-            else if (tok_neighbor != NULL)
-            {
-                row_dist[j] = atof(tok_neighbor);
-            }
-            else
-            {
-                row_dist[j] = 0.0;
-            }
+            double val = strtod(cur, &end);
+            row_dist[j] = (end != cur) ? val : 0.0;
+            cur = end;
         }
-
         row_idx++;
-    } // while (fgets)
+    }
 
     fclose(fp);
     data->num_samples = row_idx;

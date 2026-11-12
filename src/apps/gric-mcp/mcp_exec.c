@@ -56,6 +56,20 @@ static void close_inherited_fds(void)
     }
 } // close_inherited_fds
 
+static int normalize_wait_status(
+    int status)
+{
+    if (WIFEXITED(status))
+    {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status))
+    {
+        return 128 + WTERMSIG(status);
+    }
+    return status;
+} // normalize_wait_status
+
 int mcp_exec_capture(
     const char *const argv[],
     char              *out,
@@ -199,17 +213,25 @@ int mcp_exec_capture(
 
     if (timed_out)
     {
+        int raw_status = 0;
+        pid_t reaped = 0;
         kill(pid, SIGTERM);
         struct timespec sleep_ts = { .tv_sec = 0, .tv_nsec = 50000000 }; /* 50ms */
         nanosleep(&sleep_ts, NULL);
-        if (waitpid(pid, exit_status, WNOHANG) == 0)
+        reaped = waitpid(pid, &raw_status, WNOHANG);
+        if (reaped == 0)
         {
             nanosleep(&sleep_ts, NULL);
-            if (waitpid(pid, exit_status, WNOHANG) == 0)
+            reaped = waitpid(pid, &raw_status, WNOHANG);
+            if (reaped == 0)
             {
                 kill(pid, SIGKILL);
-                waitpid(pid, exit_status, 0);
+                reaped = waitpid(pid, &raw_status, 0);
             }
+        }
+        if (exit_status != NULL)
+        {
+            *exit_status = (reaped > 0) ? normalize_wait_status(raw_status) : 124;
         }
         return -2;
     }
@@ -225,18 +247,7 @@ int mcp_exec_capture(
 
     if (exit_status != NULL)
     {
-        if (WIFEXITED(status))
-        {
-            *exit_status = WEXITSTATUS(status);
-        }
-        else if (WIFSIGNALED(status))
-        {
-            *exit_status = 128 + WTERMSIG(status);
-        }
-        else
-        {
-            *exit_status = status;
-        }
+        *exit_status = normalize_wait_status(status);
     }
 
     return 0;
@@ -309,6 +320,72 @@ int mcp_exec_spawn_detached(
     return 0;
 } // mcp_exec_spawn_detached
 
+static int find_process_ps_fallback(
+    const char *exe_basename,
+    const char *token,
+    pid_t      *pid_out)
+{
+    char *ps_buf = malloc(65536);
+    if (ps_buf == NULL)
+    {
+        return -1;
+    }
+    const char *const argv[] = {"ps", "-ax", "-o", "pid=,command=", NULL};
+    int st = 0;
+    if (mcp_exec_capture(argv, ps_buf, 65536, 3000, &st) != 0 || st != 0)
+    {
+        free(ps_buf);
+        return -1;
+    }
+
+    pid_t self_pid = getpid();
+    char *saveptr = NULL;
+    for (char *line = strtok_r(ps_buf, "\r\n", &saveptr);
+         line != NULL;
+         line = strtok_r(NULL, "\r\n", &saveptr))
+    {
+        char *end = NULL;
+        long pval = strtol(line, &end, 10);
+        if (end == line || pval <= 0 || (pid_t)pval == self_pid)
+        {
+            continue;
+        }
+        while (*end == ' ' || *end == '\t')
+        {
+            end++;
+        }
+        char first_tok[512];
+        size_t ti = 0;
+        while (end[ti] != '\0' && end[ti] != ' ' && ti < sizeof(first_tok) - 1)
+        {
+            first_tok[ti] = end[ti];
+            ti++;
+        }
+        first_tok[ti] = '\0';
+        if (exe_basename != NULL)
+        {
+            const char *base = strrchr(first_tok, '/');
+            base = (base != NULL) ? base + 1 : first_tok;
+            if (strcmp(base, exe_basename) != 0)
+            {
+                continue;
+            }
+        }
+        if (token != NULL && strstr(end, token) == NULL)
+        {
+            continue;
+        }
+        if (pid_out != NULL)
+        {
+            *pid_out = (pid_t)pval;
+        }
+        free(ps_buf);
+        return 0;
+    }
+    free(ps_buf);
+    return -1;
+} // find_process_ps_fallback
+
 int mcp_find_process(
     const char *exe_basename,
     const char *token,
@@ -317,7 +394,7 @@ int mcp_find_process(
     DIR *proc = opendir("/proc");
     if (proc == NULL)
     {
-        return -1;
+        return find_process_ps_fallback(exe_basename, token, pid_out);
     }
 
     pid_t self_pid = getpid();

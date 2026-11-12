@@ -451,6 +451,10 @@ int run_status_watch(
                 elapsed_sec = 0.01;
             }
             long clk_tck = sysconf(_SC_CLK_TCK);
+            if (clk_tck <= 0)
+            {
+                clk_tck = 100;
+            }
 
             pid_t p_pid = (pid_t)status->pid;
             if (is_pid_alive(p_pid))
@@ -512,18 +516,12 @@ int run_status_watch(
                     int oldest_idx = (fps_history_count == FPS_SAMPLES) ? fps_history_index : 0;
                     int latest_idx = (fps_history_index - 1 + FPS_SAMPLES) % FPS_SAMPLES;
 
-                    double dt = fps_history[latest_idx].time - fps_history[oldest_idx].time;
-                    uint64_t dp = fps_history[latest_idx].processed -
-                                  fps_history[oldest_idx].processed;
+                    double   dt = fps_history[latest_idx].time - fps_history[oldest_idx].time;
+                    uint64_t latest_p = fps_history[latest_idx].processed;
+                    uint64_t oldest_p = fps_history[oldest_idx].processed;
+                    uint64_t dp = (latest_p >= oldest_p) ? (latest_p - oldest_p) : 0;
 
-                    if (dt > 0.001)
-                    {
-                        inst_fps = (double)dp / dt;
-                    }
-                    else
-                    {
-                        inst_fps = 0.0;
-                    }
+                    inst_fps = (dt > 0.001 && latest_p >= oldest_p) ? ((double)dp / dt) : 0.0;
                 }
                 else
                 {

@@ -48,6 +48,60 @@ double last_cum_s4   = 0.0;
 double last_cum_s5   = 0.0;
 double last_cum_ref  = 0.0;
 
+static int open_status_shm_fd(
+    const char *path)
+{
+    int oflags = O_RDONLY | O_NONBLOCK;
+#ifdef O_NOFOLLOW
+    oflags |= O_NOFOLLOW;
+#endif
+    int fd = open(path, oflags);
+    if (fd >= 0)
+    {
+        return fd;
+    }
+
+    const char *milk_dir = getenv("MILK_SHM_DIR");
+    if (milk_dir != NULL && milk_dir[0] != '\0')
+    {
+        char mpath[1024];
+        snprintf(mpath, sizeof(mpath), "%s/fps.%s.status.shm", milk_dir, path);
+        fd = open(mpath, oflags);
+        if (fd >= 0)
+        {
+            return fd;
+        }
+        snprintf(mpath, sizeof(mpath), "%s/%s", milk_dir, path);
+        fd = open(mpath, oflags);
+        if (fd >= 0)
+        {
+            return fd;
+        }
+    }
+
+    const char *candidates[] = {
+        "/dev/shm/fps.%s.status.shm",
+        "/milk/shm/fps.%s.status.shm",
+        "/dev/shm/gric.%s.status.shm",
+        "/dev/shm/%s.status.shm",
+        "/dev/shm/%s",
+        "/milk/shm/%s",
+        "/tmp/fps.%s.status.shm",
+        NULL
+    };
+    for (int p = 0; candidates[p] != NULL; p++)
+    {
+        char test_path[1024];
+        snprintf(test_path, sizeof(test_path), candidates[p], path);
+        fd = open(test_path, oflags);
+        if (fd >= 0)
+        {
+            return fd;
+        }
+    }
+    return -1;
+}
+
 int main(
     int   argc,
     char *argv[])
@@ -136,38 +190,7 @@ int main(
 
     ov_detect_color_level(help_mono);
 
-    char resolved_path[1024];
-    strncpy(resolved_path, path, sizeof(resolved_path) - 1);
-    resolved_path[sizeof(resolved_path) - 1] = '\0';
-
-    int fd = open(resolved_path, O_RDONLY);
-    if (fd < 0)
-    {
-        /* Try candidate paths for convenience if a simple name was provided */
-        const char *candidates[] = {
-            "/dev/shm/fps.%s.status.shm",
-            "/milk/shm/fps.%s.status.shm",
-            "/dev/shm/gric.%s.status.shm",
-            "/dev/shm/%s.status.shm",
-            "/dev/shm/%s",
-            "/milk/shm/%s",
-            "/tmp/fps.%s.status.shm",
-            NULL
-        };
-        for (int p = 0; candidates[p] != NULL; p++)
-        {
-            char test_path[1024];
-            snprintf(test_path, sizeof(test_path), candidates[p], path);
-            fd = open(test_path, O_RDONLY);
-            if (fd >= 0)
-            {
-                strncpy(resolved_path, test_path, sizeof(resolved_path) - 1);
-                resolved_path[sizeof(resolved_path) - 1] = '\0';
-                break;
-            }
-        }
-    }
-
+    int fd = open_status_shm_fd(path);
     if (fd < 0)
     {
         fprintf(stderr, "Failed to open status SHM file or FPS name '%s': %s\n",
@@ -176,9 +199,9 @@ int main(
     }
 
     struct stat st;
-    if (fstat(fd, &st) < 0)
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode))
     {
-        perror("Failed to stat status SHM file");
+        fprintf(stderr, "Error: Status SHM target is not a regular file.\n");
         close(fd);
         return 1;
     }

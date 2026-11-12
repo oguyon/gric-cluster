@@ -5,48 +5,86 @@
 
 #include "mcp_tools.h"
 #include "mcp_registry.h"
+#include "format/gric_bin_io.h"
 #include "gric-cluster-analysis/analysis_state.h"
 #include <ctype.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#include <sys/stat.h>
 
 /**
- * find_file_variant() - Locate an analysis file with common naming conventions.
+ * find_reg_file_candidates() - Locate a regular analysis file across candidate names.
  */
-static int find_file_variant(
-    const char *base_dir,
-    const char *primary_name,
-    const char *alt_name,
-    char       *out_path,
-    size_t      out_size)
+static int find_reg_file_candidates(
+    const char        *base_dir,
+    const char *const  candidates[],
+    char              *out_path,
+    size_t             out_size)
 {
-    snprintf(out_path, out_size, "%s/%s", base_dir, primary_name);
-    if (access(out_path, R_OK) == 0)
-    {
-        return 0;
-    }
-
-    if (alt_name != NULL)
-    {
-        snprintf(out_path, out_size, "%s/%s", base_dir, alt_name);
-        if (access(out_path, R_OK) == 0)
-        {
-            return 0;
-        }
-    }
-
-    /* Try base_dir directly as the file if it matches extension */
-    if (access(base_dir, R_OK) == 0)
+    struct stat st;
+    if (stat(base_dir, &st) == 0 && S_ISREG(st.st_mode))
     {
         snprintf(out_path, out_size, "%s", base_dir);
         return 0;
     }
 
+    for (size_t ii = 0; candidates[ii] != NULL; ii++)
+    {
+        snprintf(out_path, out_size, "%s/%s", base_dir, candidates[ii]);
+        if (stat(out_path, &st) == 0 && S_ISREG(st.st_mode))
+        {
+            return 0;
+        }
+    }
     return -1;
-}
+} // find_reg_file_candidates
+
+/**
+ * ingest_run_state() - Load log, membership, and cluster count fallbacks from a run dir.
+ */
+static void ingest_run_state(
+    const char    *resolved_dir,
+    AnalysisState *state)
+{
+    static const char *const log_cands[] = {
+        "cluster_run.log", "cluster.log", "job.log", "clustering.log", NULL
+    };
+    static const char *const mem_cands[] = {
+        "frame_membership.bin", "frame_membership.txt",
+        "membership.txt", "membership.dat", NULL
+    };
+    static const char *const cnt_cands[] = {
+        "cluster_counts.bin", "cluster_counts.txt", NULL
+    };
+
+    char path_buf[1024];
+    if (find_reg_file_candidates(resolved_dir, log_cands, path_buf, sizeof(path_buf)) == 0)
+    {
+        parse_log_file(path_buf, state);
+    }
+    if (find_reg_file_candidates(resolved_dir, mem_cands, path_buf, sizeof(path_buf)) == 0)
+    {
+        parse_membership_file(path_buf, state);
+    }
+    if (state->num_clusters <= 0 &&
+        find_reg_file_candidates(resolved_dir, cnt_cands, path_buf, sizeof(path_buf)) == 0)
+    {
+        FILE *fp = fopen(path_buf, "rb");
+        if (fp != NULL)
+        {
+            gric_bin_header_t hdr;
+            if (gric_bin_read_header(fp, &hdr, NULL) == 0)
+            {
+                state->num_clusters = (int)hdr.num_elements;
+            }
+            fclose(fp);
+        }
+    }
+    compute_derived_stats(state);
+} // ingest_run_state
 
 /**
  * compute_ari() - Calculate the Adjusted Rand Index between two cluster assignments.
@@ -216,41 +254,8 @@ int mcp_tool_compare_runs(
     init_state(&state_a);
     init_state(&state_b);
 
-    /* Ingest Run A */
-    char path_log_a[512];
-    char path_mem_a[512];
-    if (find_file_variant(
-            resolved_a, "job.log", "clustering.log",
-            path_log_a, sizeof(path_log_a)) == 0)
-    {
-        parse_log_file(path_log_a, &state_a);
-    }
-    if (find_file_variant(
-            resolved_a, "membership.txt", "membership.dat",
-            path_mem_a, sizeof(path_mem_a)) == 0)
-    {
-        parse_membership_file(path_mem_a, &state_a);
-    }
-
-    /* Ingest Run B */
-    char path_log_b[512];
-    char path_mem_b[512];
-    if (find_file_variant(
-            resolved_b, "job.log", "clustering.log",
-            path_log_b, sizeof(path_log_b)) == 0)
-    {
-        parse_log_file(path_log_b, &state_b);
-    }
-    if (find_file_variant(
-            resolved_b, "membership.txt", "membership.dat",
-            path_mem_b, sizeof(path_mem_b)) == 0)
-    {
-        parse_membership_file(path_mem_b, &state_b);
-    }
-
-    /* Compute derived statistics if assignments are present */
-    compute_derived_stats(&state_a);
-    compute_derived_stats(&state_b);
+    ingest_run_state(resolved_a, &state_a);
+    ingest_run_state(resolved_b, &state_b);
 
     /* Assignment comparison */
     double agreement_pct = 100.0;
@@ -363,6 +368,200 @@ int mcp_tool_compare_runs(
 } // mcp_tool_compare_runs
 
 /**
+ * load_bin_anchor_row() - Decode centroid coordinates for target_cid from anchors.bin.
+ */
+static int load_bin_anchor_row(
+    FILE        *fc,
+    int          target_cid,
+    int         *out_dim,
+    double      *out_norm,
+    cJSON       *coords_sample)
+{
+    gric_bin_header_t hdr;
+    if (gric_bin_read_header(fc, &hdr, NULL) != 0 || (uint64_t)target_cid >= hdr.dims[0])
+    {
+        return -1;
+    }
+    size_t dim = 1;
+    for (uint16_t ax = 1; ax < hdr.ndim && ax < 4; ax++)
+    {
+        dim *= (size_t)hdr.dims[ax];
+    }
+    size_t elem_sz = gric_bin_data_type_size((gric_bin_data_type_t)hdr.data_type);
+    if (dim == 0 || elem_sz == 0 ||
+        fseek(fc, (long)((size_t)target_cid * dim * elem_sz), SEEK_CUR) != 0)
+    {
+        return -1;
+    }
+
+    double norm_sq = 0.0;
+    for (size_t d = 0; d < dim; d++)
+    {
+        double val = 0.0;
+        if (hdr.data_type == GRIC_BIN_DTYPE_FLOAT32)
+        {
+            float vf = 0.0f;
+            if (fread(&vf, sizeof(vf), 1, fc) != 1)
+            {
+                return -1;
+            }
+            val = (double)vf;
+        }
+        else if (hdr.data_type == GRIC_BIN_DTYPE_FLOAT64)
+        {
+            if (fread(&val, sizeof(val), 1, fc) != 1)
+            {
+                return -1;
+            }
+        }
+        else
+        {
+            return -1;
+        }
+        norm_sq += val * val;
+        if (d < 8)
+        {
+            cJSON_AddItemToArray(coords_sample, cJSON_CreateNumber(val));
+        }
+    }
+    *out_dim = (int)dim;
+    *out_norm = sqrt(norm_sq);
+    return 0;
+} // load_bin_anchor_row
+
+/**
+ * load_cluster_centroid_geom() - Read centroid dimension, norm, and sample coords.
+ */
+static void load_cluster_centroid_geom(
+    const char *resolved_dir,
+    int         target_cid,
+    int        *out_dim,
+    double     *out_norm,
+    cJSON      *coords_sample)
+{
+    static const char *const cent_cands[] = {
+        "anchors.bin", "anchors.txt", "clusters.txt", "clusters.dat", NULL
+    };
+    char cent_path[1024];
+    if (find_reg_file_candidates(resolved_dir, cent_cands, cent_path, sizeof(cent_path)) != 0)
+    {
+        return;
+    }
+    FILE *fc = fopen(cent_path, "rb");
+    if (fc == NULL)
+    {
+        return;
+    }
+    char magic[4];
+    if (fread(magic, 1, 4, fc) == 4 && memcmp(magic, GRIC_BIN_MAGIC, 4) == 0)
+    {
+        rewind(fc);
+        load_bin_anchor_row(fc, target_cid, out_dim, out_norm, coords_sample);
+        fclose(fc);
+        return;
+    }
+    rewind(fc);
+
+    char line[65536];
+    int curr_line = 0;
+    while (fgets(line, sizeof(line), fc) != NULL)
+    {
+        char *p = line;
+        while (*p && isspace((unsigned char)*p))
+        {
+            p++;
+        }
+        if (*p == '\0' || *p == '#')
+        {
+            continue;
+        }
+        if (curr_line == target_cid)
+        {
+            double norm_sq = 0.0;
+            int dim = 0;
+            while (*p != '\0')
+            {
+                char *end = NULL;
+                double val = strtod(p, &end);
+                if (end == p)
+                {
+                    break;
+                }
+                norm_sq += val * val;
+                dim++;
+                if (dim <= 8)
+                {
+                    cJSON_AddItemToArray(coords_sample, cJSON_CreateNumber(val));
+                }
+                p = end;
+            }
+            *out_dim = dim;
+            *out_norm = sqrt(norm_sq);
+            break;
+        }
+        curr_line++;
+    }
+    fclose(fc);
+} // load_cluster_centroid_geom
+
+/**
+ * load_cluster_max_radius() - Read cluster max radius from cluster_radii.bin or .txt.
+ */
+static int load_cluster_max_radius(
+    const char *resolved_dir,
+    int         target_cid,
+    double     *out_radius)
+{
+    static const char *const rad_cands[] = {
+        "cluster_radii.bin", "cluster_radii.txt", NULL
+    };
+    char rad_path[1024];
+    if (find_reg_file_candidates(resolved_dir, rad_cands, rad_path, sizeof(rad_path)) != 0)
+    {
+        return -1;
+    }
+    FILE *fp = fopen(rad_path, "rb");
+    if (fp == NULL)
+    {
+        return -1;
+    }
+    gric_bin_header_t hdr;
+    if (gric_bin_read_header(fp, &hdr, NULL) == 0 && (uint64_t)target_cid < hdr.num_elements)
+    {
+        if (hdr.data_type == GRIC_BIN_DTYPE_FLOAT32 &&
+            fseek(fp, (long)((size_t)target_cid * sizeof(float)), SEEK_CUR) == 0)
+        {
+            float r = 0.0f;
+            if (fread(&r, sizeof(r), 1, fp) == 1)
+            {
+                *out_radius = (double)r;
+                fclose(fp);
+                return 0;
+            }
+        }
+        fclose(fp);
+        return -1;
+    }
+    rewind(fp);
+    char line[512];
+    while (fgets(line, sizeof(line), fp) != NULL)
+    {
+        int cid = -1;
+        int cnt = 0;
+        double rad = 0.0;
+        if (line[0] != '#' && sscanf(line, "%d %d %lf", &cid, &cnt, &rad) == 3 &&
+            cid == target_cid)
+        {
+            *out_radius = rad;
+            fclose(fp);
+            return 0;
+        }
+    }
+    fclose(fp);
+    return -1;
+} // load_cluster_max_radius
+
+/**
  * mcp_tool_cluster_detail() - Deep inspection of a specific cluster's geometry and dynamics.
  */
 int mcp_tool_cluster_detail(
@@ -400,10 +599,12 @@ int mcp_tool_cluster_detail(
     AnalysisState state;
     init_state(&state);
 
-    char mem_path[512];
-    if (find_file_variant(
-            resolved_dir, "membership.txt", "membership.dat",
-            mem_path, sizeof(mem_path)) != 0)
+    static const char *const mem_cands[] = {
+        "frame_membership.bin", "frame_membership.txt",
+        "membership.txt", "membership.dat", NULL
+    };
+    char mem_path[1024];
+    if (find_reg_file_candidates(resolved_dir, mem_cands, mem_path, sizeof(mem_path)) != 0)
     {
         free_state(&state);
         cJSON_AddStringToObject(res, "error", "membership file not found in run_dir");
@@ -417,12 +618,9 @@ int mcp_tool_cluster_detail(
         return -1;
     }
 
-    /* Compute member stats, lifetimes, and transitions */
     long member_count = 0;
     long birth_frame = -1;
     long death_frame = -1;
-
-    /* Transition frequency tracking (top outgoing / incoming) */
     int max_seen_cid = 0;
     for (long t = 0; t < state.assignments_count; t++)
     {
@@ -452,25 +650,29 @@ int mcp_tool_cluster_detail(
     int trans_capacity = max_seen_cid + 1;
     long *out_trans = (long *)calloc((size_t)trans_capacity, sizeof(long));
     long *in_trans = (long *)calloc((size_t)trans_capacity, sizeof(long));
+    if (out_trans == NULL || in_trans == NULL)
+    {
+        free(out_trans);
+        free(in_trans);
+        free_state(&state);
+        cJSON_AddStringToObject(res, "error", "Memory allocation failed");
+        return -1;
+    }
 
-    for (long t = 0; t < state.assignments_count; t++)
+    for (long t = 1; t < state.assignments_count; t++)
     {
         int c = state.assignments[t];
-        if (t > 0)
+        int prev_c = state.assignments[t - 1];
+        if (prev_c == target_cid && c != target_cid && c >= 0 && c < trans_capacity)
         {
-            int prev_c = state.assignments[t - 1];
-            if (prev_c == target_cid && c != target_cid && c < trans_capacity)
-            {
-                out_trans[c]++;
-            }
-            if (c == target_cid && prev_c != target_cid && prev_c < trans_capacity)
-            {
-                in_trans[prev_c]++;
-            }
+            out_trans[c]++;
+        }
+        if (c == target_cid && prev_c != target_cid && prev_c >= 0 && prev_c < trans_capacity)
+        {
+            in_trans[prev_c]++;
         }
     }
 
-    /* Find top transition targets */
     int top_out_cid = -1;
     long top_out_count = 0;
     int top_in_cid = -1;
@@ -498,50 +700,13 @@ int mcp_tool_cluster_detail(
                             ((double)member_count / (double)temporal_span * 100.0) : 100.0;
     double pop_pct = (double)member_count / (double)state.assignments_count * 100.0;
 
-    /* Check centroid file */
-    char cent_path[512];
     double centroid_norm = 0.0;
+    double max_radius = 0.0;
     int cent_dim = 0;
     cJSON *coords_sample = cJSON_CreateArray();
-
-    if (find_file_variant(
-            resolved_dir, "clusters.txt", "clusters.dat",
-            cent_path, sizeof(cent_path)) == 0)
-    {
-        FILE *fc = fopen(cent_path, "r");
-        if (fc != NULL)
-        {
-            char line[65536];
-            int curr_line = 0;
-            while (fgets(line, sizeof(line), fc) != NULL)
-            {
-                if (curr_line == target_cid)
-                {
-                    char *p = line;
-                    while (*p != '\0')
-                    {
-                        char *end = NULL;
-                        double val = strtod(p, &end);
-                        if (end == p)
-                        {
-                            break;
-                        }
-                        centroid_norm += val * val;
-                        cent_dim++;
-                        if (cent_dim <= 8)
-                        {
-                            cJSON_AddItemToArray(coords_sample, cJSON_CreateNumber(val));
-                        }
-                        p = end;
-                    }
-                    centroid_norm = sqrt(centroid_norm);
-                    break;
-                }
-                curr_line++;
-            }
-            fclose(fc);
-        }
-    }
+    load_cluster_centroid_geom(
+        resolved_dir, target_cid, &cent_dim, &centroid_norm, coords_sample);
+    int has_rad = (load_cluster_max_radius(resolved_dir, target_cid, &max_radius) == 0);
 
     cJSON_AddNumberToObject(res, "cluster_id", target_cid);
     cJSON_AddNumberToObject(res, "member_frames", (double)member_count);
@@ -568,6 +733,10 @@ int mcp_tool_cluster_detail(
     cJSON *geom = cJSON_CreateObject();
     cJSON_AddNumberToObject(geom, "dimension", cent_dim);
     cJSON_AddNumberToObject(geom, "centroid_l2_norm", centroid_norm);
+    if (has_rad)
+    {
+        cJSON_AddNumberToObject(geom, "max_radius", max_radius);
+    }
     cJSON_AddItemToObject(geom, "coordinates_sample", coords_sample);
     cJSON_AddItemToObject(res, "centroid_geometry", geom);
 

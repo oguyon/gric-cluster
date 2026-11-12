@@ -288,6 +288,47 @@ static int write_fits_file(
 #endif // USE_CFITSIO
 
 /**
+ * fprint_json_escaped() - Write a JSON-escaped string value without surrounding quotes.
+ */
+static void fprint_json_escaped(
+    FILE       *stream,
+    const char *str)
+{
+    if (str == NULL)
+    {
+        return;
+    }
+    for (const unsigned char *p = (const unsigned char *)str; *p != '\0'; p++)
+    {
+        if (*p == '"' || *p == '\\')
+        {
+            fputc('\\', stream);
+            fputc((int)*p, stream);
+        }
+        else if (*p == '\n')
+        {
+            fputs("\\n", stream);
+        }
+        else if (*p == '\r')
+        {
+            fputs("\\r", stream);
+        }
+        else if (*p == '\t')
+        {
+            fputs("\\t", stream);
+        }
+        else if (*p < 0x20)
+        {
+            fprintf(stream, "\\u%04x", (unsigned int)*p);
+        }
+        else
+        {
+            fputc((int)*p, stream);
+        }
+    }
+}
+
+/**
  * dimdensity_write_json_report() - Output structured JSON summary.
  * @stream:     Output destination stream.
  * @config:     Configuration parameters.
@@ -313,8 +354,11 @@ int dimdensity_write_json_report(
 
     fprintf(stream, "{\n");
     fprintf(stream, "  \"tool\": \"gric-dimdensity\",\n");
-    fprintf(stream, "  \"input_file\": \"%s\",\n",
-            (dist_data && dist_data->resolved_path) ? dist_data->resolved_path : "unknown");
+    fprintf(stream, "  \"input_file\": \"");
+    fprint_json_escaped(stream,
+                        (dist_data && dist_data->resolved_path) ?
+                        dist_data->resolved_path : "unknown");
+    fprintf(stream, "\",\n");
     fprintf(stream, "  \"num_samples\": %lu,\n",
             (unsigned long)results->num_samples);
     fprintf(stream, "  \"target_k\": %d,\n", results->k_used);
@@ -433,11 +477,11 @@ void dimdensity_print_dashboard(
            ansi_bold_cyan, ansi_reset);
 
     printf("  %sInput Source:%s        %s\n", ansi_color_grey, ansi_reset,
-           dist_data->resolved_path ? dist_data->resolved_path : "in-memory");
+           (dist_data && dist_data->resolved_path) ? dist_data->resolved_path : "in-memory");
     printf("  %sTotal Samples:%s       %lu query points\n", ansi_color_grey, ansi_reset,
            (unsigned long)results->num_samples);
     printf("  %sTarget k Neighbors:%s  %d (available: %d)\n", ansi_color_grey, ansi_reset,
-           results->k_used, dist_data->k_available);
+           results->k_used, dist_data ? dist_data->k_available : results->k_used);
     if (config->use_range_avg)
     {
         printf("  %sMulti-k Range:%s       %s[%d .. %d]%s (Averaged)\n",
@@ -522,6 +566,14 @@ int dimdensity_write_results(
     {
         snprintf(base_path, sizeof(base_path), "%s", config->output_path);
     }
+    else if (config->output_format == DIMDENSITY_FORMAT_BIN)
+    {
+        snprintf(base_path, sizeof(base_path), "dimdensity.bin");
+    }
+    else if (config->output_format == DIMDENSITY_FORMAT_FITS)
+    {
+        snprintf(base_path, sizeof(base_path), "dimdensity.fits");
+    }
     else
     {
         snprintf(base_path, sizeof(base_path), "dimdensity.txt");
@@ -529,8 +581,9 @@ int dimdensity_write_results(
 
     size_t len = strlen(base_path);
 
-    // If output path is explicitly .bin
-    if (len >= 4 && strcasecmp(base_path + len - 4, ".bin") == 0)
+    if (config->output_format == DIMDENSITY_FORMAT_BIN ||
+        (config->output_format == DIMDENSITY_FORMAT_AUTO &&
+         len >= 4 && strcasecmp(base_path + len - 4, ".bin") == 0))
     {
         if (!config->json_mode)
         {
@@ -539,18 +592,31 @@ int dimdensity_write_results(
         return write_bin_file(base_path, results);
     }
 
-#ifdef USE_CFITSIO
-    // If output path is explicitly .fits
-    if ((len >= 5 && strcasecmp(base_path + len - 5, ".fits") == 0) ||
-        (len >= 8 && strcasecmp(base_path + len - 8, ".fits.gz") == 0))
+    if (config->output_format == DIMDENSITY_FORMAT_FITS ||
+        (config->output_format == DIMDENSITY_FORMAT_AUTO &&
+         ((len >= 5 && strcasecmp(base_path + len - 5, ".fits") == 0) ||
+          (len >= 8 && strcasecmp(base_path + len - 8, ".fits.gz") == 0))))
     {
+#ifdef USE_CFITSIO
         if (!config->json_mode)
         {
             printf("Writing FITS image: %s\n", base_path);
         }
         return write_fits_file(base_path, results);
-    }
+#else
+        fprintf(stderr, "Error: CFITSIO support not compiled in for FITS output\n");
+        return -1;
 #endif
+    }
+
+    if (config->output_format == DIMDENSITY_FORMAT_TXT)
+    {
+        if (!config->json_mode)
+        {
+            printf("Writing ASCII table:   %s\n", base_path);
+        }
+        return write_ascii_file(base_path, config, results, stats);
+    }
 
     // Default: write ASCII table and binary array alongside
     char bin_path[4096];

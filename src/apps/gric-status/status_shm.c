@@ -9,6 +9,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/types.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <mach/mach_time.h>
+#endif
 
 /**
  * is_pid_alive() - Checks if a process ID is currently running.
@@ -22,6 +27,11 @@
 int is_pid_alive(
     pid_t pid)
 {
+    if (pid <= 0)
+    {
+        return 0;
+    }
+
     if (kill(pid, 0) == 0)
     {
         return 1;
@@ -36,22 +46,47 @@ int is_pid_alive(
 }
 
 /**
- * get_process_cpu_ticks() - Read process user and system CPU ticks from /proc.
+ * get_process_cpu_ticks() - Read process user and system CPU ticks.
  * @pid:   The process ID to query.
  * @utime: Output pointer for user-mode CPU ticks.
  * @stime: Output pointer for system-mode CPU ticks.
  *
- * Parses /proc/<pid>/stat to extract the 14th (utime) and 15th (stime) fields.
+ * Parses /proc/<pid>/stat on Linux or proc_pidinfo() on macOS.
  *
- * Return: 0 on success, -1 on failure (e.g., process exited, invalid stat format).
+ * Return: 0 on success, -1 on failure.
  */
 int get_process_cpu_ticks(
     pid_t          pid,
     unsigned long *utime,
     unsigned long *stime)
 {
+    if (pid <= 0 || utime == NULL || stime == NULL)
+    {
+        return -1;
+    }
+
+#if defined(__APPLE__)
+    struct proc_taskinfo pti;
+    if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &pti, sizeof(pti)) == (int)sizeof(pti))
+    {
+        mach_timebase_info_data_t tb = {1, 1};
+        (void)mach_timebase_info(&tb);
+        uint64_t denom = (tb.denom > 0) ? tb.denom : 1;
+        uint64_t u_ns = (pti.pti_total_user * tb.numer) / denom;
+        uint64_t s_ns = (pti.pti_total_system * tb.numer) / denom;
+        long clk_tck = sysconf(_SC_CLK_TCK);
+        if (clk_tck <= 0)
+        {
+            clk_tck = 100;
+        }
+        *utime = (unsigned long)((u_ns * (uint64_t)clk_tck) / 1000000000ULL);
+        *stime = (unsigned long)((s_ns * (uint64_t)clk_tck) / 1000000000ULL);
+        return 0;
+    }
+    return -1;
+#else
     char path[128];
-    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+    snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
     FILE *f = fopen(path, "r");
     if (f == NULL)
     {
@@ -87,4 +122,5 @@ int get_process_cpu_ticks(
     }
 
     return 0;
+#endif
 }

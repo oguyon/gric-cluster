@@ -12,16 +12,21 @@
 #include "probe_engine.h"
 #include "gric_bin_io.h"
 #include "gric_bin_header.h"
+#include "gric_simd.h"
 #include "scalar_quant.h"
 #include "cluster_locator.h"
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#if GRIC_HAVE_AVX512_TARGET
+#include <immintrin.h>
+#endif
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -35,28 +40,81 @@
 #include <ImageStreamIO/ImageStreamIO.h>
 #endif
 
-/** Context for sorting dimension indices by descending variance */
-static const double *s_dim_vars = NULL;
+typedef struct
+{
+    long   idx;
+    double var;
+} dim_var_pair_t;
 
-static int compare_dim_indices(
+static int compare_dim_var_pairs(
     const void *a,
     const void *b)
 {
-    long ia = *(const long *)a;
-    long ib = *(const long *)b;
-    double va = s_dim_vars[ia];
-    double vb = s_dim_vars[ib];
-
-    if (va > vb)
+    const dim_var_pair_t *pa = (const dim_var_pair_t *)a;
+    const dim_var_pair_t *pb = (const dim_var_pair_t *)b;
+    if (pa->var > pb->var)
     {
         return -1;
     }
-    if (va < vb)
+    if (pa->var < pb->var)
     {
         return 1;
     }
-    return (ia < ib) ? -1 : 1;
-}
+    return (pa->idx < pb->idx) ? -1 : ((pa->idx > pb->idx) ? 1 : 0);
+} // compare_dim_var_pairs
+
+#if GRIC_HAVE_AVX512_TARGET
+GRIC_TARGET_AVX2
+static double probe_l2_dist_avx2(
+    const float *restrict a,
+    const float *restrict b,
+    long                  dim)
+{
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    long d = 0;
+    for (; d + 16 <= dim; d += 16)
+    {
+        __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(a + d), _mm256_loadu_ps(b + d));
+        __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(a + d + 8), _mm256_loadu_ps(b + d + 8));
+        acc0 = _mm256_fmadd_ps(d0, d0, acc0);
+        acc1 = _mm256_fmadd_ps(d1, d1, acc1);
+    }
+    acc0 = _mm256_add_ps(acc0, acc1);
+    __m128 lo = _mm256_castps256_ps128(acc0);
+    __m128 hi = _mm256_extractf128_ps(acc0, 1);
+    __m128 s4 = _mm_add_ps(lo, hi);
+    s4 = _mm_hadd_ps(s4, s4);
+    s4 = _mm_hadd_ps(s4, s4);
+    double sum = (double)_mm_cvtss_f32(s4);
+    for (; d < dim; d++)
+    {
+        double diff = (double)a[d] - (double)b[d];
+        sum += diff * diff;
+    }
+    return sqrt(sum);
+} // probe_l2_dist_avx2
+#endif
+
+static double probe_l2_dist_f32(
+    const float *restrict a,
+    const float *restrict b,
+    long                  dim)
+{
+#if GRIC_HAVE_AVX512_TARGET
+    if (gric_simd_level_fast() >= GRIC_SIMD_AVX2 && dim >= 16)
+    {
+        return probe_l2_dist_avx2(a, b, dim);
+    }
+#endif
+    double sum = 0.0;
+    for (long d = 0; d < dim; d++)
+    {
+        double diff = (double)a[d] - (double)b[d];
+        sum += diff * diff;
+    }
+    return sqrt(sum);
+} // probe_l2_dist_f32
 
 static int compare_doubles(
     const void *a,
@@ -90,46 +148,41 @@ static float *load_ascii_data(
         return NULL;
     }
 
-    /* Step 1: determine dimension D from first non-comment line */
     char line[65536];
     long dim = 0;
-    while (fgets(line, sizeof(line), fp))
-    {
-        char *p = line;
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p == '#' || *p == '\n' || *p == '\r' || *p == '\0')
-        {
-            continue;
-        }
-
-        char *endptr = NULL;
-        while (*p)
-        {
-            strtod(p, &endptr);
-            if (endptr == p) break;
-            dim++;
-            p = endptr;
-            while (*p == ' ' || *p == '\t' || *p == ',') p++;
-        }
-        break;
-    }
-
-    if (dim <= 0)
-    {
-        fclose(fp);
-        return NULL;
-    }
-
-    /* Step 2: count total lines */
-    fseek(fp, 0, SEEK_SET);
     long total_lines = 0;
-    while (fgets(line, sizeof(line), fp))
+    while (fgets(line, sizeof(line), fp) != NULL)
     {
         char *p = line;
-        while (*p == ' ' || *p == '\t') p++;
+        while (*p == ' ' || *p == '\t')
+        {
+            p++;
+        }
         if (*p == '#' || *p == '\n' || *p == '\r' || *p == '\0')
         {
             continue;
+        }
+        if (dim == 0)
+        {
+            char *endptr = NULL;
+            while (*p != '\0')
+            {
+                (void)strtod(p, &endptr);
+                if (endptr == p)
+                {
+                    break;
+                }
+                dim++;
+                p = endptr;
+                while (*p == ' ' || *p == '\t' || *p == ',')
+                {
+                    p++;
+                }
+            }
+            if (dim <= 0)
+            {
+                break;
+            }
         }
         total_lines++;
         if (max_samples > 0 && total_lines >= max_samples)
@@ -138,13 +191,13 @@ static float *load_ascii_data(
         }
     }
 
-    if (total_lines <= 0)
+    if (dim <= 0 || total_lines <= 0)
     {
         fclose(fp);
         return NULL;
     }
 
-    float *buffer = (float *)malloc((size_t)(total_lines * dim) * sizeof(float));
+    float *buffer = (float *)malloc((size_t)total_lines * (size_t)dim * sizeof(float));
     if (buffer == NULL)
     {
         fclose(fp);
@@ -214,84 +267,100 @@ static float *load_bin_data(
         free(comment);
     }
 
-    long width = 1;
-    long height = 1;
-    long total_frames = 1;
+    if (hdr.ndim < 1 || hdr.dims[0] == 0)
+    {
+        fclose(fp);
+        return NULL;
+    }
+    long total_frames = (long)hdr.dims[0];
+    long dim = 1;
+    for (uint16_t a = 1; a < hdr.ndim && a < 4; a++)
+    {
+        if (hdr.dims[a] > 0)
+        {
+            dim *= (long)hdr.dims[a];
+        }
+    }
+    long width = (hdr.ndim >= 2 && hdr.dims[1] > 0) ? (long)hdr.dims[1] : 1;
+    long height = (hdr.ndim >= 3 && dim > width) ? (dim / width) : 1;
 
-    if (hdr.ndim == 1)
-    {
-        total_frames = (long)hdr.dims[0];
-        width = 1;
-        height = 1;
-    }
-    else if (hdr.ndim == 2)
-    {
-        total_frames = (long)hdr.dims[0];
-        width = (long)hdr.dims[1];
-        height = 1;
-    }
-    else if (hdr.ndim == 3)
-    {
-        width = (long)hdr.dims[0];
-        height = (long)hdr.dims[1];
-        total_frames = (long)hdr.dims[2];
-    }
-    else if (hdr.ndim == 4)
-    {
-        width = (long)hdr.dims[0];
-        height = (long)hdr.dims[1];
-        total_frames = (long)hdr.dims[3];
-    }
-
-    long dim = width * height;
     long n_load = total_frames;
     if (max_samples > 0 && max_samples < n_load)
     {
         n_load = max_samples;
     }
+    size_t total_elems = (size_t)n_load * (size_t)dim;
 
-    float *buffer = (float *)malloc((size_t)(n_load * dim) * sizeof(float));
+    float *buffer = (float *)malloc(total_elems * sizeof(float));
     if (buffer == NULL)
     {
         fclose(fp);
         return NULL;
     }
 
-    size_t elem_size = gric_bin_data_type_size(hdr.data_type);
+    size_t elem_size = (hdr.data_type == 8) ? 1 : gric_bin_data_type_size(hdr.data_type);
+    if (elem_size == 0)
+    {
+        free(buffer);
+        fclose(fp);
+        return NULL;
+    }
     if (hdr.data_type == GRIC_BIN_DTYPE_FLOAT32)
     {
-        size_t read_n = fread(buffer, sizeof(float), (size_t)(n_load * dim), fp);
-        (void)read_n;
-    }
-    else if (hdr.data_type == GRIC_BIN_DTYPE_FLOAT64)
-    {
-        *out_is_double = 1;
-        double *dbuf = (double *)malloc((size_t)(n_load * dim) * sizeof(double));
-        if (dbuf != NULL)
+        if (fread(buffer, sizeof(float), total_elems, fp) != total_elems)
         {
-            size_t read_n = fread(dbuf, sizeof(double), (size_t)(n_load * dim), fp);
-            (void)read_n;
-            for (long ii = 0; ii < n_load * dim; ii++)
-            {
-                buffer[ii] = (float)dbuf[ii];
-            }
-            free(dbuf);
+            free(buffer);
+            fclose(fp);
+            return NULL;
         }
     }
     else
     {
-        /* Generic byte conversion */
-        uint8_t *raw = (uint8_t *)malloc(elem_size * (size_t)(n_load * dim));
-        if (raw != NULL)
+        if (hdr.data_type == GRIC_BIN_DTYPE_FLOAT64)
         {
-            size_t read_n = fread(raw, elem_size, (size_t)(n_load * dim), fp);
-            (void)read_n;
-            for (long ii = 0; ii < n_load * dim; ii++)
-            {
-                buffer[ii] = (float)raw[ii];
-            }
-            free(raw);
+            *out_is_double = 1;
         }
+        uint8_t *raw = (uint8_t *)malloc(elem_size * total_elems);
+        if (raw == NULL || fread(raw, elem_size, total_elems, fp) != total_elems)
+        {
+            free(raw);
+            free(buffer);
+            fclose(fp);
+            return NULL;
+        }
+        for (size_t ii = 0; ii < total_elems; ii++)
+        {
+            switch (hdr.data_type)
+            {
+                case GRIC_BIN_DTYPE_FLOAT64:
+                    buffer[ii] = (float)((const double *)raw)[ii];
+                    break;
+                case GRIC_BIN_DTYPE_UINT32:
+                    buffer[ii] = (float)((const uint32_t *)raw)[ii];
+                    break;
+                case GRIC_BIN_DTYPE_INT32:
+                    buffer[ii] = (float)((const int32_t *)raw)[ii];
+                    break;
+                case GRIC_BIN_DTYPE_UINT16:
+                    buffer[ii] = (float)((const uint16_t *)raw)[ii];
+                    break;
+                case GRIC_BIN_DTYPE_INT16:
+                    buffer[ii] = (float)((const int16_t *)raw)[ii];
+                    break;
+                case GRIC_BIN_DTYPE_UINT8:
+                    buffer[ii] = (float)raw[ii];
+                    break;
+                case 8: /* INT8 */
+                    buffer[ii] = (float)((const int8_t *)raw)[ii];
+                    break;
+                default:
+                    free(raw);
+                    free(buffer);
+                    fclose(fp);
+                    return NULL;
+            }
+        }
+        free(raw);
     }
 
     fclose(fp);
@@ -363,28 +432,26 @@ static float *load_fits_data(
     }
 
     long dim = width * height;
-    long n_load = total_frames;
-    if (max_samples > 0 && max_samples < n_load)
-    {
-        n_load = max_samples;
-    }
-
-    float *buffer = (float *)malloc((size_t)(n_load * dim) * sizeof(float));
+    long n_load = (max_samples > 0 && max_samples < total_frames) ? max_samples : total_frames;
+    float *buffer = (float *)malloc((size_t)n_load * (size_t)dim * sizeof(float));
     if (buffer == NULL)
     {
-        fits_close_file(fptr, &status);
+        int cs = 0;
+        fits_close_file(fptr, &cs);
         return NULL;
     }
 
     long fpixel[4] = {1, 1, 1, 1};
     if (fits_read_pix(fptr, TFLOAT, fpixel, n_load * dim, NULL, buffer, NULL, &status))
     {
+        int cs = 0;
         free(buffer);
-        fits_close_file(fptr, &status);
+        fits_close_file(fptr, &cs);
         return NULL;
     }
 
-    fits_close_file(fptr, &status);
+    int close_st = 0;
+    fits_close_file(fptr, &close_st);
     *out_frames = n_load;
     *out_width = width;
     *out_height = height;
@@ -419,70 +486,39 @@ static void probe_profile_pruning(
         return;
     }
 
-    /* Choose sample cluster anchor count K (max 32) */
     int k_anchors = (int)(num_frames / 3);
-    if (k_anchors > 32)
-    {
-        k_anchors = 32;
-    }
-    if (k_anchors < 4)
-    {
-        k_anchors = (num_frames > 4) ? 4 : (int)num_frames;
-    }
-
+    k_anchors = (k_anchors > 32) ? 32 :
+        ((k_anchors < 4) ? ((num_frames > 4) ? 4 : (int)num_frames) : k_anchors);
     long *anchor_indices = (long *)malloc((size_t)k_anchors * sizeof(long));
     double *dcc = (double *)malloc((size_t)(k_anchors * k_anchors) * sizeof(double));
-
     if (anchor_indices == NULL || dcc == NULL)
     {
         free(anchor_indices);
         free(dcc);
-        profile->te4_enabled = 0;
-        profile->te5_enabled = 0;
         strcpy(profile->recommended_prune_mode, "3P");
         return;
     }
 
-    /* Evenly spaced anchors across dataset */
     for (int k = 0; k < k_anchors; k++)
     {
         double frac = (k_anchors > 1) ? (double)k / (double)(k_anchors - 1) : 0.0;
         anchor_indices[k] = (long)(frac * (double)(num_frames - 1));
     }
-
-    /* Precompute pairwise inter-anchor distances */
     for (int i = 0; i < k_anchors; i++)
     {
         const float *ai = data + anchor_indices[i] * dim;
         dcc[i * k_anchors + i] = 0.0;
         for (int j = i + 1; j < k_anchors; j++)
         {
-            const float *aj = data + anchor_indices[j] * dim;
-            double sum = 0.0;
-            for (long d = 0; d < dim; d++)
-            {
-                double diff = (double)ai[d] - (double)aj[d];
-                sum += diff * diff;
-            }
-            double dist = sqrt(sum);
+            double dist = probe_l2_dist_f32(ai, data + anchor_indices[j] * dim, dim);
             dcc[i * k_anchors + j] = dist;
             dcc[j * k_anchors + i] = dist;
         }
     }
 
-    /* Choose sample query frames (max 64) */
-    int m_queries = (int)num_frames;
-    if (m_queries > 64)
-    {
-        m_queries = 64;
-    }
-
-    long total_candidates = 0;
-    long te3_pruned = 0;
-    long te4_marginal_pruned = 0;
-    long te5_marginal_pruned = 0;
-    long greedy_evals = 0;
-    long entropy_evals = 0;
+    int m_queries = (num_frames > 64) ? 64 : (int)num_frames;
+    long total_candidates = 0, te3_pruned = 0, te4_marginal_pruned = 0, te5_marginal_pruned = 0;
+    long greedy_evals = 0, entropy_evals = 0;
 
     double *dfc = (double *)malloc((size_t)k_anchors * sizeof(double));
     int *unpruned = (int *)malloc((size_t)k_anchors * sizeof(int));
@@ -516,14 +552,7 @@ static void probe_profile_pruning(
         /* Measure distance from query to all anchors */
         for (int k = 0; k < k_anchors; k++)
         {
-            const float *ak = data + anchor_indices[k] * dim;
-            double sum = 0.0;
-            for (long d = 0; d < dim; d++)
-            {
-                double diff = (double)fq[d] - (double)ak[d];
-                sum += diff * diff;
-            }
-            dfc[k] = sqrt(sum);
+            dfc[k] = probe_l2_dist_f32(fq, data + anchor_indices[k] * dim, dim);
         }
 
         /* Pick first anchor as closest */
@@ -706,45 +735,16 @@ static void probe_profile_pruning(
     profile->te4_marginal_rate = te4_marg;
     profile->te5_marginal_rate = te5_marg;
 
-    /* Cost-benefit FLOP trade-off:
-     * Distance calculation cost: ~ 2 * dim FLOPs
-     * TE4 evaluation cost: ~ 40 FLOPs
-     * TE5 evaluation cost: ~ 120 FLOPs
-     */
     double cost_dist = 2.0 * (double)dim;
-    double benefit_te4 = te4_marg * cost_dist - 40.0;
-    double benefit_te5 = te5_marg * cost_dist - 120.0;
-
-    if (dim >= 8 && benefit_te5 > 0.0 && te5_marg >= 0.03)
-    {
-        profile->te4_enabled = 1;
-        profile->te5_enabled = 1;
-        strcpy(profile->recommended_prune_mode, "5P");
-    }
-    else if (dim >= 4 && benefit_te4 > 0.0 && te4_marg >= 0.03)
-    {
-        profile->te4_enabled = 1;
-        profile->te5_enabled = 0;
-        strcpy(profile->recommended_prune_mode, "4P");
-    }
-    else
-    {
-        profile->te4_enabled = 0;
-        profile->te5_enabled = 0;
-        strcpy(profile->recommended_prune_mode, "3P");
-    }
-
-    if (dim >= 8 && greedy_evals > 20 &&
-        (double)entropy_evals < (double)greedy_evals * 0.95)
-    {
-        profile->entropy_enabled = 1;
-        profile->entropy_gate = 0.20;
-    }
-    else
-    {
-        profile->entropy_enabled = 0;
-        profile->entropy_gate = 0.20;
-    }
+    int use_te5 = (dim >= 8 && (te5_marg * cost_dist - 120.0) > 0.0 && te5_marg >= 0.03);
+    int use_te4 = use_te5 || (dim >= 4 && (te4_marg * cost_dist - 40.0) > 0.0 && te4_marg >= 0.03);
+    profile->te4_enabled = use_te4 ? 1 : 0;
+    profile->te5_enabled = use_te5 ? 1 : 0;
+    strcpy(profile->recommended_prune_mode, use_te5 ? "5P" : (use_te4 ? "4P" : "3P"));
+    profile->entropy_enabled =
+        (dim >= 8 && greedy_evals > 20 && (double)entropy_evals < (double)greedy_evals * 0.95) ?
+        1 : 0;
+    profile->entropy_gate = 0.20;
 
     free(anchor_indices);
     free(dcc);
@@ -772,21 +772,8 @@ int probe_run(
     }
 
     memset(results, 0, sizeof(ProbeResults));
-
-    long max_samples = 0;
-    if (config->force_all)
-    {
-        max_samples = 0;
-    }
-    else if (config->sample_limit > 0)
-    {
-        max_samples = config->sample_limit;
-    }
-    else
-    {
-        /* Adaptive default: first 5,000 frames if larger */
-        max_samples = 5000;
-    }
+    long max_samples = config->force_all ? 0 :
+        ((config->sample_limit > 0) ? config->sample_limit : 5000);
 
     float *data = NULL;
     long num_frames = 0;
@@ -841,7 +828,9 @@ int probe_run(
                              &width, &height, &dim, &is_double);
     }
 #ifdef USE_CFITSIO
-    else if (ext != NULL && (strcasecmp(ext, ".fits") == 0 || strcasecmp(ext, ".fits.gz") == 0))
+    else if ((ext != NULL && strcasecmp(ext, ".fits") == 0) ||
+             (strlen(config->dataset_path) >= 8 &&
+              strcasecmp(config->dataset_path + strlen(config->dataset_path) - 8, ".fits.gz") == 0))
     {
         data = load_fits_data(config->dataset_path, max_samples, &num_frames,
                               &width, &height, &dim, &is_double);
@@ -856,11 +845,19 @@ int probe_run(
 
     if (data == NULL || num_frames <= 0 || dim <= 0)
     {
+        free(data);
         return -1;
     }
 
     /* Initialize profile container */
     gric_profile_init(&results->profile, dim);
+    if (results->profile.var_dim == NULL || results->profile.perm_dim == NULL ||
+        results->profile.residual_tail == NULL)
+    {
+        gric_profile_free(&results->profile);
+        free(data);
+        return -1;
+    }
     snprintf(results->profile.dataset_path, sizeof(results->profile.dataset_path),
              "%s", config->dataset_path);
     results->profile.num_frames = num_frames;
@@ -876,45 +873,83 @@ int probe_run(
         fflush(stderr);
     }
 
-    /* Step 1: Single-pass Welford coordinate statistics and ranges */
+    /* Step 1: Row-major cache-sequential coordinate statistics and ranges */
     double global_min = 1e30;
     double global_max = -1e30;
     double *mins = (double *)malloc((size_t)dim * sizeof(double));
     double *maxs = (double *)malloc((size_t)dim * sizeof(double));
+    double *sums = (double *)calloc((size_t)dim, sizeof(double));
+    double *sum_sqs = (double *)calloc((size_t)dim, sizeof(double));
+    dim_var_pair_t *vpairs = (dim_var_pair_t *)malloc((size_t)dim * sizeof(dim_var_pair_t));
+    if (mins == NULL || maxs == NULL || sums == NULL || sum_sqs == NULL || vpairs == NULL)
+    {
+        free(mins);
+        free(maxs);
+        free(sums);
+        free(sum_sqs);
+        free(vpairs);
+        gric_profile_free(&results->profile);
+        free(data);
+        return -1;
+    }
 
-    int dead_count = 0;
-
+    const float *f0 = data;
     for (long d = 0; d < dim; d++)
     {
-        double mean = 0.0;
-        double m2 = 0.0;
-        double min_val = 1e30;
-        double max_val = -1e30;
-
-        for (long f = 0; f < num_frames; f++)
+        mins[d] = (double)f0[d];
+        maxs[d] = (double)f0[d];
+    }
+    for (long f = 1; f < num_frames; f++)
+    {
+        const float *row = data + f * dim;
+        for (long d = 0; d < dim; d++)
         {
-            double val = (double)data[f * dim + d];
-            if (val < min_val) min_val = val;
-            if (val > max_val) max_val = val;
-
-            double delta = val - mean;
-            mean += delta / (double)(f + 1);
-            m2 += delta * (val - mean);
+            double val = (double)row[d];
+            if (val < mins[d])
+            {
+                mins[d] = val;
+            }
+            if (val > maxs[d])
+            {
+                maxs[d] = val;
+            }
+            double delta = val - (double)f0[d];
+            sums[d] += delta;
+            sum_sqs[d] += delta * delta;
         }
+    }
 
-        mins[d] = min_val;
-        maxs[d] = max_val;
-        if (min_val < global_min) global_min = min_val;
-        if (max_val > global_max) global_max = max_val;
-
-        double var = (num_frames > 1) ? (m2 / (double)(num_frames - 1)) : 0.0;
+    int dead_count = 0;
+    for (long d = 0; d < dim; d++)
+    {
+        if (mins[d] < global_min)
+        {
+            global_min = mins[d];
+        }
+        if (maxs[d] > global_max)
+        {
+            global_max = maxs[d];
+        }
+        double var = 0.0;
+        if (num_frames > 1)
+        {
+            var = (sum_sqs[d] - (sums[d] * sums[d]) / (double)num_frames) /
+                  (double)(num_frames - 1);
+            if (var < 0.0)
+            {
+                var = 0.0;
+            }
+        }
         results->profile.var_dim[d] = var;
+        vpairs[d].idx = d;
+        vpairs[d].var = var;
         if (var < 1e-12)
         {
             dead_count++;
         }
-    } // for (long d = 0; d < dim; d++)
-
+    }
+    free(sums);
+    free(sum_sqs);
     results->dead_dims_count = dead_count;
 
     if (config->show_progress)
@@ -923,13 +958,13 @@ int probe_run(
         fflush(stderr);
     }
 
-    /* Step 2: Spectral variance sorting */
+    /* Step 2: Reentrant spectral variance sorting */
+    qsort(vpairs, (size_t)dim, sizeof(dim_var_pair_t), compare_dim_var_pairs);
     for (long d = 0; d < dim; d++)
     {
-        results->profile.perm_dim[d] = d;
+        results->profile.perm_dim[d] = vpairs[d].idx;
     }
-    s_dim_vars = results->profile.var_dim;
-    qsort(results->profile.perm_dim, (size_t)dim, sizeof(long), compare_dim_indices);
+    free(vpairs);
 
     /* Step 3: Compute residual tail envelopes Omega_m */
     double accum_tail_sq = 0.0;
@@ -939,7 +974,7 @@ int probe_run(
         double range = maxs[d] - mins[d];
         accum_tail_sq += range * range;
         results->profile.residual_tail[ii] = sqrt(accum_tail_sq);
-    } // for (long ii = dim - 1; ii >= 0; ii--)
+    }
 
     /* Step 4: Calibrate SQ8 & SQ16 quantization */
     results->profile.use_sq8 = (dim >= 32) ? 1 : 0;
@@ -954,51 +989,59 @@ int probe_run(
     }
 
     /* Step 5: Subsampled pairwise distance spectrum */
-    long s_pairs = (num_frames < 200) ? (num_frames * (num_frames - 1) / 2) : 10000;
-    if (s_pairs > 10000) s_pairs = 10000;
-
-    double *dist_samples = (double *)malloc((size_t)s_pairs * sizeof(double));
-    if (dist_samples != NULL)
+    long s_pairs = (num_frames >= 2 && num_frames < 200) ?
+        (num_frames * (num_frames - 1) / 2) : ((num_frames >= 2) ? 10000 : 0);
+    if (s_pairs > 10000)
     {
-        unsigned int seed = 42;
-        for (long s = 0; s < s_pairs; s++)
+        s_pairs = 10000;
+    }
+
+    if (num_frames >= 2 && s_pairs > 0)
+    {
+        double *dist_samples = (double *)malloc((size_t)s_pairs * sizeof(double));
+        long *idx_a = (long *)malloc((size_t)s_pairs * sizeof(long));
+        long *idx_b = (long *)malloc((size_t)s_pairs * sizeof(long));
+        if (dist_samples != NULL && idx_a != NULL && idx_b != NULL)
         {
-            long i = rand_r(&seed) % num_frames;
-            long j = rand_r(&seed) % num_frames;
-            while (j == i && num_frames > 1)
+            unsigned int seed = 42;
+            for (long s = 0; s < s_pairs; s++)
             {
-                j = rand_r(&seed) % num_frames;
+                long i = rand_r(&seed) % num_frames;
+                long j = rand_r(&seed) % num_frames;
+                while (j == i)
+                {
+                    j = rand_r(&seed) % num_frames;
+                }
+                idx_a[s] = i;
+                idx_b[s] = j;
             }
 
-            const float *fa = data + i * dim;
-            const float *fb = data + j * dim;
-            double sum = 0.0;
-            for (long d = 0; d < dim; d++)
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(static)
+#endif
+            for (long s = 0; s < s_pairs; s++)
             {
-                double diff = (double)fa[d] - (double)fb[d];
-                sum += diff * diff;
+                dist_samples[s] = probe_l2_dist_f32(
+                    data + idx_a[s] * dim, data + idx_b[s] * dim, dim);
             }
-            dist_samples[s] = sqrt(sum);
+
+            qsort(dist_samples, (size_t)s_pairs, sizeof(double), compare_doubles);
+            results->profile.dist_min = dist_samples[0];
+            results->profile.dist_p01 = dist_samples[(long)(s_pairs * 0.01)];
+            results->profile.dist_p03 = dist_samples[(long)(s_pairs * 0.03)];
+            results->profile.dist_p05 = dist_samples[(long)(s_pairs * 0.05)];
+            results->profile.dist_p10 = dist_samples[(long)(s_pairs * 0.10)];
+            results->profile.dist_p25 = dist_samples[(long)(s_pairs * 0.25)];
+            results->profile.dist_p50 = dist_samples[(long)(s_pairs * 0.50)];
+            results->profile.dist_p75 = dist_samples[(long)(s_pairs * 0.75)];
+            results->profile.dist_p90 = dist_samples[(long)(s_pairs * 0.90)];
+            results->profile.dist_max = dist_samples[s_pairs - 1];
+            results->profile.rlim_p01 = results->profile.dist_p01;
+            results->profile.rlim_p03 = results->profile.dist_p03;
         }
-
-        qsort(dist_samples, (size_t)s_pairs, sizeof(double), compare_doubles);
-
-        results->profile.dist_min = dist_samples[0];
-        results->profile.dist_p01 = dist_samples[(long)(s_pairs * 0.01)];
-        long idx_p03 = (long)(s_pairs * 0.03);
-        results->profile.dist_p03 = dist_samples[idx_p03];
-        results->profile.dist_p05 = dist_samples[(long)(s_pairs * 0.05)];
-        results->profile.dist_p10 = dist_samples[(long)(s_pairs * 0.10)];
-        results->profile.dist_p25 = dist_samples[(long)(s_pairs * 0.25)];
-        results->profile.dist_p50 = dist_samples[(long)(s_pairs * 0.50)];
-        results->profile.dist_p75 = dist_samples[(long)(s_pairs * 0.75)];
-        results->profile.dist_p90 = dist_samples[(long)(s_pairs * 0.90)];
-        results->profile.dist_max = dist_samples[s_pairs - 1];
-
-        results->profile.rlim_p01 = results->profile.dist_p01;
-        results->profile.rlim_p03 = results->profile.dist_p03;
-
         free(dist_samples);
+        free(idx_a);
+        free(idx_b);
     }
 
     /* Step 6: Radius presets (Pairwise distance percentiles) */
@@ -1019,86 +1062,39 @@ int probe_run(
     {
         double sum_seq = 0.0;
         long seq_pairs = (num_frames < 2000) ? (num_frames - 1) : 2000;
+#ifdef _OPENMP
+        #pragma omp parallel for reduction(+:sum_seq) schedule(static)
+#endif
         for (long t = 0; t < seq_pairs; t++)
         {
-            const float *fa = data + t * dim;
-            const float *fb = data + (t + 1) * dim;
-            double sum = 0.0;
-            for (long d = 0; d < dim; d++)
-            {
-                double diff = (double)fa[d] - (double)fb[d];
-                sum += diff * diff;
-            }
-            sum_seq += sqrt(sum);
+            sum_seq += probe_l2_dist_f32(data + t * dim, data + (t + 1) * dim, dim);
         }
         double d_seq = sum_seq / (double)seq_pairs;
-        results->profile.continuity_ratio =
-            (results->profile.dist_p50 > 0.0) ? (d_seq / results->profile.dist_p50) : 1.0;
+        double cr = (results->profile.dist_p50 > 0.0) ? (d_seq / results->profile.dist_p50) : 1.0;
+        results->profile.continuity_ratio = cr;
         results->noise_floor_est = d_seq / sqrt(2.0 * (double)dim);
         results->profile.noise_floor_est = results->noise_floor_est;
-
-        if (results->profile.continuity_ratio < 0.20)
+        results->profile.tm_mixing_coeff = (cr < 0.20) ? 0.35 : ((cr < 0.50) ? 0.15 : 0.0);
+        results->profile.pred_enabled = (cr < 0.50) ? 1 : 0;
+        if (cr < 0.50)
         {
-            results->profile.tm_mixing_coeff = 0.35;
-        }
-        else if (results->profile.continuity_ratio < 0.50)
-        {
-            results->profile.tm_mixing_coeff = 0.15;
-        }
-        else
-        {
-            results->profile.tm_mixing_coeff = 0.0;
-        }
-
-        if (results->profile.continuity_ratio < 0.50)
-        {
-            results->profile.pred_enabled = 1;
+            int hz = (int)(15.0 / (cr + 0.01));
             results->profile.pred_len = 2;
-            int horizon = (int)(15.0 / (results->profile.continuity_ratio + 0.01));
-            if (horizon > 2000) horizon = 2000;
-            if (horizon < 100) horizon = 100;
-            results->profile.pred_h = horizon;
+            results->profile.pred_h = (hz > 2000) ? 2000 : ((hz < 100) ? 100 : hz);
         }
-        else
-        {
-            results->profile.pred_enabled = 0;
-        }
-
-        /* Step 7b: Soft Bayesian Likelihood Gating */
         if (results->profile.rlim_balanced > 0.0)
         {
             double eta = results->profile.noise_floor_est / results->profile.rlim_balanced;
-            if (eta > 0.25)
-            {
-                results->profile.soft_bayesian_enabled = 1;
-                double coeff = 1.0 + (eta - 0.25);
-                if (coeff > 1.5)
-                {
-                    coeff = 1.5;
-                }
-                results->profile.soft_bayesian_sigma_coeff = coeff;
-            }
-            else
-            {
-                results->profile.soft_bayesian_enabled = 0;
-                results->profile.soft_bayesian_sigma_coeff = 1.0;
-            }
+            double c = (eta > 0.25) ? ((1.0 + (eta - 0.25) > 1.5) ? 1.5 : 1.0 + (eta - 0.25)) : 1.0;
+            results->profile.soft_bayesian_enabled = (eta > 0.25) ? 1 : 0;
+            results->profile.soft_bayesian_sigma_coeff = c;
         }
     } // if (num_frames >= 2)
 
-    /* Step 8: Spatial tiling guidance */
-    if (results->profile.is_image && width >= 16 && height >= 16)
-    {
-        results->profile.tiles_x = 2;
-        results->profile.tiles_y = 2;
-    }
-    else
-    {
-        results->profile.tiles_x = 1;
-        results->profile.tiles_y = 1;
-    }
+    int use_tiles = (results->profile.is_image && width >= 16 && height >= 16);
+    results->profile.tiles_x = use_tiles ? 2 : 1;
+    results->profile.tiles_y = use_tiles ? 2 : 1;
 
-    /* Step 9: Empirical metric pruning profiling (TE3 vs TE4 vs TE5) */
     probe_profile_pruning(data, num_frames, dim, results->profile.rlim_balanced,
                           &results->profile);
 
@@ -1115,14 +1111,7 @@ int probe_run(
 #endif
 
     int est_cl = (int)(num_frames * 0.15);
-    if (est_cl < 100)
-    {
-        est_cl = 100;
-    }
-    if (est_cl > 10000)
-    {
-        est_cl = 10000;
-    }
+    est_cl = (est_cl < 100) ? 100 : ((est_cl > 10000) ? 10000 : est_cl);
     results->profile.recommended_maxcl = est_cl;
     results->profile.sparse_dcc_enabled = (est_cl >= 2000) ? 1 : 0;
     results->profile.recommend_double = ((global_max - global_min) > 1e7) ? 1 : 0;

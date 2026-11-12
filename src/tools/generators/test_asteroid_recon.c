@@ -67,15 +67,17 @@ static float *read_fits_cube(
     if (status || naxis != 3)
     {
         fprintf(stderr, "Error: %s is not a 3D image cube (naxis=%d)\n", path, naxis);
-        fits_close_file(fptr, &status);
+        int close_status = 0;
+        fits_close_file(fptr, &close_status);
         return NULL;
     }
 
     fits_get_img_size(fptr, 3, naxes, &status);
-    if (status)
+    if (status || naxes[0] <= 0 || naxes[1] <= 0 || naxes[2] <= 0)
     {
         fprintf(stderr, "Error reading dimensions of %s\n", path);
-        fits_close_file(fptr, &status);
+        int close_status = 0;
+        fits_close_file(fptr, &close_status);
         return NULL;
     }
 
@@ -88,15 +90,17 @@ static float *read_fits_cube(
     if (!data)
     {
         fprintf(stderr, "Error: malloc failed for %zu elements\n", total_pix);
-        fits_close_file(fptr, &status);
+        int close_status = 0;
+        fits_close_file(fptr, &close_status);
         return NULL;
     }
 
     long fpixel[3] = { 1, 1, 1 };
     fits_read_pix(fptr, TFLOAT, fpixel, (long)total_pix, NULL, data, NULL, &status);
-    fits_close_file(fptr, &status);
+    int close_status = 0;
+    fits_close_file(fptr, &close_status);
 
-    if (status)
+    if (status || close_status)
     {
         fprintf(stderr, "Error reading pixel data from %s (status %d)\n", path, status);
         free(data);
@@ -143,16 +147,18 @@ static int write_fits_cube(
     if (status)
     {
         fprintf(stderr, "Error: cannot create img in %s (status %d)\n", path, status);
-        fits_close_file(fptr, &status);
+        int close_status = 0;
+        fits_close_file(fptr, &close_status);
         return status;
     }
 
     long fpixel[3] = { 1, 1, 1 };
     long total_pix = (long)W * (long)H * (long)N;
     fits_write_pix(fptr, TFLOAT, fpixel, total_pix, (void *)data, &status);
-    fits_close_file(fptr, &status);
+    int close_status = 0;
+    fits_close_file(fptr, &close_status);
 
-    return status;
+    return status ? status : close_status;
 }
 
 /**
@@ -274,6 +280,48 @@ static void render_ascii_comparison(
         putchar('\n');
     } // for y
     printf("\n");
+}
+
+/**
+ * evaluate_frame_metrics() - Compute RMSE, PSNR, and Pearson correlation for one frame.
+ */
+static void evaluate_frame_metrics(
+    const float *restrict q_rec,
+    const float *restrict q_true,
+    size_t                npix,
+    double               *out_rmse,
+    double               *out_psnr,
+    double               *out_corr)
+{
+    double mse = 0.0;
+    double mean_true = 0.0;
+    double mean_rec = 0.0;
+    for (size_t p = 0; p < npix; p++)
+    {
+        double d = (double)(q_rec[p] - q_true[p]);
+        mse += d * d;
+        mean_true += (double)q_true[p];
+        mean_rec  += (double)q_rec[p];
+    }
+    mse /= (double)npix;
+    mean_true /= (double)npix;
+    mean_rec  /= (double)npix;
+
+    *out_rmse = sqrt(mse);
+    *out_psnr = (mse > 1e-12) ? (10.0 * log10(1.0 / mse)) : 100.0;
+
+    double var_t = 0.0;
+    double var_r = 0.0;
+    double cov_tr = 0.0;
+    for (size_t p = 0; p < npix; p++)
+    {
+        double dt = (double)q_true[p] - mean_true;
+        double dr = (double)q_rec[p]  - mean_rec;
+        var_t += dt * dt;
+        var_r += dr * dr;
+        cov_tr += dt * dr;
+    }
+    *out_corr = (var_t > 1e-12 && var_r > 1e-12) ? (cov_tr / (sqrt(var_t) * sqrt(var_r))) : 1.0;
 }
 
 static void print_usage(
@@ -428,18 +476,18 @@ int main(
     int H = h_tr_in;
     int n_train = n_tr_in;
     int n_test  = n_te_in;
+    int k_eff   = (k < n_train) ? k : n_train;
     size_t npix = (size_t)W * (size_t)H;
 
     printf("Image dimensions: %dx%d (%zu pixels/frame)\n", W, H, npix);
     printf("Training pairs:   %d frames\n", n_train);
     printf("Test queries:     %d frames\n", n_test);
-    printf("k-NN setting:     k=%d, weighting=%s (alpha=%.2f)\n",
-           k, use_idw ? "idw" : "uniform", alpha);
+    printf("k-NN setting:     k=%d (effective=%d), weighting=%s (alpha=%.2f)\n",
+           k, k_eff, use_idw ? "idw" : "uniform", alpha);
 
     size_t test_total_pix = (size_t)n_test * npix;
     float *recon_out = malloc(test_total_pix * sizeof(float));
     float *diff_out  = malloc(test_total_pix * sizeof(float));
-
     if (!recon_out || !diff_out)
     {
         fprintf(stderr, "Error: malloc failed for reconstruction buffers\n");
@@ -453,15 +501,20 @@ int main(
     double sum_corr = 0.0;
     double min_psnr = 1e9;
     double max_psnr = -1e9;
+    int    alloc_err = 0;
 
     printf("\n=== Running Reconstruction ===\n");
 
 #ifdef _OPENMP
-    #pragma omp parallel
+    #pragma omp parallel reduction(|:alloc_err)
 #endif
     {
-        Neighbor *local_neighbors = malloc((size_t)k * sizeof(Neighbor));
-        float    *weights         = malloc((size_t)k * sizeof(float));
+        Neighbor *local_neighbors = malloc((size_t)k_eff * sizeof(Neighbor));
+        float    *weights         = malloc((size_t)k_eff * sizeof(float));
+        if (!local_neighbors || !weights)
+        {
+            alloc_err = 1;
+        }
 
 #ifdef _OPENMP
         #pragma omp for reduction(+:sum_rmse, sum_psnr, sum_corr) \
@@ -469,94 +522,88 @@ int main(
 #endif
         for (int q = 0; q < n_test; q++)
         {
+            if (alloc_err)
+            {
+                continue;
+            }
             const float *q_in   = te_in + (size_t)q * npix;
             const float *q_true = te_true + (size_t)q * npix;
             float       *q_rec  = recon_out + (size_t)q * npix;
             float       *q_diff = diff_out + (size_t)q * npix;
 
-            /* 1. Find k nearest neighbors */
-            find_top_k_neighbors(q_in, tr_in, n_train, npix, k, local_neighbors);
+            find_top_k_neighbors(q_in, tr_in, n_train, npix, k_eff, local_neighbors);
 
-            /* 2. Calculate neighbor weights */
             float w_sum = 0.0f;
-            for (int j = 0; j < k; j++)
+            for (int m = 0; m < k_eff; m++)
             {
-                if (use_idw)
+                if (local_neighbors[m].index < 0)
                 {
-                    float d = local_neighbors[j].dist;
-                    weights[j] = 1.0f / powf(d + 1e-5f, alpha);
+                    weights[m] = 0.0f;
+                    continue;
                 }
-                else
+                weights[m] = use_idw ? (1.0f / powf(local_neighbors[m].dist + 1e-5f, alpha))
+                                     : 1.0f;
+                w_sum += weights[m];
+            }
+            float inv_w_sum = (w_sum > 0.0f) ? (1.0f / w_sum) : 0.0f;
+            for (int m = 0; m < k_eff; m++)
+            {
+                weights[m] *= inv_w_sum;
+            }
+
+            /* 3. Reconstruct output frame: outer loop over neighbor m, inner over pixel p */
+            memset(q_rec, 0, npix * sizeof(float));
+            for (int m = 0; m < k_eff; m++)
+            {
+                int n_idx = local_neighbors[m].index;
+                if (n_idx < 0 || n_idx >= n_train)
                 {
-                    weights[j] = 1.0f / (float)k;
+                    continue;
                 }
-                w_sum += weights[j];
-            } // for j
-
-            float inv_w_sum = 1.0f / w_sum;
-            for (int j = 0; j < k; j++)
-            {
-                weights[j] *= inv_w_sum;
-            } // for j
-
-            /* 3. Reconstruct output frame */
-            for (size_t p = 0; p < npix; p++)
-            {
-                float val = 0.0f;
-                for (int j = 0; j < k; j++)
+                const float *src = tr_out + (size_t)n_idx * npix;
+                float wm = weights[m];
+                for (size_t p = 0; p < npix; p++)
                 {
-                    int n_idx = local_neighbors[j].index;
-                    val += weights[j] * tr_out[(size_t)n_idx * npix + p];
-                } // for j
-
-                q_rec[p]  = val;
-                q_diff[p] = fabsf(val - q_true[p]);
-            } // for p
-
-            /* 4. Evaluate metrics */
-            double mse = 0.0;
-            double mean_true = 0.0, mean_rec = 0.0;
+                    q_rec[p] += wm * src[p];
+                }
+            }
             for (size_t p = 0; p < npix; p++)
             {
-                double d = (double)(q_rec[p] - q_true[p]);
-                mse += d * d;
-                mean_true += (double)q_true[p];
-                mean_rec  += (double)q_rec[p];
+                q_diff[p] = fabsf(q_rec[p] - q_true[p]);
             }
-            mse /= (double)npix;
-            mean_true /= (double)npix;
-            mean_rec  /= (double)npix;
 
-            double rmse = sqrt(mse);
-
-            /* PSNR relative to peak value 1.0 */
-            double psnr = (mse > 1e-12) ? (10.0 * log10(1.0 / mse)) : 100.0;
-
-            /* Pearson correlation */
-            double var_t = 0.0, var_r = 0.0, cov_tr = 0.0;
-            for (size_t p = 0; p < npix; p++)
-            {
-                double dt = (double)q_true[p] - mean_true;
-                double dr = (double)q_rec[p]  - mean_rec;
-                var_t += dt * dt;
-                var_r += dr * dr;
-                cov_tr += dt * dr;
-            }
-            double corr = (var_t > 1e-12 && var_r > 1e-12)
-                        ? (cov_tr / (sqrt(var_t) * sqrt(var_r)))
-                        : 1.0;
-
+            double rmse = 0.0;
+            double psnr = 0.0;
+            double corr = 0.0;
+            evaluate_frame_metrics(q_rec, q_true, npix, &rmse, &psnr, &corr);
             sum_rmse += rmse;
             sum_psnr += psnr;
             sum_corr += corr;
-
-            if (psnr < min_psnr) min_psnr = psnr;
-            if (psnr > max_psnr) max_psnr = psnr;
+            if (psnr < min_psnr)
+            {
+                min_psnr = psnr;
+            }
+            if (psnr > max_psnr)
+            {
+                max_psnr = psnr;
+            }
         } // for q
 
         free(local_neighbors);
         free(weights);
     } // OpenMP parallel
+
+    if (alloc_err)
+    {
+        fprintf(stderr, "Error: malloc failed in worker thread\n");
+        free(tr_in);
+        free(tr_out);
+        free(te_in);
+        free(te_true);
+        free(recon_out);
+        free(diff_out);
+        return 1;
+    }
 
     double mean_rmse = sum_rmse / (double)n_test;
     double mean_psnr = sum_psnr / (double)n_test;

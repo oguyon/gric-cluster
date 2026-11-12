@@ -83,6 +83,18 @@ static void print_help(
     cli_print_color_mode();
 }
 
+static void free_dimdensity_results(
+    DimDensityResults *results)
+{
+    free(results->local_dim);
+    free(results->local_dim_med);
+    free(results->local_dim_mean);
+    free(results->density);
+    free(results->log_density);
+    free(results->rk_dist);
+    memset(results, 0, sizeof(*results));
+}
+
 int main(
     int   argc,
     char *argv[])
@@ -292,22 +304,7 @@ int main(
     if (dimdensity_compute_mack_density(&dist_data, &config, &results) != 0)
     {
         fprintf(stderr, "Error: Mack-Rosenblatt density estimation failed\n");
-        if (results.local_dim != NULL)
-        {
-            free(results.local_dim);
-        }
-        if (results.local_dim_med != NULL)
-        {
-            free(results.local_dim_med);
-        }
-        if (results.local_dim_mean != NULL)
-        {
-            free(results.local_dim_mean);
-        }
-        if (results.rk_dist != NULL)
-        {
-            free(results.rk_dist);
-        }
+        free_dimdensity_results(&results);
         dimdensity_free_distances(&dist_data);
         return 1;
     }
@@ -318,54 +315,44 @@ int main(
 
     // 4. Compute Statistical Summary & Histograms
     DimDensityStats stats;
+    memset(&stats, 0, sizeof(stats));
     if (dimdensity_compute_stats(&results, &stats, 15) != 0)
     {
         fprintf(stderr, "Error: Failed to compute summary statistics\n");
+        dimdensity_free_stats(&stats);
+        free_dimdensity_results(&results);
+        dimdensity_free_distances(&dist_data);
+        return 1;
     }
 
     // 5. Output Results
+    int rc = 0;
     if (config.json_mode)
     {
-        dimdensity_write_json_report(
-            stdout, &config, &dist_data, &results, &stats, elapsed_ms);
-        if (config.output_path != NULL)
+        if (dimdensity_write_json_report(
+                stdout, &config, &dist_data, &results, &stats, elapsed_ms) != 0)
         {
-            dimdensity_write_results(&config, &dist_data, &results, &stats);
+            rc = 1;
+        }
+        if (config.output_path != NULL &&
+            dimdensity_write_results(&config, &dist_data, &results, &stats) != 0)
+        {
+            rc = 1;
         }
     }
     else
     {
         dimdensity_print_dashboard(&config, &dist_data, &results, &stats, elapsed_ms);
-        dimdensity_write_results(&config, &dist_data, &results, &stats);
+        if (dimdensity_write_results(&config, &dist_data, &results, &stats) != 0)
+        {
+            rc = 1;
+        }
     }
 
     // Cleanup
     dimdensity_free_stats(&stats);
-    if (results.local_dim != NULL)
-    {
-        free(results.local_dim);
-    }
-    if (results.local_dim_med != NULL)
-    {
-        free(results.local_dim_med);
-    }
-    if (results.local_dim_mean != NULL)
-    {
-        free(results.local_dim_mean);
-    }
-    if (results.density != NULL)
-    {
-        free(results.density);
-    }
-    if (results.log_density != NULL)
-    {
-        free(results.log_density);
-    }
-    if (results.rk_dist != NULL)
-    {
-        free(results.rk_dist);
-    }
+    free_dimdensity_results(&results);
     dimdensity_free_distances(&dist_data);
 
-    return 0;
+    return rc;
 }

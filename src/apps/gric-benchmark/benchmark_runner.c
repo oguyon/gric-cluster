@@ -269,6 +269,55 @@ static void determine_radius_limit(
     out_rlim[out_rlim_size - 1] = '\0';
 }
 
+static int resolve_pattern_input(
+    const char            *pattern,
+    const char            *effective_type,
+    const BenchmarkConfig *config,
+    const BenchmarkPaths  *paths,
+    const char            *txt_file,
+    const char            *fits_file,
+    const char            *nbsample_str,
+    char                  *input_file,
+    size_t                 input_sz)
+{
+    if (strcmp(effective_type, "fits") == 0)
+    {
+        snprintf(input_file, input_sz, "%s", fits_file);
+        return 0;
+    }
+    if (strcmp(effective_type, "txt") == 0)
+    {
+        snprintf(input_file, input_sz, "%s", txt_file);
+        return 0;
+    }
+    if (strcmp(effective_type, "stream") == 0)
+    {
+        snprintf(input_file, input_sz, "%s", pattern);
+        return 0;
+    }
+    if (strcmp(effective_type, "mp4") == 0)
+    {
+        snprintf(input_file, input_sz, "%s%s.mp4", paths->read_prefix, pattern);
+        if (config->reuse_mp4 && access(input_file, F_OK) == 0)
+        {
+            printf("Re-using existing video file: %s\n", input_file);
+            return 0;
+        }
+        printf("Converting %s to %s...\n", txt_file, input_file);
+        char *vid_args[] = {
+            (char *)paths->txt2mp4_path, "64", "0.1", (char *)txt_file,
+            input_file, "0.0", (char *)nbsample_str, NULL
+        };
+        int vid_status = run_command_redirect(paths->txt2mp4_path, vid_args, "/dev/null");
+        if (vid_status != 0)
+        {
+            fprintf(stderr, "Error: Video conversion failed (exit code %d)\n", vid_status);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int run_benchmark_suite(
     const BenchmarkConfig *config,
     const BenchmarkPaths  *paths,
@@ -325,50 +374,11 @@ int run_benchmark_suite(
             continue;
         }
 
-        char input_file[512];
-        if (strcmp(effective_type, "fits") == 0)
+        char input_file[512] = "";
+        if (resolve_pattern_input(pattern, effective_type, config, paths, txt_file, fits_file,
+                                  nbsample_str, input_file, sizeof(input_file)) != 0)
         {
-            strcpy(input_file, fits_file);
-        }
-        else if (strcmp(effective_type, "txt") == 0)
-        {
-            strcpy(input_file, txt_file);
-        }
-        else if (strcmp(effective_type, "mp4") == 0)
-        {
-            snprintf(input_file, sizeof(input_file), "%s%s.mp4", paths->read_prefix, pattern);
-            int skip_vid = 0;
-            if (config->reuse_mp4 && access(input_file, F_OK) == 0)
-            {
-                printf("Re-using existing video file: %s\n", input_file);
-                skip_vid = 1;
-            }
-
-            if (!skip_vid)
-            {
-                printf("Converting %s to %s...\n", txt_file, input_file);
-                char *vid_args[] =
-                {
-                    (char *)paths->txt2mp4_path,
-                    "64",
-                    "0.1",
-                    txt_file,
-                    input_file,
-                    "0.0",
-                    nbsample_str,
-                    NULL
-                };
-                int vid_status = run_command_redirect(paths->txt2mp4_path, vid_args, "/dev/null");
-                if (vid_status != 0)
-                {
-                    fprintf(stderr, "Error: Video conversion failed (exit code %d)\n", vid_status);
-                    continue;
-                }
-            }
-        }
-        else if (strcmp(effective_type, "stream") == 0)
-        {
-            strcpy(input_file, pattern);
+            continue;
         }
 
         char cur_rlim[32];
@@ -388,8 +398,6 @@ int run_benchmark_suite(
         char *cluster_args[256];
         int cluster_argc = 0;
 
-        cluster_args[cluster_argc++] = "/usr/bin/time";
-        cluster_args[cluster_argc++] = "-v";
         cluster_args[cluster_argc++] = (char *)paths->rnuc_path;
         cluster_args[cluster_argc++] = cur_rlim;
         cluster_args[cluster_argc++] = "-maxcl";
@@ -426,7 +434,10 @@ int run_benchmark_suite(
         cluster_args[cluster_argc++] = input_file;
         cluster_args[cluster_argc] = NULL;
 
-        int run_status = run_command_redirect("/usr/bin/time", cluster_args, log_file);
+        double wall_ms = 0.0;
+        long   maxrss_kb = 0;
+        int run_status = run_command_timed(paths->rnuc_path, cluster_args, log_file,
+                                           &wall_ms, &maxrss_kb);
         if (run_status != 0)
         {
             fprintf(stderr, "Warning: gric-cluster exited with status %d\n", run_status);
@@ -460,6 +471,14 @@ int run_benchmark_suite(
             log_file, m_time, m_dists,
             m_dists_sample, m_dists_inter,
             m_clusters, m_mem);
+        if (strcmp(m_time, "N/A") == 0 && wall_ms > 0.0)
+        {
+            snprintf(m_time, sizeof(m_time), "%.3f", wall_ms);
+        }
+        if (strcmp(m_mem, "N/A") == 0 && maxrss_kb > 0)
+        {
+            snprintf(m_mem, sizeof(m_mem), "%ld", maxrss_kb);
+        }
 
         printf("Result: Time=%sms, Clusters=%s, Mem=%sKB\n",
                m_time, m_clusters, m_mem);

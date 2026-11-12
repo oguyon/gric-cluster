@@ -79,11 +79,17 @@ void compute_derived_stats(
         return;
     }
 
-    int n = state->num_clusters;
+    int    n = state->num_clusters;
+    size_t nn = (size_t)n * (size_t)n;
     state->cluster_sizes = calloc((size_t)n, sizeof(long));
     state->birth_frames = malloc((size_t)n * sizeof(long));
     state->death_frames = malloc((size_t)n * sizeof(long));
-    state->transition_matrix = calloc((size_t)(n * n), sizeof(long));
+    state->transition_matrix = calloc(nn, sizeof(long));
+    if (state->cluster_sizes == NULL || state->birth_frames == NULL ||
+        state->death_frames == NULL || state->transition_matrix == NULL)
+    {
+        return;
+    }
 
     for (int i = 0; i < n; i++)
     {
@@ -91,12 +97,14 @@ void compute_derived_stats(
         state->death_frames[i] = -1;
     }
 
+    long valid_assigned = 0;
     for (long t = 0; t < state->assignments_count; t++)
     {
         int c = state->assignments[t];
         if (c >= 0 && c < n)
         {
             state->cluster_sizes[c]++;
+            valid_assigned++;
             if (state->birth_frames[c] == -1)
             {
                 state->birth_frames[c] = t;
@@ -108,27 +116,30 @@ void compute_derived_stats(
                 int prev_c = state->assignments[t - 1];
                 if (prev_c >= 0 && prev_c < n)
                 {
-                    state->transition_matrix[prev_c * n + c]++;
+                    state->transition_matrix[(size_t)prev_c * (size_t)n + (size_t)c]++;
                 }
             }
         }
     }
 
     double entropy = 0.0;
-    double log_2 = log(2.0);
+    long   denom = (valid_assigned > 0) ? valid_assigned : state->assignments_count;
     for (int i = 0; i < n; i++)
     {
-        if (state->cluster_sizes[i] > 0 && state->assignments_count > 0)
+        if (state->cluster_sizes[i] > 0 && denom > 0)
         {
-            double p = (double)state->cluster_sizes[i] / (double)state->assignments_count;
-            entropy -= p * (log(p) / log_2);
+            double p = (double)state->cluster_sizes[i] / (double)denom;
+            if (p > 0.0)
+            {
+                entropy -= p * log2(p);
+            }
         }
     }
 
     state->shannon_entropy = entropy;
     if (n > 1)
     {
-        state->normalized_entropy = entropy / (log((double)n) / log_2);
+        state->normalized_entropy = entropy / log2((double)n);
     }
     else
     {
@@ -150,6 +161,82 @@ double compute_euclidean_distance(
     return sqrt(sum);
 } // compute_euclidean_distance
 
+static double *load_anchor_matrix(
+    FILE *f_anc,
+    int   n,
+    int  *out_dim)
+{
+    int  dim = 0;
+    char first_line[65536];
+    int  found_first = 0;
+    while (fgets(first_line, sizeof(first_line), f_anc) != NULL)
+    {
+        char *q = first_line;
+        while (isspace((unsigned char)*q))
+        {
+            q++;
+        }
+        if (*q != '\0' && *q != '#')
+        {
+            found_first = 1;
+            break;
+        }
+    }
+    if (!found_first || n <= 0)
+    {
+        return NULL;
+    }
+    rewind(f_anc);
+
+    for (char *p = first_line, *prev = NULL; *p != '\0'; p++)
+    {
+        if (!isspace((unsigned char)*p))
+        {
+            if (prev == NULL)
+            {
+                dim++;
+                prev = p;
+            }
+        }
+        else
+        {
+            prev = NULL;
+        }
+    }
+    if (dim == 0)
+    {
+        return NULL;
+    }
+
+    double *anchors = calloc((size_t)n * (size_t)dim, sizeof(double));
+    if (anchors == NULL)
+    {
+        return NULL;
+    }
+
+    int anc_idx = 0;
+    while (anc_idx < n && fgets(first_line, sizeof(first_line), f_anc) != NULL)
+    {
+        if (first_line[0] == '#')
+        {
+            continue;
+        }
+        char *token = strtok(first_line, " \t\r\n");
+        if (token == NULL)
+        {
+            continue;
+        }
+        for (int k = 0; k < dim && token != NULL; k++)
+        {
+            anchors[(size_t)anc_idx * (size_t)dim + (size_t)k] = atof(token);
+            token = strtok(NULL, " \t\r\n");
+        }
+        anc_idx++;
+    }
+    *out_dim = dim;
+    return anchors;
+}
+
 int analyze_spatial_spread(
     const char    *points_file,
     const char    *anchors_file,
@@ -170,69 +257,15 @@ int analyze_spatial_spread(
         return -1;
     }
 
-    int n = state->num_clusters;
-
-    int    dim = 0;
-    char   first_line[65536];
-    if (fgets(first_line, sizeof(first_line), f_anc) == NULL)
-    {
-        fclose(f_pts);
-        fclose(f_anc);
-        return -1;
-    }
-    rewind(f_anc);
-
-    {
-        char *p = first_line;
-        int   in_num = 0;
-        while (*p != '\0')
-        {
-            if (!isspace((unsigned char)*p))
-            {
-                if (!in_num)
-                {
-                    dim++;
-                    in_num = 1;
-                }
-            }
-            else
-            {
-                in_num = 0;
-            }
-            p++;
-        }
-    }
-
-    if (dim == 0)
-    {
-        fclose(f_pts);
-        fclose(f_anc);
-        return -1;
-    }
-
-    double *anchors = malloc((size_t)(n * dim) * sizeof(double));
+    int     n = state->num_clusters;
+    int     dim = 0;
+    double *anchors = load_anchor_matrix(f_anc, n, &dim);
+    fclose(f_anc);
     if (anchors == NULL)
     {
         fclose(f_pts);
-        fclose(f_anc);
         return -1;
     }
-
-    for (int i = 0; i < n; i++)
-    {
-        char anchor_line[65536];
-        if (fgets(anchor_line, sizeof(anchor_line), f_anc) == NULL)
-        {
-            break;
-        }
-        char *token = strtok(anchor_line, " \t\r\n");
-        for (int k = 0; k < dim && token != NULL; k++)
-        {
-            anchors[i * dim + k] = atof(token);
-            token = strtok(NULL, " \t\r\n");
-        }
-    }
-    fclose(f_anc);
 
     double *cluster_dist_sum = calloc((size_t)n, sizeof(double));
     double *cluster_dist_sq_sum = calloc((size_t)n, sizeof(double));
@@ -278,9 +311,8 @@ int analyze_spatial_spread(
         int assigned_c = state->assignments[frame_idx];
         if (assigned_c >= 0 && assigned_c < n)
         {
-            double d = compute_euclidean_distance(point_coords,
-                                                  &anchors[assigned_c * dim],
-                                                  dim);
+            double d = compute_euclidean_distance(
+                point_coords, &anchors[(size_t)assigned_c * (size_t)dim], dim);
             cluster_dist_sum[assigned_c] += d;
             cluster_dist_sq_sum[assigned_c] += (d * d);
             if (d > cluster_dist_max[assigned_c])

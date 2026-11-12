@@ -122,6 +122,109 @@ double dimdensity_estimate_single_mle(
 }
 
 /**
+ * clamp_dim() - Clamp raw MLE dimension estimate to valid finite bounds.
+ */
+static inline double clamp_dim(
+    double d)
+{
+    if (isnan(d) || isinf(d))
+    {
+        return 1.0;
+    }
+    if (d < MIN_DIM_VAL)
+    {
+        return MIN_DIM_VAL;
+    }
+    if (d > MAX_DIM_VAL)
+    {
+        return MAX_DIM_VAL;
+    }
+    return d;
+}
+
+/**
+ * estimate_row_mle_prefix() - Single O(k_lim) prefix-sum pass for MLE estimators.
+ */
+static void estimate_row_mle_prefix(
+    const double *restrict row,
+    int                    target_k,
+    int                    use_range,
+    int                    k_min,
+    int                    k_max,
+    int                    unbiased_mle,
+    double                *out_primary,
+    double                *out_med,
+    double                *out_mean)
+{
+    int    k_lim = (use_range && k_max > k_min) ? k_max : target_k;
+    double r0 = (row[0] < EPS_REG) ? EPS_REG : row[0];
+    double prefix_log = log(r0);
+
+    if (use_range && k_max > k_min)
+    {
+        double r1 = (row[1] < EPS_REG) ? EPS_REG : row[1];
+        prefix_log += log(r1);
+        double sum_prim = 0.0;
+        double sum_med = 0.0;
+        double sum_mean = 0.0;
+        int    count_k = 0;
+
+        for (int kc = 3; kc <= k_lim; kc++)
+        {
+            double rk = (row[kc - 1] < EPS_REG) ? EPS_REG : row[kc - 1];
+            double lrk = log(rk);
+            if (kc >= k_min)
+            {
+                double s_diff = (double)(kc - 1) * lrk - prefix_log;
+                double d_mean = 1.0;
+                double d_med = 1.0;
+                double d_cls = 1.0;
+                if (rk > r0 && s_diff >= EPS_REG)
+                {
+                    double raw_unb = (double)(kc - 2) / s_diff;
+                    d_mean = clamp_dim(raw_unb);
+                    d_med = clamp_dim(raw_unb * (((double)kc - 4.0 / 3.0) / (double)(kc - 2)));
+                    d_cls = clamp_dim(raw_unb * ((double)(kc - 1) / (double)(kc - 2)));
+                }
+                sum_mean += d_mean;
+                sum_med += d_med;
+                sum_prim += unbiased_mle ? d_med : d_cls;
+                count_k++;
+            }
+            prefix_log += lrk;
+        }
+        double inv_cnt = (count_k > 0) ? (1.0 / (double)count_k) : 0.0;
+        *out_mean = (count_k > 0) ? (sum_mean * inv_cnt) : 1.0;
+        *out_med = (count_k > 0) ? ((unbiased_mle ? sum_med : sum_prim) * inv_cnt) : 1.0;
+        *out_primary = (count_k > 0) ? (sum_prim * inv_cnt) : 1.0;
+        return;
+    }
+
+    for (int j = 1; j < target_k - 1; j++)
+    {
+        double rj = (row[j] < EPS_REG) ? EPS_REG : row[j];
+        prefix_log += log(rj);
+    }
+    double rk = (row[target_k - 1] < EPS_REG) ? EPS_REG : row[target_k - 1];
+    double s_diff = (double)(target_k - 1) * log(rk) - prefix_log;
+    if (rk <= r0 || s_diff < EPS_REG)
+    {
+        *out_mean = 1.0;
+        *out_med = 1.0;
+        *out_primary = 1.0;
+        return;
+    }
+
+    double raw_unb = (double)(target_k - 2) / s_diff;
+    double d_mean = clamp_dim(raw_unb);
+    double d_med = clamp_dim(raw_unb * (((double)target_k - 4.0 / 3.0) / (double)(target_k - 2)));
+    double d_cls = clamp_dim(raw_unb * ((double)(target_k - 1) / (double)(target_k - 2)));
+    *out_mean = d_mean;
+    *out_med = unbiased_mle ? d_med : d_cls;
+    *out_primary = unbiased_mle ? d_med : d_cls;
+}
+
+/**
  * dimdensity_compute_mle_dimensions() - Estimate dimension for all samples.
  * @dist_data: Input k-NN distance data structure.
  * @config:    Active configuration options.
@@ -212,28 +315,11 @@ int dimdensity_compute_mle_dimensions(
     {
         const double *row = &dist_data->distances[i * (uint64_t)k_avail];
         results->rk_dist[i] = row[target_k - 1];
-
-        if (use_range && k_max > k_min)
-        {
-            double sum_med = 0.0, sum_mean = 0.0;
-            int count_k = 0;
-            for (int k_curr = k_min; k_curr <= k_max; k_curr++)
-            {
-                sum_med += dimdensity_estimate_single_mle(row, k_curr, 2);
-                sum_mean += dimdensity_estimate_single_mle(row, k_curr, 1);
-                count_k++;
-            }
-            results->local_dim_med[i] = (count_k > 0) ? (sum_med / (double)count_k) : 1.0;
-            results->local_dim_mean[i] = (count_k > 0) ? (sum_mean / (double)count_k) : 1.0;
-        }
-        else
-        {
-            results->local_dim_med[i] = dimdensity_estimate_single_mle(row, target_k, 2);
-            results->local_dim_mean[i] = dimdensity_estimate_single_mle(row, target_k, 1);
-        }
-
-        // Primary alias matches median-unbiased default
-        results->local_dim[i] = results->local_dim_med[i];
+        estimate_row_mle_prefix(row, target_k, use_range, k_min, k_max,
+                                config->unbiased_mle,
+                                &results->local_dim[i],
+                                &results->local_dim_med[i],
+                                &results->local_dim_mean[i]);
     } // for (uint64_t i = 0; ...)
 
     return 0;

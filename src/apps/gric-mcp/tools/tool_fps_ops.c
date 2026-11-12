@@ -923,6 +923,33 @@ static int __attribute__((unused)) float_compare(
     return 0;
 } // float_compare
 
+#ifdef USE_IMAGESTREAMIO
+static int read_assign_seqlock(
+    IMAGE    *image,
+    float     snap[GRIC_ASSIGN_NFIELDS],
+    uint64_t *out_cnt0)
+{
+    const float *src = (const float *)image->array.raw;
+    for (int attempt = 0; attempt < 16; attempt++)
+    {
+        if (__atomic_load_n(&image->md[0].write, __ATOMIC_ACQUIRE) != 0)
+        {
+            continue;
+        }
+        uint64_t c0 = __atomic_load_n(&image->md[0].cnt0, __ATOMIC_ACQUIRE);
+        memcpy(snap, src, GRIC_ASSIGN_NFIELDS * sizeof(float));
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&image->md[0].write, __ATOMIC_ACQUIRE) == 0 &&
+            __atomic_load_n(&image->md[0].cnt0, __ATOMIC_ACQUIRE) == c0)
+        {
+            *out_cnt0 = c0;
+            return 0;
+        }
+    }
+    return -1;
+} // read_assign_seqlock
+#endif
+
 int mcp_tool_stream_window(
     const cJSON *args,
     cJSON       *res)
@@ -955,30 +982,16 @@ int mcp_tool_stream_window(
     cJSON *nf_item = cJSON_GetObjectItemCaseSensitive(args, "num_frames");
     if (nf_item != NULL && cJSON_IsNumber(nf_item))
     {
-        num_frames = nf_item->valueint;
-        if (num_frames < 1)
-        {
-            num_frames = 1;
-        }
-        if (num_frames > 5000)
-        {
-            num_frames = 5000;
-        }
+        num_frames = (nf_item->valueint < 1) ? 1 :
+                     ((nf_item->valueint > 5000) ? 5000 : nf_item->valueint);
     }
 
     int timeout_ms = 3000;
     cJSON *to_item = cJSON_GetObjectItemCaseSensitive(args, "timeout_ms");
     if (to_item != NULL && cJSON_IsNumber(to_item))
     {
-        timeout_ms = to_item->valueint;
-        if (timeout_ms < 10)
-        {
-            timeout_ms = 10;
-        }
-        if (timeout_ms > 30000)
-        {
-            timeout_ms = 30000;
-        }
+        timeout_ms = (to_item->valueint < 10) ? 10 :
+                     ((to_item->valueint > 30000) ? 30000 : to_item->valueint);
     }
 
 #ifndef USE_IMAGESTREAMIO
@@ -1019,45 +1032,39 @@ int mcp_tool_stream_window(
         return -1;
     }
 
-    /* Track rolling statistics */
-    uint64_t last_cnt0 = image.md[0].cnt0;
+    uint64_t last_cnt0 = 0;
+    float snap[GRIC_ASSIGN_NFIELDS] = {0};
+    if (read_assign_seqlock(&image, snap, &last_cnt0) != 0)
+    {
+        last_cnt0 = __atomic_load_n(&image.md[0].cnt0, __ATOMIC_ACQUIRE);
+        memcpy(snap, image.array.raw, GRIC_ASSIGN_NFIELDS * sizeof(float));
+    }
+
     int sampled = 0;
     int dropped_frames = 0;
     int new_anchors = 0;
     int within_rlim_count = 0;
-    float start_clusters = 0.0f;
-    float end_clusters = 0.0f;
+    float start_clusters = snap[GRIC_ASSIGN_TOTAL_CLUSTERS];
+    float end_clusters = start_clusters;
 
     struct timespec ts_start, ts_now;
     clock_gettime(CLOCK_MONOTONIC, &ts_start);
 
-    /* Read initial frame snapshot */
-    const float *vec = (const float *)image.array.raw;
-    start_clusters = vec[GRIC_ASSIGN_TOTAL_CLUSTERS];
-
     while (sampled < num_frames)
     {
-        uint64_t cur_cnt0 = image.md[0].cnt0;
-        if (cur_cnt0 != last_cnt0)
+        uint64_t cur_cnt0 = 0;
+        if (read_assign_seqlock(&image, snap, &cur_cnt0) == 0 && cur_cnt0 != last_cnt0)
         {
             if (last_cnt0 != 0 && cur_cnt0 > last_cnt0 + 1)
             {
                 dropped_frames += (int)(cur_cnt0 - last_cnt0 - 1);
             }
             last_cnt0 = cur_cnt0;
-
-            vec = (const float *)image.array.raw;
-            latencies[sampled] = vec[GRIC_ASSIGN_LATENCY_US];
-            distances[sampled] = vec[GRIC_ASSIGN_DIST];
-            if (vec[GRIC_ASSIGN_IS_NEW] > 0.5f)
-            {
-                new_anchors++;
-            }
-            if (vec[GRIC_ASSIGN_WITHIN_RLIM] > 0.5f)
-            {
-                within_rlim_count++;
-            }
-            end_clusters = vec[GRIC_ASSIGN_TOTAL_CLUSTERS];
+            latencies[sampled] = snap[GRIC_ASSIGN_LATENCY_US];
+            distances[sampled] = snap[GRIC_ASSIGN_DIST];
+            new_anchors += (snap[GRIC_ASSIGN_IS_NEW] > 0.5f) ? 1 : 0;
+            within_rlim_count += (snap[GRIC_ASSIGN_WITHIN_RLIM] > 0.5f) ? 1 : 0;
+            end_clusters = snap[GRIC_ASSIGN_TOTAL_CLUSTERS];
             sampled++;
         }
         else
@@ -1073,29 +1080,24 @@ int mcp_tool_stream_window(
         }
     }
 
-    /* If stream was idle and no new frames arrived during sampling, take 1 snapshot */
-    int is_idle = 0;
-    if (sampled == 0)
+    int is_idle = (sampled == 0);
+    if (is_idle)
     {
-        is_idle = 1;
-        vec = (const float *)image.array.raw;
-        latencies[0] = vec[GRIC_ASSIGN_LATENCY_US];
-        distances[0] = vec[GRIC_ASSIGN_DIST];
-        if (vec[GRIC_ASSIGN_IS_NEW] > 0.5f)
+        uint64_t dummy_c = 0;
+        if (read_assign_seqlock(&image, snap, &dummy_c) != 0)
         {
-            new_anchors++;
+            memcpy(snap, image.array.raw, GRIC_ASSIGN_NFIELDS * sizeof(float));
         }
-        if (vec[GRIC_ASSIGN_WITHIN_RLIM] > 0.5f)
-        {
-            within_rlim_count++;
-        }
-        end_clusters = vec[GRIC_ASSIGN_TOTAL_CLUSTERS];
+        latencies[0] = snap[GRIC_ASSIGN_LATENCY_US];
+        distances[0] = snap[GRIC_ASSIGN_DIST];
+        new_anchors += (snap[GRIC_ASSIGN_IS_NEW] > 0.5f) ? 1 : 0;
+        within_rlim_count += (snap[GRIC_ASSIGN_WITHIN_RLIM] > 0.5f) ? 1 : 0;
+        end_clusters = snap[GRIC_ASSIGN_TOTAL_CLUSTERS];
         sampled = 1;
     }
 
     ImageStreamIO_closeIm(&image);
 
-    /* Compute percentiles on latencies and distances */
     qsort(latencies, (size_t)sampled, sizeof(float), float_compare);
 
     double sum_lat = 0.0;
@@ -1107,21 +1109,17 @@ int mcp_tool_stream_window(
     {
         sum_lat += (double)latencies[ii];
         sum_dist += (double)distances[ii];
-        if (distances[ii] < min_dist)
-        {
-            min_dist = distances[ii];
-        }
-        if (distances[ii] > max_dist)
-        {
-            max_dist = distances[ii];
-        }
+        min_dist = (distances[ii] < min_dist) ? distances[ii] : min_dist;
+        max_dist = (distances[ii] > max_dist) ? distances[ii] : max_dist;
     }
 
+    size_t idx_p90 = (size_t)((double)(sampled - 1) * 0.90);
+    size_t idx_p99 = (size_t)((double)(sampled - 1) * 0.99);
     double mean_lat = sum_lat / (double)sampled;
     double mean_dist = sum_dist / (double)sampled;
     float p50_lat = latencies[sampled / 2];
-    float p90_lat = latencies[(size_t)((double)sampled * 0.90)];
-    float p99_lat = latencies[(size_t)((double)sampled * 0.99)];
+    float p90_lat = latencies[idx_p90];
+    float p99_lat = latencies[idx_p99];
     float min_lat = latencies[0];
     float max_lat = latencies[sampled - 1];
     double anchor_rate_1k = ((double)new_anchors * 1000.0) / (double)sampled;

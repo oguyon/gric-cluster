@@ -74,8 +74,9 @@ void crash_handler(
     int sig)
 {
     tui_exit_raw_mode();
-    printf("\033[?1049l\033[?25h\033[0m\n");
-    fflush(stdout);
+    static const char rst_seq[] = "\033[?1049l\033[?25h\033[0m\n";
+    ssize_t wr = write(STDOUT_FILENO, rst_seq, sizeof(rst_seq) - 1);
+    (void)wr;
 
     struct sigaction sa;
     sa.sa_handler = SIG_DFL;

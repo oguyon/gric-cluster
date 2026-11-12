@@ -6,24 +6,23 @@
 #define _POSIX_C_SOURCE 200809L
 #include "help_md_render.h"
 #include "cli_colors.h"
+#include "cli_terminal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
-#include <unistd.h>
-#include <sys/ioctl.h>
 
 /**
  * @brief Get the current terminal width, defaulting to 80 if not available.
  */
 static int get_terminal_width(void)
 {
-    struct winsize ws;
-    if (isatty(STDOUT_FILENO) && ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 20)
+    int w = cli_get_terminal_width();
+    if (w > 120)
     {
-        return (ws.ws_col > 120) ? 120 : (int)ws.ws_col;
+        return 120;
     }
-    return 80;
+    return (w > 20) ? w : 80;
 }
 
 /**
@@ -181,6 +180,134 @@ static void print_wrapped_paragraph(
         putchar('\n');
     }
 }
+
+static int visible_cell_len(
+    const char *s)
+{
+    int n = 0;
+    for (int i = 0; s[i] != '\0'; i++)
+    {
+        if (s[i] == '`' || s[i] == '*')
+        {
+            continue;
+        }
+        n++;
+    }
+    return n;
+} // visible_cell_len
+
+static void render_md_table_row(
+    const char *line_start,
+    int         line_len,
+    int         term_width)
+{
+    int is_delim = 1;
+    int pipe_count = 0;
+    for (int ii = 0; ii < line_len; ii++)
+    {
+        char c = line_start[ii];
+        if (c == '|')
+        {
+            pipe_count++;
+        }
+        if (c != '|' && c != ':' && c != '-' && c != ' ' && c != '\t')
+        {
+            is_delim = 0;
+        }
+    }
+    if (is_delim)
+    {
+        int ncols = (pipe_count > 1) ? (pipe_count - 1) : 2;
+        int dash_w = (term_width > 40) ? (term_width - 4) : 68;
+        int col_w = (ncols > 1) ? ((dash_w - 2 * (ncols - 1)) / ncols) : dash_w;
+        if (col_w < 10)
+        {
+            col_w = 10;
+        }
+        printf("  ");
+        for (int c = 0; c < ncols; c++)
+        {
+            for (int k = 0; k < col_w; k++)
+            {
+                putchar('-');
+            }
+            if (c + 1 < ncols)
+            {
+                printf("  ");
+            }
+        }
+        putchar('\n');
+        return;
+    }
+
+    char cells[12][256];
+    int ncells = 0;
+    const char *cur = line_start;
+    const char *l_end = line_start + line_len;
+
+    while (cur < l_end && ncells < 12)
+    {
+        if (*cur != '|')
+        {
+            cur++;
+            continue;
+        }
+        cur++;
+        if (cur >= l_end)
+        {
+            break;
+        }
+        const char *c_end = cur;
+        while (c_end < l_end && *c_end != '|')
+        {
+            c_end++;
+        }
+        const char *c_start = cur;
+        while (c_start < c_end && (*c_start == ' ' || *c_start == '\t'))
+        {
+            c_start++;
+        }
+        const char *c_trim = c_end;
+        while (c_trim > c_start && (*(c_trim - 1) == ' ' || *(c_trim - 1) == '\t'))
+        {
+            c_trim--;
+        }
+        if (c_end == l_end && c_trim == c_start)
+        {
+            break;
+        }
+        int clen = (int)(c_trim - c_start);
+        if (clen > 255)
+        {
+            clen = 255;
+        }
+        memcpy(cells[ncells], c_start, (size_t)clen);
+        cells[ncells][clen] = '\0';
+        ncells++;
+        cur = c_end;
+    }
+
+    if (ncells <= 0)
+    {
+        return;
+    }
+    int col_w = (ncells == 2) ? 28 : 20;
+    printf("  ");
+    for (int c = 0; c < ncells; c++)
+    {
+        print_inline_formatted(cells[c], (int)strlen(cells[c]));
+        if (c + 1 < ncells)
+        {
+            int vlen = visible_cell_len(cells[c]);
+            for (int sp = vlen; sp < col_w; sp++)
+            {
+                putchar(' ');
+            }
+            printf("  ");
+        }
+    }
+    putchar('\n');
+} // render_md_table_row
 
 void render_markdown_help(
     const char *md_text)
@@ -385,102 +512,7 @@ void render_markdown_help(
         /* Markdown Table row: | col1 | col2 | ... */
         if (line_start[0] == '|')
         {
-            int is_delim = 1;
-            for (int ii = 0; ii < line_len; ii++)
-            {
-                char c = line_start[ii];
-                if (c != '|' && c != ':' && c != '-' && c != ' ' && c != '\t')
-                {
-                    is_delim = 0;
-                    break;
-                }
-            }
-
-            if (is_delim)
-            {
-                printf("  ----------------------------  "
-                       "----------------------------------------\n");
-                continue;
-            }
-
-            char cells[4][256];
-            int ncells = 0;
-            const char *cur = line_start;
-            const char *l_end = line_start + line_len;
-
-            while (cur < l_end && ncells < 4)
-            {
-                if (*cur == '|')
-                {
-                    cur++;
-                    const char *c_start = cur;
-                    while (c_start < l_end && (*c_start == ' ' || *c_start == '\t'))
-                    {
-                        c_start++;
-                    }
-                    const char *c_end = c_start;
-                    while (c_end < l_end && *c_end != '|')
-                    {
-                        c_end++;
-                    }
-                    const char *c_trim = c_end;
-                    while (c_trim > c_start &&
-                           (*(c_trim - 1) == ' ' || *(c_trim - 1) == '\t'))
-                    {
-                        c_trim--;
-                    }
-                    int clen = (int)(c_trim - c_start);
-                    if (clen > 255)
-                    {
-                        clen = 255;
-                    }
-                    if (clen > 0)
-                    {
-                        strncpy(cells[ncells], c_start, (size_t)clen);
-                        cells[ncells][clen] = '\0';
-                        ncells++;
-                    }
-                    cur = c_end;
-                }
-                else
-                {
-                    cur++;
-                }
-            }
-
-            if (ncells >= 2)
-            {
-                int c0_len = (int)strlen(cells[0]);
-                const char *c0_p = cells[0];
-                int is_bold = 0;
-
-                if (c0_len >= 4 && c0_p[0] == '*' && c0_p[1] == '*' &&
-                    c0_p[c0_len - 1] == '*' && c0_p[c0_len - 2] == '*')
-                {
-                    c0_p += 2;
-                    c0_len -= 4;
-                    is_bold = 1;
-                }
-
-                printf("  %s%.*s%s",
-                       is_bold ? ANSI_BOLD : "",
-                       c0_len, c0_p,
-                       is_bold ? ANSI_COLOR_RESET : "");
-
-                for (int sp = c0_len; sp < 28; sp++)
-                {
-                    putchar(' ');
-                }
-                printf("  ");
-                print_inline_formatted(cells[1], (int)strlen(cells[1]));
-                putchar('\n');
-            }
-            else if (ncells == 1)
-            {
-                printf("  ");
-                print_inline_formatted(cells[0], (int)strlen(cells[0]));
-                putchar('\n');
-            }
+            render_md_table_row(line_start, line_len, term_width);
             continue;
         }
 

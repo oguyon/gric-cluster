@@ -60,166 +60,161 @@ void print_help(const char *progname)
     cli_print_color_mode();
 } // print_help
 
-int main(int argc, char *argv[])
+static int count_membership_clusters(
+    FILE *f_memb,
+    int  *out_total,
+    int  *out_active)
 {
-    cli_colors_init();
-    char *input_fname = NULL;
-    char *memb_fname = NULL;
-    char *out_fname = NULL;
-    double rlim = -1.0;
-
-    int arg_idx = 1;
-    while (arg_idx < argc)
+    int   cap = 1024;
+    char *seen = (char *)calloc((size_t)cap, sizeof(char));
+    if (seen == NULL)
     {
-        if (strcmp(argv[arg_idx], "-h") == 0 || strcmp(argv[arg_idx], "--help") == 0)
+        return -1;
+    }
+
+    int  max_cid = -1;
+    int  active_c = 0;
+    char line[1024];
+    while (fgets(line, sizeof(line), f_memb) != NULL)
+    {
+        if (line[0] == '#')
         {
-            print_help(argv[0]);
-            return 0;
+            continue;
         }
-        else if (strcmp(argv[arg_idx], "-rlim") == 0)
+        long m_idx = 0;
+        int  m_id = -1;
+        if (sscanf(line, "%ld %d", &m_idx, &m_id) == 2 && m_id >= 0)
         {
-            if (arg_idx + 1 < argc)
+            if (m_id >= cap)
             {
-                rlim = atof(argv[++arg_idx]);
+                int   new_cap = m_id + 1024;
+                char *grown = (char *)realloc(seen, (size_t)new_cap);
+                if (grown == NULL)
+                {
+                    free(seen);
+                    return -1;
+                }
+                memset(grown + cap, 0, (size_t)(new_cap - cap));
+                seen = grown;
+                cap = new_cap;
             }
-            else
+            if (!seen[m_id])
             {
-                fprintf(stderr, "Error: -rlim requires an argument.\n");
-                return 1;
+                seen[m_id] = 1;
+                active_c++;
             }
-        }
-        else if (argv[arg_idx][0] == '-')
-        {
-            fprintf(stderr, "Error: Unknown option %s\n", argv[arg_idx]);
-            print_usage(argv[0]);
-            return 1;
-        }
-        else
-        {
-            if (!input_fname)
-                input_fname = argv[arg_idx];
-            else if (!memb_fname)
-                memb_fname = argv[arg_idx];
-            else if (!out_fname)
-                out_fname = argv[arg_idx];
-            else
+            if (m_id > max_cid)
             {
-                fprintf(stderr, "Error: Too many arguments.\n");
-                print_usage(argv[0]);
-                return 1;
+                max_cid = m_id;
             }
         }
-        arg_idx++;
     }
 
-    if (!input_fname || !memb_fname || !out_fname)
-    {
-        fprintf(stderr, "Error: Missing required arguments.\n");
-        print_usage(argv[0]);
-        return 1;
-    }
+    free(seen);
+    rewind(f_memb);
+    *out_total = (max_cid >= 0) ? (max_cid + 1) : 0;
+    *out_active = active_c;
+    return 0;
+}
 
-    FILE *f_in = fopen(input_fname, "r");
-    if (!f_in)
-    {
-        perror("Error opening input file");
-        return 1;
-    }
-
-    FILE *f_memb = fopen(memb_fname, "r");
-    if (!f_memb)
-    {
-        perror("Error opening membership file");
-        fclose(f_in);
-        return 1;
-    }
-
-    FILE *f_out = fopen(out_fname, "w");
-    if (!f_out)
-    {
-        perror("Error opening output file");
-        fclose(f_in);
-        fclose(f_memb);
-        return 1;
-    }
-
-    if (rlim >= 0)
-    {
-        fprintf(f_out, "# Parameters:\n");
-        fprintf(f_out, "# rlim %f\n", rlim);
-    }
-
-    int max_cluster_id = 1000;
-    char *cluster_seen = (char *)calloc(max_cluster_id, sizeof(char));
-    if (!cluster_seen)
+static int reconstruct_clustered_stream(
+    FILE *f_in,
+    FILE *f_memb,
+    FILE *f_out,
+    int   init_cap)
+{
+    int   max_cluster_id = (init_cap > 1000) ? init_cap : 1000;
+    char *cluster_seen = (char *)calloc((size_t)max_cluster_id, sizeof(char));
+    if (cluster_seen == NULL)
     {
         perror("Memory allocation failed");
-        return 1;
+        return -1;
     }
 
     char line_in[4096];
     char line_memb[1024];
     long current_frame_idx = 0;
+    int  has_pending = 0;
+    long pending_idx = -1;
+    int  pending_id = -1;
 
-    while (1)
+    while (fgets(line_in, sizeof(line_in), f_in) != NULL)
     {
-        if (!fgets(line_in, sizeof(line_in), f_in))
-            break;
-
         char *p = line_in;
         while (isspace((unsigned char)*p))
+        {
             p++;
+        }
         if (*p == '\0' || *p == '#')
+        {
             continue;
+        }
 
         size_t len = strlen(line_in);
-        if (len > 0 && line_in[len - 1] == '\n')
-            line_in[len - 1] = '\0';
-
-        long m_idx;
-        int m_id;
-        int found_memb = 0;
-        while (fgets(line_memb, sizeof(line_memb), f_memb))
+        while (len > 0 && (line_in[len - 1] == '\n' || line_in[len - 1] == '\r'))
         {
-            if (sscanf(line_memb, "%ld %d", &m_idx, &m_id) == 2)
+            line_in[--len] = '\0';
+        }
+
+        int m_id = -1;
+        int found_memb = 0;
+        if (has_pending && pending_idx == current_frame_idx)
+        {
+            m_id = pending_id;
+            found_memb = 1;
+            has_pending = 0;
+        }
+        else if (!has_pending || pending_idx < current_frame_idx)
+        {
+            has_pending = 0;
+            while (fgets(line_memb, sizeof(line_memb), f_memb) != NULL)
             {
-                if (m_idx == current_frame_idx)
+                if (line_memb[0] == '#')
                 {
-                    found_memb = 1;
-                    break;
+                    continue;
                 }
-                else if (m_idx > current_frame_idx)
+                long m_idx = 0;
+                int  parsed_id = -1;
+                if (sscanf(line_memb, "%ld %d", &m_idx, &parsed_id) == 2)
                 {
-                    break;
+                    if (m_idx == current_frame_idx)
+                    {
+                        m_id = parsed_id;
+                        found_memb = 1;
+                        break;
+                    }
+                    if (m_idx > current_frame_idx)
+                    {
+                        has_pending = 1;
+                        pending_idx = m_idx;
+                        pending_id = parsed_id;
+                        break;
+                    }
                 }
             }
         }
 
-        if (!found_memb)
+        if (!found_memb && !has_pending && feof(f_memb))
         {
-            if (feof(f_memb))
-                break;
+            break;
         }
 
         if (m_id >= 0)
         {
             if (m_id >= max_cluster_id)
             {
-                int new_max = m_id + 1000;
-                char *new_seen = (char *)realloc(cluster_seen, new_max * sizeof(char));
-                if (new_seen)
-                {
-                    memset(new_seen + max_cluster_id, 0, (new_max - max_cluster_id));
-                    cluster_seen = new_seen;
-                    max_cluster_id = new_max;
-                }
-                else
+                int   new_max = m_id + 1000;
+                char *new_seen = (char *)realloc(cluster_seen, (size_t)new_max);
+                if (new_seen == NULL)
                 {
                     fprintf(stderr, "Memory realloc failed for clusters.\n");
-                    break;
+                    free(cluster_seen);
+                    return -1;
                 }
+                memset(new_seen + max_cluster_id, 0, (size_t)(new_max - max_cluster_id));
+                cluster_seen = new_seen;
+                max_cluster_id = new_max;
             }
-
             if (!cluster_seen[m_id])
             {
                 fprintf(f_out, "# NEWCLUSTER %d %ld %s\n", m_id, current_frame_idx, p);
@@ -232,10 +227,104 @@ int main(int argc, char *argv[])
     }
 
     free(cluster_seen);
+    return 0;
+}
+
+int main(
+    int   argc,
+    char *argv[])
+{
+    cli_colors_init();
+    char  *input_fname = NULL;
+    char  *memb_fname = NULL;
+    char  *out_fname = NULL;
+    double rlim = -1.0;
+
+    for (int arg_idx = 1; arg_idx < argc; arg_idx++)
+    {
+        if (strcmp(argv[arg_idx], "-h") == 0 || strcmp(argv[arg_idx], "--help") == 0)
+        {
+            print_help(argv[0]);
+            return 0;
+        }
+        if (strcmp(argv[arg_idx], "-rlim") == 0)
+        {
+            if (arg_idx + 1 >= argc)
+            {
+                fprintf(stderr, "Error: -rlim requires an argument.\n");
+                return 1;
+            }
+            rlim = atof(argv[++arg_idx]);
+        }
+        else if (argv[arg_idx][0] == '-')
+        {
+            fprintf(stderr, "Error: Unknown option %s\n", argv[arg_idx]);
+            print_usage(argv[0]);
+            return 1;
+        }
+        else if (!input_fname)
+        {
+            input_fname = argv[arg_idx];
+        }
+        else if (!memb_fname)
+        {
+            memb_fname = argv[arg_idx];
+        }
+        else if (!out_fname)
+        {
+            out_fname = argv[arg_idx];
+        }
+        else
+        {
+            fprintf(stderr, "Error: Too many arguments.\n");
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+
+    if (!input_fname || !memb_fname || !out_fname)
+    {
+        fprintf(stderr, "Error: Missing required arguments.\n");
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    FILE *f_in = fopen(input_fname, "r");
+    FILE *f_memb = f_in ? fopen(memb_fname, "r") : NULL;
+    FILE *f_out = f_memb ? fopen(out_fname, "w") : NULL;
+    if (!f_in || !f_memb || !f_out)
+    {
+        perror("Error opening file");
+        if (f_in)
+        {
+            fclose(f_in);
+        }
+        if (f_memb)
+        {
+            fclose(f_memb);
+        }
+        return 1;
+    }
+
+    int total_c = 0;
+    int active_c = 0;
+    if (count_membership_clusters(f_memb, &total_c, &active_c) == 0)
+    {
+        fprintf(f_out, "# Stats:\n# Total Clusters %d\n# Actual clusters: %d\n",
+                total_c, active_c);
+    }
+    if (rlim >= 0.0)
+    {
+        fprintf(f_out, "# Parameters:\n# rlim %f\n", rlim);
+    }
+
+    int rc = reconstruct_clustered_stream(f_in, f_memb, f_out, total_c + 16);
     fclose(f_in);
     fclose(f_memb);
     fclose(f_out);
-    printf("Successfully created %s\n", out_fname);
-
-    return 0;
+    if (rc == 0)
+    {
+        printf("Successfully created %s\n", out_fname);
+    }
+    return (rc == 0) ? 0 : 1;
 }

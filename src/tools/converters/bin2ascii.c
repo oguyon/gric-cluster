@@ -3,12 +3,224 @@
  * @brief Utility to decode self-describing GRIC binary files into ASCII tables or stdout.
  */
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <stdint.h>
 #include "gric_bin_io.h"
+
+/**
+ * is_valid_float_fmt() - Validate strict single float printf specifier.
+ */
+static int is_valid_float_fmt(
+    const char *fmt)
+{
+    if (fmt == NULL || fmt[0] != '%')
+    {
+        return 0;
+    }
+    const char *p = fmt + 1;
+    while (*p == '+' || *p == '-' || *p == '0' || *p == ' ' || *p == '#')
+    {
+        p++;
+    }
+    size_t width_digits = 0;
+    while (isdigit((unsigned char)*p))
+    {
+        p++;
+        width_digits++;
+        if (width_digits > 4)
+        {
+            return 0;
+        }
+    }
+    if (*p == '.')
+    {
+        p++;
+        size_t prec_digits = 0;
+        while (isdigit((unsigned char)*p))
+        {
+            p++;
+            prec_digits++;
+            if (prec_digits > 4)
+            {
+                return 0;
+            }
+        }
+        if (prec_digits == 0)
+        {
+            return 0;
+        }
+    }
+    if (*p != 'e' && *p != 'E' && *p != 'f' && *p != 'F' &&
+        *p != 'g' && *p != 'G' && *p != 'a' && *p != 'A')
+    {
+        return 0;
+    }
+    return (p[1] == '\0') ? 1 : 0;
+}
+
+/**
+ * decode_binary_rows() - Stream-decode binary rows into buffered ASCII output.
+ */
+static int decode_binary_rows(
+    FILE                 *in_fp,
+    FILE                 *out_fp,
+    gric_bin_data_type_t  dtype,
+    size_t                nrows,
+    size_t                ncols,
+    int                   write_index,
+    const char           *custom_fmt)
+{
+    size_t elem_sz = gric_bin_data_type_size(dtype);
+    if (dtype == (gric_bin_data_type_t)8)
+    {
+        elem_sz = 1;
+    }
+    if (elem_sz == 0 || ncols == 0)
+    {
+        fprintf(stderr, "Error: Unsupported binary data type code %u\n", (unsigned int)dtype);
+        return 1;
+    }
+
+    size_t line_cap = ncols * 36 + 64;
+    void  *rbuf = malloc(ncols * elem_sz);
+    char  *lbuf = (char *)malloc(line_cap);
+    if (rbuf == NULL || lbuf == NULL)
+    {
+        free(rbuf);
+        free(lbuf);
+        fprintf(stderr, "Error: Out of memory allocating row decode buffers\n");
+        return 1;
+    }
+
+    int rc = 0;
+    for (size_t r = 0; r < nrows; r++)
+    {
+        if (fread(rbuf, elem_sz, ncols, in_fp) != ncols)
+        {
+            fprintf(stderr, "Error: Truncated binary payload at row %zu / %zu\n", r, nrows);
+            rc = 1;
+            break;
+        }
+        size_t pos = 0;
+        if (write_index)
+        {
+            int n = snprintf(lbuf + pos, line_cap - pos, "%zu ", r);
+            if (n > 0)
+            {
+                pos += (size_t)n;
+            }
+        }
+        for (size_t c = 0; c < ncols; c++)
+        {
+            if (pos + 48 >= line_cap)
+            {
+                line_cap *= 2;
+                char *nl = (char *)realloc(lbuf, line_cap);
+                if (nl == NULL)
+                {
+                    rc = 1;
+                    break;
+                }
+                lbuf = nl;
+            }
+            int n = 0;
+            if (custom_fmt != NULL)
+            {
+                double dv = 0.0;
+                if (dtype == GRIC_BIN_DTYPE_FLOAT32)
+                {
+                    dv = (double)((const float *)rbuf)[c];
+                }
+                else if (dtype == GRIC_BIN_DTYPE_FLOAT64)
+                {
+                    dv = ((const double *)rbuf)[c];
+                }
+                else if (dtype == GRIC_BIN_DTYPE_UINT32)
+                {
+                    dv = (double)((const uint32_t *)rbuf)[c];
+                }
+                else if (dtype == GRIC_BIN_DTYPE_INT32)
+                {
+                    dv = (double)((const int32_t *)rbuf)[c];
+                }
+                else if (dtype == GRIC_BIN_DTYPE_UINT16)
+                {
+                    dv = (double)((const uint16_t *)rbuf)[c];
+                }
+                else if (dtype == GRIC_BIN_DTYPE_INT16)
+                {
+                    dv = (double)((const int16_t *)rbuf)[c];
+                }
+                else if (dtype == GRIC_BIN_DTYPE_UINT8)
+                {
+                    dv = (double)((const uint8_t *)rbuf)[c];
+                }
+                else
+                {
+                    dv = (double)((const int8_t *)rbuf)[c];
+                }
+                n = snprintf(lbuf + pos, line_cap - pos, custom_fmt, dv);
+            }
+            else if (dtype == GRIC_BIN_DTYPE_FLOAT32)
+            {
+                n = snprintf(lbuf + pos, line_cap - pos, "%.6f",
+                             (double)((const float *)rbuf)[c]);
+            }
+            else if (dtype == GRIC_BIN_DTYPE_FLOAT64)
+            {
+                n = snprintf(lbuf + pos, line_cap - pos, "%.10f", ((const double *)rbuf)[c]);
+            }
+            else if (dtype == GRIC_BIN_DTYPE_UINT32)
+            {
+                n = snprintf(lbuf + pos, line_cap - pos, "%u", ((const uint32_t *)rbuf)[c]);
+            }
+            else if (dtype == GRIC_BIN_DTYPE_INT32)
+            {
+                n = snprintf(lbuf + pos, line_cap - pos, "%d", ((const int32_t *)rbuf)[c]);
+            }
+            else if (dtype == GRIC_BIN_DTYPE_UINT16)
+            {
+                n = snprintf(lbuf + pos, line_cap - pos, "%u",
+                             (unsigned int)((const uint16_t *)rbuf)[c]);
+            }
+            else if (dtype == GRIC_BIN_DTYPE_INT16)
+            {
+                n = snprintf(lbuf + pos, line_cap - pos, "%d",
+                             (int)((const int16_t *)rbuf)[c]);
+            }
+            else if (dtype == GRIC_BIN_DTYPE_UINT8)
+            {
+                n = snprintf(lbuf + pos, line_cap - pos, "%u",
+                             (unsigned int)((const uint8_t *)rbuf)[c]);
+            }
+            else
+            {
+                n = snprintf(lbuf + pos, line_cap - pos, "%d",
+                             (int)((const int8_t *)rbuf)[c]);
+            }
+            if (n < 0 || (size_t)n >= line_cap - pos)
+            {
+                rc = 1;
+                break;
+            }
+            pos += (size_t)n;
+            lbuf[pos++] = (c + 1 < ncols) ? ' ' : '\n';
+        }
+        if (rc != 0 || fwrite(lbuf, 1, pos, out_fp) != pos)
+        {
+            rc = 1;
+            break;
+        }
+    }
+
+    free(rbuf);
+    free(lbuf);
+    return rc;
+}
 
 /**
  * print_usage() - Print command-line help for gric-bin2ascii.
@@ -224,9 +436,19 @@ int main(
         {
             verbose = 1;
         }
-        else if (strcmp(argv[i], "-fmt") == 0 && i + 1 < argc)
+        else if (strcmp(argv[i], "-fmt") == 0)
         {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "Error: -fmt requires a format specifier.\n");
+                return 1;
+            }
             custom_fmt = argv[++i];
+            if (!is_valid_float_fmt(custom_fmt))
+            {
+                fprintf(stderr, "Error: Invalid -fmt specifier '%s'\n", custom_fmt);
+                return 1;
+            }
         }
         else if (argv[i][0] != '-')
         {
@@ -301,201 +523,59 @@ int main(
         close_out = 1;
     }
 
-    size_t nrows = (hdr.dims[0] > 0) ? (size_t)hdr.dims[0] : 1;
-    size_t ncols = (hdr.ndim > 1 && hdr.dims[1] > 0) ? (size_t)hdr.dims[1] : 1;
-    size_t total_elements = (size_t)hdr.num_elements;
-
-    if (nrows * ncols != total_elements && hdr.ndim <= 2)
+    char *iobuf = (char *)malloc(1024 * 1024);
+    if (iobuf != NULL)
     {
-        if (ncols == 0) ncols = 1;
+        setvbuf(out_fp, iobuf, _IOFBF, 1024 * 1024);
+    }
+
+    size_t nrows = (hdr.dims[0] > 0) ? (size_t)hdr.dims[0] : 1;
+    size_t ncols = 1;
+    for (uint16_t ax = 1; ax < hdr.ndim && ax < 4; ax++)
+    {
+        if (hdr.dims[ax] > 0)
+        {
+            ncols *= (size_t)hdr.dims[ax];
+        }
+    }
+    size_t total_elements = (size_t)hdr.num_elements;
+    if (nrows * ncols != total_elements)
+    {
+        if (ncols == 0)
+        {
+            ncols = 1;
+        }
         nrows = total_elements / ncols;
     }
 
     gric_bin_data_type_t dtype = (gric_bin_data_type_t)hdr.data_type;
-
     if (write_header)
     {
         write_ascii_header(out_fp, &hdr, comment, input_path, write_index);
     }
 
-    if (dtype == GRIC_BIN_DTYPE_FLOAT32)
+    int rc = decode_binary_rows(in_fp, out_fp, dtype, nrows, ncols, write_index, custom_fmt);
+    if (fflush(out_fp) != 0 || ferror(out_fp))
     {
-        const char *fmt = (custom_fmt != NULL) ? custom_fmt : "%.6f";
-        float *fbuf = (float *)malloc(ncols * sizeof(float));
-        if (fbuf != NULL)
-        {
-            for (size_t r = 0; r < nrows; r++)
-            {
-                if (fread(fbuf, sizeof(float), ncols, in_fp) != ncols)
-                {
-                    break;
-                }
-                if (write_index)
-                {
-                    fprintf(out_fp, "%zu ", r);
-                }
-                for (size_t c = 0; c < ncols; c++)
-                {
-                    fprintf(out_fp, fmt, fbuf[c]);
-                    if (c + 1 < ncols) fprintf(out_fp, " ");
-                }
-                fprintf(out_fp, "\n");
-            }
-            free(fbuf);
-        }
-    }
-    else if (dtype == GRIC_BIN_DTYPE_FLOAT64)
-    {
-        const char *fmt = (custom_fmt != NULL) ? custom_fmt : "%.10f";
-        double *dbuf = (double *)malloc(ncols * sizeof(double));
-        if (dbuf != NULL)
-        {
-            for (size_t r = 0; r < nrows; r++)
-            {
-                if (fread(dbuf, sizeof(double), ncols, in_fp) != ncols)
-                {
-                    break;
-                }
-                if (write_index)
-                {
-                    fprintf(out_fp, "%zu ", r);
-                }
-                for (size_t c = 0; c < ncols; c++)
-                {
-                    fprintf(out_fp, fmt, dbuf[c]);
-                    if (c + 1 < ncols) fprintf(out_fp, " ");
-                }
-                fprintf(out_fp, "\n");
-            }
-            free(dbuf);
-        }
-    }
-    else if (dtype == GRIC_BIN_DTYPE_UINT32)
-    {
-        const char *fmt = (custom_fmt != NULL) ? custom_fmt : "%u";
-        uint32_t *u32buf = (uint32_t *)malloc(ncols * sizeof(uint32_t));
-        if (u32buf != NULL)
-        {
-            for (size_t r = 0; r < nrows; r++)
-            {
-                if (fread(u32buf, sizeof(uint32_t), ncols, in_fp) != ncols)
-                {
-                    break;
-                }
-                if (write_index)
-                {
-                    fprintf(out_fp, "%zu ", r);
-                }
-                for (size_t c = 0; c < ncols; c++)
-                {
-                    fprintf(out_fp, fmt, u32buf[c]);
-                    if (c + 1 < ncols) fprintf(out_fp, " ");
-                }
-                fprintf(out_fp, "\n");
-            }
-            free(u32buf);
-        }
-    }
-    else if (dtype == GRIC_BIN_DTYPE_INT32)
-    {
-        const char *fmt = (custom_fmt != NULL) ? custom_fmt : "%d";
-        int32_t *i32buf = (int32_t *)malloc(ncols * sizeof(int32_t));
-        if (i32buf != NULL)
-        {
-            for (size_t r = 0; r < nrows; r++)
-            {
-                if (fread(i32buf, sizeof(int32_t), ncols, in_fp) != ncols)
-                {
-                    break;
-                }
-                if (write_index)
-                {
-                    fprintf(out_fp, "%zu ", r);
-                }
-                for (size_t c = 0; c < ncols; c++)
-                {
-                    fprintf(out_fp, fmt, i32buf[c]);
-                    if (c + 1 < ncols) fprintf(out_fp, " ");
-                }
-                fprintf(out_fp, "\n");
-            }
-            free(i32buf);
-        }
-    }
-    else if (dtype == GRIC_BIN_DTYPE_UINT16)
-    {
-        const char *fmt = (custom_fmt != NULL) ? custom_fmt : "%u";
-        uint16_t *u16buf = (uint16_t *)malloc(ncols * sizeof(uint16_t));
-        if (u16buf != NULL)
-        {
-            for (size_t r = 0; r < nrows; r++)
-            {
-                if (fread(u16buf, sizeof(uint16_t), ncols, in_fp) != ncols)
-                {
-                    break;
-                }
-                if (write_index)
-                {
-                    fprintf(out_fp, "%zu ", r);
-                }
-                for (size_t c = 0; c < ncols; c++)
-                {
-                    fprintf(out_fp, fmt, (unsigned int)u16buf[c]);
-                    if (c + 1 < ncols) fprintf(out_fp, " ");
-                }
-                fprintf(out_fp, "\n");
-            }
-            free(u16buf);
-        }
-    }
-    else if (dtype == GRIC_BIN_DTYPE_INT16)
-    {
-        const char *fmt = (custom_fmt != NULL) ? custom_fmt : "%d";
-        int16_t *i16buf = (int16_t *)malloc(ncols * sizeof(int16_t));
-        if (i16buf != NULL)
-        {
-            for (size_t r = 0; r < nrows; r++)
-            {
-                if (fread(i16buf, sizeof(int16_t), ncols, in_fp) != ncols)
-                {
-                    break;
-                }
-                if (write_index)
-                {
-                    fprintf(out_fp, "%zu ", r);
-                }
-                for (size_t c = 0; c < ncols; c++)
-                {
-                    fprintf(out_fp, fmt, (int)i16buf[c]);
-                    if (c + 1 < ncols) fprintf(out_fp, " ");
-                }
-                fprintf(out_fp, "\n");
-            }
-            free(i16buf);
-        }
-    }
-    else
-    {
-        fprintf(stderr, "Error: Unsupported binary data type code %u\n", dtype);
+        rc = 1;
     }
 
     if (comment != NULL)
     {
         free(comment);
     }
-
     fclose(in_fp);
-    if (close_out)
+    if (close_out && fclose(out_fp) != 0)
     {
-        fclose(out_fp);
+        rc = 1;
     }
+    free(iobuf);
 
-    if (verbose)
+    if (verbose && rc == 0)
     {
         fprintf(stderr, "Decoded %lu rows x %lu cols (%lu elements) from '%s'\n",
                 (unsigned long)nrows, (unsigned long)ncols,
                 (unsigned long)total_elements, input_path);
     }
-
-    return 0;
+    return rc;
 }

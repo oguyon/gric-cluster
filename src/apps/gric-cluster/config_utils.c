@@ -682,7 +682,7 @@ const struct gric_opt *cluster_get_options(
     ClusterConfig *config,
     size_t        *nopts)
 {
-    static struct gric_opt opts[] = {
+    const struct gric_opt opts[] = {
         /* Core Algorithm */
         {"rlim", 'r', GRIC_OPT_CUSTOM, (void *)cb_rlim, 0, "", "<val>",
          "Cluster radius cutoff limit", "Algorithm", "radius", 0},
@@ -703,7 +703,6 @@ const struct gric_opt *cluster_get_options(
         {"pass2-nearest", '\0', GRIC_OPT_FLAG, NULL, 0, "0", NULL,
          "Reassign frames to nearest centroid in pass 2", "Algorithm",
          "pass2nearest,pass2_nearest,reassign,second_pass,second-pass,reallocate,no_reassign", 1},
-
         /* Input / Output */
         {"input", 'i', GRIC_OPT_CUSTOM, (void *)cb_input, 0, "", "<path>",
          "Input FITS/stream/text file path", "Input/Output", "in", 0},
@@ -757,7 +756,6 @@ const struct gric_opt *cluster_get_options(
          "Compute centroid average across assigned frames", "Input/Output", NULL, 0},
         {"distall", '\0', GRIC_OPT_FLAG, NULL, 0, "0", NULL,
          "Calculate all pairwise frame distances", "Input/Output", NULL, 0},
-
         /* Quantization & FastScan */
         {"sq8", '\0', GRIC_OPT_CUSTOM, (void *)cb_sq8, 0, "auto", NULL,
          "Scalar 8-bit quantization", "Quantization", "sq_8,nosq8", 1},
@@ -846,7 +844,6 @@ const struct gric_opt *cluster_get_options(
          "Disable automatic loading of dataset profile", "Optimization", "noprof", 0},
         {"preset", '\0', GRIC_OPT_STRING, NULL, 0, "", "<preset>",
          "Quantization/search parameter preset name", "Optimization", NULL, 0},
-
         /* GPU Acceleration */
         {"gpu", '\0', GRIC_OPT_CUSTOM, (void *)cb_gpu, 0, "0", NULL,
          "Enable CUDA GPU acceleration", "GPU Acceleration", NULL, 1},
@@ -872,115 +869,117 @@ const struct gric_opt *cluster_get_options(
     };
 
     size_t count = sizeof(opts) / sizeof(opts[0]);
+    static __thread struct gric_opt bound_opts[sizeof(opts) / sizeof(opts[0])];
+    memcpy(bound_opts, opts, sizeof(opts));
 
     if (config != NULL)
     {
         /* Bind target pointers to active configuration struct */
         for (size_t ii = 0; ii < count; ii++)
         {
-            const char *name = opts[ii].long_name;
+            const char *name = bound_opts[ii].long_name;
             if (strcmp(name, "dprob") == 0)
-                opts[ii].target = &config->algo.deltaprob;
+                bound_opts[ii].target = &config->algo.deltaprob;
             else if (strcmp(name, "maxcl") == 0)
-                opts[ii].target = &config->algo.maxnbclust;
+                bound_opts[ii].target = &config->algo.maxnbclust;
             else if (strcmp(name, "discard-frac") == 0)
-                opts[ii].target = &config->algo.discard_fraction;
+                bound_opts[ii].target = &config->algo.discard_fraction;
             else if (strcmp(name, "swap-remove") == 0)
-                opts[ii].target = &config->algo.swap_remove;
+                bound_opts[ii].target = &config->algo.swap_remove;
             else if (strcmp(name, "double") == 0)
-                opts[ii].target = &config->algo.use_double;
+                bound_opts[ii].target = &config->algo.use_double;
             else if (strcmp(name, "pass2-nearest") == 0)
-                opts[ii].target = &config->algo.pass2_nearest_mode;
+                bound_opts[ii].target = &config->algo.pass2_nearest_mode;
             else if (strcmp(name, "maxim") == 0)
-                opts[ii].target = &config->input.maxnbfr;
+                bound_opts[ii].target = &config->input.maxnbfr;
             else if (strcmp(name, "progress") == 0)
-                opts[ii].target = &config->output.progress_mode;
+                bound_opts[ii].target = &config->output.progress_mode;
             else if (strcmp(name, "verbose") == 0)
-                opts[ii].target = &config->output.verbose_level;
+                bound_opts[ii].target = &config->output.verbose_level;
             else if (strcmp(name, "fitsout") == 0)
-                opts[ii].target = &config->output.fitsout_mode;
+                bound_opts[ii].target = &config->output.fitsout_mode;
             else if (strcmp(name, "pngout") == 0)
-                opts[ii].target = &config->output.pngout_mode;
+                bound_opts[ii].target = &config->output.pngout_mode;
             else if (strcmp(name, "filelist") == 0)
-                opts[ii].target = &config->input.filelist_mode;
+                bound_opts[ii].target = &config->input.filelist_mode;
             else if (strcmp(name, "stream") == 0)
-                opts[ii].target = &config->input.stream_input_mode;
+                bound_opts[ii].target = &config->input.stream_input_mode;
             else if (strcmp(name, "cnt2sync") == 0)
-                opts[ii].target = &config->input.cnt2sync_mode;
+                bound_opts[ii].target = &config->input.cnt2sync_mode;
             else if (strcmp(name, "tm-out") == 0)
-                opts[ii].target = &config->output.output_tm;
+                bound_opts[ii].target = &config->output.output_tm;
             else if (strcmp(name, "dcc") == 0)
-                opts[ii].target = &config->output.output_dcc;
+                bound_opts[ii].target = &config->output.output_dcc;
             else if (strcmp(name, "dcc-sq16") == 0)
-                opts[ii].target = &config->output.dcc_sq16_output;
+                bound_opts[ii].target = &config->output.dcc_sq16_output;
             else if (strcmp(name, "anchors") == 0)
-                opts[ii].target = &config->output.output_anchors;
+                bound_opts[ii].target = &config->output.output_anchors;
             else if (strcmp(name, "counts") == 0)
-                opts[ii].target = &config->output.output_counts;
+                bound_opts[ii].target = &config->output.output_counts;
             else if (strcmp(name, "membership") == 0)
-                opts[ii].target = &config->output.output_membership;
+                bound_opts[ii].target = &config->output.output_membership;
             else if (strcmp(name, "evals") == 0)
-                opts[ii].target = &config->output.output_evals;
+                bound_opts[ii].target = &config->output.output_evals;
             else if (strcmp(name, "discarded") == 0)
-                opts[ii].target = &config->output.output_discarded;
+                bound_opts[ii].target = &config->output.output_discarded;
             else if (strcmp(name, "clustered") == 0)
-                opts[ii].target = &config->output.output_clustered;
+                bound_opts[ii].target = &config->output.output_clustered;
             else if (strcmp(name, "clusters") == 0)
-                opts[ii].target = &config->output.output_clusters;
+                bound_opts[ii].target = &config->output.output_clusters;
             else if (strcmp(name, "scandist") == 0)
-                opts[ii].target = &config->input.scandist_mode;
+                bound_opts[ii].target = &config->input.scandist_mode;
             else if (strcmp(name, "avg") == 0)
-                opts[ii].target = &config->output.average_mode;
+                bound_opts[ii].target = &config->output.average_mode;
             else if (strcmp(name, "distall") == 0)
-                opts[ii].target = &config->output.distall_mode;
+                bound_opts[ii].target = &config->output.distall_mode;
             else if (strcmp(name, "eq16-adc") == 0)
-                opts[ii].target = &config->optim.use_eq16_adc;
+                bound_opts[ii].target = &config->optim.use_eq16_adc;
             else if (strcmp(name, "sq16-ratio") == 0)
-                opts[ii].target = &config->optim.sq16_ratio;
+                bound_opts[ii].target = &config->optim.sq16_ratio;
             else if (strcmp(name, "memo") == 0)
-                opts[ii].target = &config->optim.use_memo;
+                bound_opts[ii].target = &config->optim.use_memo;
             else if (strcmp(name, "batch-dist") == 0)
-                opts[ii].target = &config->optim.use_batch_dist;
+                bound_opts[ii].target = &config->optim.use_batch_dist;
             else if (strcmp(name, "ncpu") == 0)
-                opts[ii].target = &config->optim.ncpu;
+                bound_opts[ii].target = &config->optim.ncpu;
             else if (strcmp(name, "gprob") == 0)
-                opts[ii].target = &config->optim.gprob_mode;
+                bound_opts[ii].target = &config->optim.gprob_mode;
             else if (strcmp(name, "fmatcha") == 0)
-                opts[ii].target = &config->optim.fmatch_a;
+                bound_opts[ii].target = &config->optim.fmatch_a;
             else if (strcmp(name, "fmatchb") == 0)
-                opts[ii].target = &config->optim.fmatch_b;
+                bound_opts[ii].target = &config->optim.fmatch_b;
             else if (strcmp(name, "maxvis") == 0)
-                opts[ii].target = &config->optim.max_gprob_visitors;
+                bound_opts[ii].target = &config->optim.max_gprob_visitors;
             else if (strcmp(name, "te4-max-anchors") == 0)
-                opts[ii].target = &config->optim.te4_max_anchors;
+                bound_opts[ii].target = &config->optim.te4_max_anchors;
             else if (strcmp(name, "entropy-max-targets") == 0)
-                opts[ii].target = &config->optim.entropy_max_targets;
+                bound_opts[ii].target = &config->optim.entropy_max_targets;
             else if (strcmp(name, "entropy-min-prob") == 0)
-                opts[ii].target = &config->optim.entropy_min_prob;
+                bound_opts[ii].target = &config->optim.entropy_min_prob;
             else if (strcmp(name, "entropy-gate") == 0)
-                opts[ii].target = &config->optim.entropy_gate_bits;
+                bound_opts[ii].target = &config->optim.entropy_gate_bits;
             else if (strcmp(name, "entropy-first-gate") == 0)
-                opts[ii].target = &config->optim.entropy_first_gate_bits;
+                bound_opts[ii].target = &config->optim.entropy_first_gate_bits;
             else if (strcmp(name, "entropy-fast") == 0)
-                opts[ii].target = &config->optim.entropy_fast_mode;
+                bound_opts[ii].target = &config->optim.entropy_fast_mode;
             else if (strcmp(name, "entropy-leader") == 0)
-                opts[ii].target = &config->optim.entropy_leader_shortcut;
+                bound_opts[ii].target = &config->optim.entropy_leader_shortcut;
             else if (strcmp(name, "entropy-leader-cutoff") == 0)
-                opts[ii].target = &config->optim.entropy_leader_cutoff;
+                bound_opts[ii].target = &config->optim.entropy_leader_cutoff;
             else if (strcmp(name, "sparse-dcc-extra-evals") == 0)
-                opts[ii].target = &config->optim.sparse_dcc_extra_evals;
+                bound_opts[ii].target = &config->optim.sparse_dcc_extra_evals;
             else if (strcmp(name, "soft-bayesian-sigma") == 0)
-                opts[ii].target = &config->optim.soft_bayesian_sigma_coeff;
+                bound_opts[ii].target = &config->optim.soft_bayesian_sigma_coeff;
             else if (strcmp(name, "xtile-decay") == 0)
-                opts[ii].target = &config->optim.xtile_decay;
+                bound_opts[ii].target = &config->optim.xtile_decay;
             else if (strcmp(name, "retrieval-window") == 0)
-                opts[ii].target = &config->input.retrieval_window;
+                bound_opts[ii].target = &config->input.retrieval_window;
             else if (strcmp(name, "no-prof") == 0)
-                opts[ii].target = &config->optim.no_prof;
+                bound_opts[ii].target = &config->optim.no_prof;
             else if (strcmp(name, "preset") == 0)
             {
-                opts[ii].target = config->optim.preset_name;
-                opts[ii].target_size = sizeof(config->optim.preset_name);
+                bound_opts[ii].target = config->optim.preset_name;
+                bound_opts[ii].target_size = sizeof(config->optim.preset_name);
             }
         }
     }
@@ -989,7 +988,7 @@ const struct gric_opt *cluster_get_options(
     {
         *nopts = count;
     }
-    return opts;
+    return bound_opts;
 }
 
 int apply_option(

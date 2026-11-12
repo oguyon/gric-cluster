@@ -4,6 +4,9 @@
  */
 
 #include "analysis_state.h"
+#include "gric_bin_header.h"
+#include <ctype.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -148,21 +151,101 @@ int parse_log_file(
     return 0;
 } // parse_log_file
 
+static int parse_membership_bin_payload(
+    FILE                    *f,
+    const gric_bin_header_t *hdr,
+    AnalysisState           *state)
+{
+    size_t n = (size_t)hdr->num_elements;
+    if (n == 0)
+    {
+        return 0;
+    }
+    state->assignments = malloc(n * sizeof(int));
+    if (state->assignments == NULL)
+    {
+        return -1;
+    }
+
+    for (size_t ii = 0; ii < n; ii++)
+    {
+        int val = 0;
+        if (hdr->data_type == GRIC_BIN_DTYPE_UINT32)
+        {
+            uint32_t u = 0;
+            if (fread(&u, sizeof(u), 1, f) != 1)
+            {
+                return -1;
+            }
+            val = (int)u;
+        }
+        else if (hdr->data_type == GRIC_BIN_DTYPE_INT32)
+        {
+            int32_t s = 0;
+            if (fread(&s, sizeof(s), 1, f) != 1)
+            {
+                return -1;
+            }
+            val = (int)s;
+        }
+        else if (hdr->data_type == GRIC_BIN_DTYPE_UINT16)
+        {
+            uint16_t u16 = 0;
+            if (fread(&u16, sizeof(u16), 1, f) != 1)
+            {
+                return -1;
+            }
+            val = (int)u16;
+        }
+        else
+        {
+            return -1;
+        }
+        state->assignments[ii] = val;
+    }
+    state->assignments_count = (long)n;
+    return 0;
+} // parse_membership_bin_payload
+
 int parse_membership_file(
     const char    *filename,
     AnalysisState *state)
 {
-    FILE *f = fopen(filename, "r");
+    FILE *f = fopen(filename, "rb");
     if (f == NULL)
     {
         return -1;
     }
 
+    gric_bin_header_t hdr;
+    if (fread(&hdr, sizeof(hdr), 1, f) == 1 &&
+        memcmp(hdr.magic, GRIC_BIN_MAGIC, 4) == 0 &&
+        hdr.version == GRIC_BIN_VERSION &&
+        hdr.header_bytes >= sizeof(hdr) &&
+        fseek(f, (long)hdr.header_bytes, SEEK_SET) == 0)
+    {
+        int rc = parse_membership_bin_payload(f, &hdr, state);
+        fclose(f);
+        if (rc != 0)
+        {
+            free(state->assignments);
+            state->assignments = NULL;
+            state->assignments_count = 0;
+        }
+        return rc;
+    }
+    rewind(f);
+
     long count = 0;
     char line[1024];
     while (fgets(line, sizeof(line), f) != NULL)
     {
-        if (line[0] != '\n' && line[0] != '\0')
+        char *p = line;
+        while (*p && isspace((unsigned char)*p))
+        {
+            p++;
+        }
+        if (*p != '\0' && *p != '#')
         {
             count++;
         }
@@ -181,18 +264,32 @@ int parse_membership_file(
         fclose(f);
         return -1;
     }
-    state->assignments_count = count;
 
     long idx = 0;
-    while (fgets(line, sizeof(line), f) != NULL)
+    while (fgets(line, sizeof(line), f) != NULL && idx < count)
     {
-        long f_idx;
-        int  c_idx;
-        if (sscanf(line, "%ld %d", &f_idx, &c_idx) == 2)
+        char *p = line;
+        while (*p && isspace((unsigned char)*p))
+        {
+            p++;
+        }
+        if (*p == '\0' || *p == '#')
+        {
+            continue;
+        }
+        long f_idx = 0;
+        int  c_idx = 0;
+        int  nf = sscanf(p, "%ld %d", &f_idx, &c_idx);
+        if (nf == 2)
         {
             state->assignments[idx++] = c_idx;
         }
+        else if (nf == 1)
+        {
+            state->assignments[idx++] = (int)f_idx;
+        }
     }
+    state->assignments_count = idx;
 
     fclose(f);
     return 0;
@@ -213,9 +310,9 @@ int parse_dcc_file(
         return -1;
     }
 
-    int n = state->num_clusters;
-    state->dcc_matrix = calloc((size_t)(n * n), sizeof(double));
-    state->dcc_measured = calloc((size_t)(n * n), sizeof(int));
+    size_t n = (size_t)state->num_clusters;
+    state->dcc_matrix = calloc(n * n, sizeof(double));
+    state->dcc_measured = calloc(n * n, sizeof(int));
     if (state->dcc_matrix == NULL || state->dcc_measured == NULL)
     {
         fclose(f);
@@ -230,10 +327,10 @@ int parse_dcc_file(
         double d;
         if (sscanf(line, "%d %d %lf", &i, &j, &d) == 3)
         {
-            if (i >= 0 && i < n && j >= 0 && j < n)
+            if (i >= 0 && (size_t)i < n && j >= 0 && (size_t)j < n)
             {
-                state->dcc_matrix[i * n + j] = d;
-                state->dcc_measured[i * n + j] = 1;
+                state->dcc_matrix[(size_t)i * n + (size_t)j] = d;
+                state->dcc_measured[(size_t)i * n + (size_t)j] = 1;
             }
         }
     }

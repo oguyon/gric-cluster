@@ -170,11 +170,11 @@ void write_text_report(
         fprintf(out, "  %5s | %12s | %10s\n", "ID", "Self-Prob", "Dwell (fr)");
         for (int i = 0; i < n; i++)
         {
-            long self_trans = state->transition_matrix[i * n + i];
+            long self_trans = state->transition_matrix[(size_t)i * (size_t)n + (size_t)i];
             long total_out = 0;
             for (int j = 0; j < n; j++)
             {
-                total_out += state->transition_matrix[i * n + j];
+                total_out += state->transition_matrix[(size_t)i * (size_t)n + (size_t)j];
             }
 
             if (total_out > 0)
@@ -206,7 +206,7 @@ void write_text_report(
             {
                 if (i != j)
                 {
-                    long count = state->transition_matrix[i * n + j];
+                    long count = state->transition_matrix[(size_t)i * (size_t)n + (size_t)j];
                     if (count > 0)
                     {
                         for (int k = 0; k < 5; k++)
@@ -256,9 +256,9 @@ void write_text_report(
         {
             for (int j = i + 1; j < n; j++)
             {
-                if (state->dcc_measured[i * n + j] != 0)
+                if (state->dcc_measured[(size_t)i * (size_t)n + (size_t)j] != 0)
                 {
-                    double d = state->dcc_matrix[i * n + j];
+                    double d = state->dcc_matrix[(size_t)i * (size_t)n + (size_t)j];
                     sum += d;
                     cnt++;
                     if (min_dist < 0.0 || d < min_dist)
@@ -299,13 +299,53 @@ void write_text_report(
     }
 } // write_text_report
 
+static void write_json_escaped(
+    FILE       *out,
+    const char *src)
+{
+    if (src == NULL)
+    {
+        return;
+    }
+    for (size_t i = 0; src[i] != '\0'; i++)
+    {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\')
+        {
+            fprintf(out, "\\%c", (char)c);
+        }
+        else if (c == '\n')
+        {
+            fputs("\\n", out);
+        }
+        else if (c == '\r')
+        {
+            fputs("\\r", out);
+        }
+        else if (c == '\t')
+        {
+            fputs("\\t", out);
+        }
+        else if (c < 0x20)
+        {
+            fprintf(out, "\\u%04x", (unsigned int)c);
+        }
+        else
+        {
+            fputc((int)c, out);
+        }
+    }
+}
+
 void write_json_report(
     FILE          *out,
     AnalysisState *state)
 {
-    fprintf(out, "{\n");
-    fprintf(out, "  \"cmdline\": \"%s\",\n", state->cmdline);
-    fprintf(out, "  \"start_time\": \"%s\",\n", state->start_time);
+    fprintf(out, "{\n  \"cmdline\": \"");
+    write_json_escaped(out, state->cmdline);
+    fprintf(out, "\",\n  \"start_time\": \"");
+    write_json_escaped(out, state->start_time);
+    fprintf(out, "\",\n");
     fprintf(out, "  \"time_clustering_ms\": %.3f,\n", state->time_clustering_ms);
     fprintf(out, "  \"time_serialization_ms\": %.3f,\n", state->time_output_ms);
     fprintf(out, "  \"max_rss_mb\": %.2f,\n", (double)state->max_rss / 1024.0);

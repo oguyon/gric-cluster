@@ -423,6 +423,69 @@ static int is_verbatim_line(
  * Primary section renderer in gric-help and embedded Markdown help viewer.
  * Outputs section titles with theme accent colors followed by reflowed paragraphs.
  */
+static int split_section_lines(
+    const char   *value,
+    const char ***out_lines,
+    int         **out_lens)
+{
+    size_t cap = 512;
+    const char **lines = (const char **)malloc((cap + 1) * sizeof(const char *));
+    int *lens = (int *)malloc((cap + 1) * sizeof(int));
+    if (lines == NULL || lens == NULL)
+    {
+        free(lines);
+        free(lens);
+        *out_lines = NULL;
+        *out_lens = NULL;
+        return 0;
+    }
+
+    int nlines = 0;
+    const char *ls = value;
+    const char *p = value;
+    while (*p != '\0')
+    {
+        if (*p == '\n')
+        {
+            if ((size_t)nlines >= cap)
+            {
+                size_t ncap = cap * 2;
+                const char **nl = (const char **)realloc(lines, (ncap + 1) * sizeof(const char *));
+                int *nlen = (int *)realloc(lens, (ncap + 1) * sizeof(int));
+                if (nl == NULL || nlen == NULL)
+                {
+                    if (nl != NULL)
+                    {
+                        lines = nl;
+                    }
+                    if (nlen != NULL)
+                    {
+                        lens = nlen;
+                    }
+                    break;
+                }
+                lines = nl;
+                lens = nlen;
+                cap = ncap;
+            }
+            lines[nlines] = ls;
+            lens[nlines] = (int)(p - ls);
+            nlines++;
+            ls = p + 1;
+        }
+        p++;
+    }
+    if (p > ls && (size_t)nlines < cap)
+    {
+        lines[nlines] = ls;
+        lens[nlines] = (int)(p - ls);
+        nlines++;
+    }
+    *out_lines = lines;
+    *out_lens = lens;
+    return nlines;
+} // split_section_lines
+
 void cli_print_help_section(
     const char *label,
     const char *value)
@@ -431,33 +494,12 @@ void cli_print_help_section(
 
     printf("%s%s%s\n", ANSI_BOLD_CYAN, label, ANSI_COLOR_RESET);
 
-    const char *lines[512];
-    int lens[512];
-    int nlines = 0;
-
+    const char **lines = NULL;
+    int *lens = NULL;
+    int nlines = split_section_lines(value ? value : "", &lines, &lens);
+    if (lines == NULL || lens == NULL)
     {
-        const char *ls = value;
-        const char *p = value;
-        while (*p != '\0')
-        {
-            if (*p == '\n')
-            {
-                if (nlines < 512)
-                {
-                    lines[nlines] = ls;
-                    lens[nlines] = (int)(p - ls);
-                    nlines++;
-                }
-                ls = p + 1;
-            }
-            p++;
-        }
-        if (p > ls && nlines < 512)
-        {
-            lines[nlines] = ls;
-            lens[nlines] = (int)(p - ls);
-            nlines++;
-        }
+        return;
     }
 
     char para[4096];
@@ -573,6 +615,8 @@ void cli_print_help_section(
     FLUSH_PARA();
     #undef FLUSH_PARA
 
+    free(lines);
+    free(lens);
     printf("\n");
 } // cli_print_help_section
 

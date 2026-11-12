@@ -177,6 +177,23 @@ int run_command_redirect(
     const char  *log_path);
 
 /**
+ * run_command_timed() - Fork and exec a child process capturing wall time and peak RSS.
+ * @path:          Executable path.
+ * @argv:          Argument array (NULL terminated).
+ * @log_path:      File path to receive redirected output.
+ * @out_wall_ms:   Output wall clock duration in milliseconds.
+ * @out_maxrss_kb: Output peak resident set size in kilobytes.
+ *
+ * Return: Process exit code, or -1 on fork/exec failure.
+ */
+int run_command_timed(
+    const char  *path,
+    char *const  argv[],
+    const char  *log_path,
+    double      *out_wall_ms,
+    long        *out_maxrss_kb);
+
+/**
  * rebuild_project() - Trigger CMake build to ensure binaries are up to date.
  * @bin_dir: Directory containing built executables.
  *

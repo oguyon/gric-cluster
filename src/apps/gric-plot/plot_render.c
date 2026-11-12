@@ -108,6 +108,73 @@ static void draw_scale(
 #endif
 
 /**
+ * render_query_legend() - Draw concentric query-count legend in the top-right corner.
+ */
+static void render_query_legend(
+    FILE   *q_svg_out,
+    void   *q_canvas_ptr,
+    long    total_queries,
+    long    max_q,
+    double  q_coeff,
+    int     png_mode)
+{
+    if (total_queries <= 0)
+    {
+        return;
+    }
+    long c_large = get_rounded_count(max_q);
+    long c_medium = c_large / 2;
+    long c_small = c_large >= 10 ? c_large / 10 : 1;
+    double r_large = q_coeff * sqrt((double)c_large);
+    double r_medium = q_coeff * sqrt((double)c_medium);
+    double r_small = q_coeff * sqrt((double)c_small);
+    int lx = 1250;
+    int ly = 120;
+
+    if (png_mode != 0)
+    {
+#ifdef USE_PNG
+        Canvas *q_canvas = (Canvas *)q_canvas_ptr;
+        ColorRGB gray = {150, 150, 150};
+        ColorRGB text_color = {50, 50, 50};
+        draw_circle(q_canvas, lx, ly, (int)r_large, 2, gray);
+        draw_circle(q_canvas, lx, ly, (int)r_medium, 2, gray);
+        draw_circle(q_canvas, lx, ly, (int)r_small, 2, gray);
+
+        int text_x = lx + (int)r_large + 15;
+        char l_str[128];
+        snprintf(l_str, sizeof(l_str), "%ld queries", c_large);
+        draw_string(q_canvas, text_x, ly - 35, l_str, text_color, 0, png_font_scale * 0.8, 0);
+        snprintf(l_str, sizeof(l_str), "%ld queries", c_medium);
+        draw_string(q_canvas, text_x, ly - 5, l_str, text_color, 0, png_font_scale * 0.8, 0);
+        snprintf(l_str, sizeof(l_str), "%ld queries", c_small);
+        draw_string(q_canvas, text_x, ly + 25, l_str, text_color, 0, png_font_scale * 0.8, 0);
+#else
+        (void)q_canvas_ptr;
+#endif
+    }
+    else if (q_svg_out != NULL)
+    {
+        double text_x = lx + r_large + 15.0;
+        fprintf(q_svg_out,
+                "<circle cx=\"%d\" cy=\"%d\" r=\"%.2f\" fill=\"none\" "
+                "stroke=\"#969696\" stroke-width=\"2\" />"
+                "<circle cx=\"%d\" cy=\"%d\" r=\"%.2f\" fill=\"none\" "
+                "stroke=\"#969696\" stroke-width=\"2\" />"
+                "<circle cx=\"%d\" cy=\"%d\" r=\"%.2f\" fill=\"none\" "
+                "stroke=\"#969696\" stroke-width=\"2\" />"
+                "<text x=\"%.2f\" y=\"%d\" font-family=\"monospace\" font-size=\"14\" "
+                "fill=\"#323232\">%ld queries</text>"
+                "<text x=\"%.2f\" y=\"%d\" font-family=\"monospace\" font-size=\"14\" "
+                "fill=\"#323232\">%ld queries</text>"
+                "<text x=\"%.2f\" y=\"%d\" font-family=\"monospace\" font-size=\"14\" "
+                "fill=\"#323232\">%ld queries</text>",
+                lx, ly, r_large, lx, ly, r_medium, lx, ly, r_small,
+                text_x, ly - 30, c_large, text_x, ly, c_medium, text_x, ly + 30, c_small);
+    }
+}
+
+/**
  * @brief Render SVG or PNG plots from the parsed data.
  *
  * This function handles all coordinate mappings, color palettes, and SVG/PNG rendering.
@@ -138,17 +205,7 @@ int render_plots(
     canvas_set_font_scale(png_font_scale);
 #endif
 
-    char memb_filename[8192];
-    if (data->output_dir[0] != '\0')
-    {
-        snprintf(memb_filename, sizeof(memb_filename), "%s/frame_membership.txt",
-                 data->output_dir);
-    }
-    else
-    {
-        strcpy(memb_filename, "frame_membership.txt");
-    }
-
+    const char *memb_path = data->memb_filename[0] ? data->memb_filename : "frame_membership.txt";
     FILE *f_pts = fopen(points_filename, "r");
     if (f_pts == NULL)
     {
@@ -156,10 +213,11 @@ int render_plots(
         return 1;
     }
 
-    FILE *f_memb = fopen(memb_filename, "r");
+    int   memb_dtype = data->memb_dtype;
+    FILE *f_memb = plot_open_membership(memb_path, data->memb_is_bin, &memb_dtype);
     if (f_memb == NULL)
     {
-        fprintf(stderr, "Error: Could not open membership file %s\n", memb_filename);
+        fprintf(stderr, "Error: Could not open membership file %s\n", memb_path);
         fclose(f_pts);
         return 1;
     }
@@ -190,6 +248,25 @@ int render_plots(
     canvas_set_svg_output(svg_out);
     Canvas *canvas = png_mode ? init_canvas(SVG_WIDTH, SVG_HEIGHT) : NULL;
     Canvas *q_canvas = png_mode ? init_canvas(PLOT_WIDTH, Q_HEIGHT) : NULL;
+    if (png_mode != 0 && (canvas == NULL || q_canvas == NULL))
+    {
+        free_canvas(canvas);
+        free_canvas(q_canvas);
+        fclose(f_pts);
+        fclose(f_memb);
+        return 1;
+    }
+    ColorRGB palette_lut[NUM_COLORS];
+    for (size_t k = 0; k < NUM_COLORS; k++)
+    {
+        palette_lut[k] = parse_color(colors[k]);
+    }
+    ColorRGB black_rgb = {0, 0, 0};
+    int pt_size = (int)(3.0 * ((double)SVG_HEIGHT / 800.0));
+    if (pt_size < 1)
+    {
+        pt_size = 1;
+    }
 #endif
 
     if (png_mode == 0 && svg_out != NULL)
@@ -223,54 +300,46 @@ int render_plots(
     /* First pass: read files to plot coordinate points */
     {
         char lp[4096];
-        char lm[1024];
         long frame_count = 0;
 
-        while (fgets(lp, sizeof(lp), f_pts) != NULL && fgets(lm, sizeof(lm), f_memb) != NULL)
+        while (fgets(lp, sizeof(lp), f_pts) != NULL)
         {
-            if (lp[0] == '#')
+            if (plot_is_comment_or_blank(lp))
             {
                 continue;
             }
-            long idx;
-            int cid;
-            if (sscanf(lm, "%ld %d", &idx, &cid) == 2)
+            int cid = -1;
+            if (plot_next_membership(f_memb, data->memb_is_bin, memb_dtype, &cid) != 0)
             {
-                double x, y;
-                if (sscanf(lp, "%lf %lf", &x, &y) == 2)
+                break;
+            }
+            double x = 0.0;
+            double y = 0.0;
+            if (sscanf(lp, "%lf %lf", &x, &y) == 2)
+            {
+                double sx = map_x(x);
+                double sy = map_y(y);
+                size_t cidx = (cid >= 0) ? ((size_t)cid % NUM_COLORS) : 0;
+                const char *hex = (cid < 0) ? "#000000" : colors[cidx];
+                if (sx >= 0 && sx <= PLOT_WIDTH && sy >= 0 && sy <= SVG_HEIGHT)
                 {
-                    double sx = map_x(x);
-                    double sy = map_y(y);
-                    const char *hex = colors[abs(cid) % NUM_COLORS];
-                    if (cid < 0)
+                    if (png_mode != 0)
                     {
-                        hex = "#000000";
-                    }
-                    if (sx >= 0 && sx <= PLOT_WIDTH && sy >= 0 && sy <= SVG_HEIGHT)
-                    {
-                        if (png_mode != 0)
-                        {
 #ifdef USE_PNG
-                            ColorRGB c = parse_color(hex);
-                            int pt_size = (int)(3.0 * ((double)SVG_HEIGHT / 800.0));
-                            if (pt_size < 1)
-                            {
-                                pt_size = 1;
-                            }
-                            draw_filled_rect(canvas, (int)sx - pt_size / 2,
-                                             (int)sy - pt_size / 2, pt_size, pt_size, c);
+                        ColorRGB c = (cid < 0) ? black_rgb : palette_lut[cidx];
+                        draw_filled_rect(canvas, (int)sx - pt_size / 2,
+                                         (int)sy - pt_size / 2, pt_size, pt_size, c);
 #endif
-                        }
-                        else
-                        {
-                            double pt_r = 2.0 * ((double)SVG_HEIGHT / 800.0);
-                            fprintf(svg_out,
-                                    "<circle cx=\"%.2f\" cy=\"%.2f\" r=\"%.2f\" fill=\"%s\" />",
-                                    sx, sy, pt_r, hex);
-                        }
+                    }
+                    else
+                    {
+                        double pt_r = 2.0 * ((double)SVG_HEIGHT / 800.0);
+                        fprintf(svg_out,
+                                "<circle cx=\"%.2f\" cy=\"%.2f\" r=\"%.2f\" fill=\"%s\" />",
+                                sx, sy, pt_r, hex);
                     }
                 }
-            } // if sscanf
+            }
             frame_count++;
             if (frame_count % 10000 == 0)
             {
@@ -321,7 +390,8 @@ int render_plots(
     {
         for (int i = 0; i < data->num_anchors; i++)
         {
-            long q_c = data->cluster_query_counts[data->anchors[i].id];
+            int id = data->anchors[i].id;
+            long q_c = (id >= 0 && id < 10000) ? data->cluster_query_counts[id] : 0;
             total_queries += q_c;
             if (q_c > max_q)
             {
@@ -379,7 +449,8 @@ int render_plots(
 
             if (ax >= 0 && ax <= PLOT_WIDTH && ay >= 0 && ay <= Q_HEIGHT)
             {
-                long q_count = data->cluster_query_counts[data->anchors[i].id];
+                int id = data->anchors[i].id;
+                long q_count = (id >= 0 && id < 10000) ? data->cluster_query_counts[id] : 0;
                 double r_val = 0.0;
                 if (q_count > 0)
                 {
@@ -415,83 +486,19 @@ int render_plots(
     } // Draw proportional query circles
 
     /* Draw caption legend in the top right corner */
-    if (png_mode != 0)
     {
+        void *qc_ptr = NULL;
 #ifdef USE_PNG
-        if (total_queries > 0)
-        {
-            ColorRGB gray = {150, 150, 150};
-            ColorRGB text_color = {50, 50, 50};
-            long c_large = get_rounded_count(max_q);
-            long c_medium = c_large / 2;
-            long c_small = c_large >= 10 ? c_large / 10 : 1;
-
-            double r_large = q_coeff * sqrt((double)c_large);
-            double r_medium = q_coeff * sqrt((double)c_medium);
-            double r_small = q_coeff * sqrt((double)c_small);
-
-            int lx = 1250;
-            int ly = 120;
-            draw_circle(q_canvas, lx, ly, (int)r_large, 2, gray);
-            draw_circle(q_canvas, lx, ly, (int)r_medium, 2, gray);
-            draw_circle(q_canvas, lx, ly, (int)r_small, 2, gray);
-
-            int text_x = lx + (int)r_large + 15;
-            char l_str[128];
-            snprintf(l_str, sizeof(l_str), "%ld queries", c_large);
-            draw_string(q_canvas, text_x, ly - 35, l_str, text_color, 0,
-                        png_font_scale * 0.8, 0);
-            snprintf(l_str, sizeof(l_str), "%ld queries", c_medium);
-            draw_string(q_canvas, text_x, ly - 5, l_str, text_color, 0,
-                        png_font_scale * 0.8, 0);
-            snprintf(l_str, sizeof(l_str), "%ld queries", c_small);
-            draw_string(q_canvas, text_x, ly + 25, l_str, text_color, 0,
-                        png_font_scale * 0.8, 0);
-        }
+        qc_ptr = q_canvas;
 #endif
-    }
-    else if (q_svg_out != NULL)
-    {
-        if (total_queries > 0)
-        {
-            long c_large = get_rounded_count(max_q);
-            long c_medium = c_large / 2;
-            long c_small = c_large >= 10 ? c_large / 10 : 1;
-
-            double r_large = q_coeff * sqrt((double)c_large);
-            double r_medium = q_coeff * sqrt((double)c_medium);
-            double r_small = q_coeff * sqrt((double)c_small);
-
-            int lx = 1250;
-            int ly = 120;
-            fprintf(q_svg_out,
-                    "<circle cx=\"%d\" cy=\"%d\" r=\"%.2f\" fill=\"none\" "
-                    "stroke=\"#969696\" stroke-width=\"2\" />"
-                    "<circle cx=\"%d\" cy=\"%d\" r=\"%.2f\" fill=\"none\" "
-                    "stroke=\"#969696\" stroke-width=\"2\" />"
-                    "<circle cx=\"%d\" cy=\"%d\" r=\"%.2f\" fill=\"none\" "
-                    "stroke=\"#969696\" stroke-width=\"2\" />",
-                    lx, ly, r_large,
-                    lx, ly, r_medium,
-                    lx, ly, r_small);
-
-            double text_x = lx + r_large + 15.0;
-            fprintf(q_svg_out,
-                    "<text x=\"%.2f\" y=\"%d\" font-family=\"monospace\" font-size=\"14\" "
-                    "fill=\"#323232\">%ld queries</text>"
-                    "<text x=\"%.2f\" y=\"%d\" font-family=\"monospace\" font-size=\"14\" "
-                    "fill=\"#323232\">%ld queries</text>"
-                    "<text x=\"%.2f\" y=\"%d\" font-family=\"monospace\" font-size=\"14\" "
-                    "fill=\"#323232\">%ld queries</text>",
-                    text_x, ly - 30, c_large,
-                    text_x, ly, c_medium,
-                    text_x, ly + 30, c_small);
-        }
+        render_query_legend(q_svg_out, qc_ptr, total_queries, max_q, q_coeff, png_mode);
     }
 
 #ifdef USE_PNG
     /* Draw stats texts and histograms onto main canvas */
     {
+        int cl_count = (data->total_clusters > 10000) ? 10000 :
+                       ((data->total_clusters < 0) ? 0 : (int)data->total_clusters);
         for (int i = 0; i < data->num_stats; i++)
         {
             draw_string(canvas, SCALE_X(810),
@@ -501,11 +508,11 @@ int render_plots(
         draw_histogram(canvas, SCALE_X(850), SCALE_Y(100), SCALE_X(300), SCALE_Y(150),
                        (long *)data->hist_data, 10000);
         draw_cluster_histogram(canvas, SCALE_X(850), SCALE_Y(300), SCALE_X(300), SCALE_Y(130),
-                               (long *)data->samples_per_cluster, (int)data->total_clusters);
+                               (long *)data->samples_per_cluster, cl_count);
         if (data->dcc_filename[0] != '\0')
         {
             draw_dcc_matrix(canvas, SCALE_X(850), SCALE_Y(450), SCALE_X(300), SCALE_Y(300),
-                            data->dcc_filename, (int)data->total_clusters);
+                            data->dcc_filename, cl_count);
         }
         draw_scale(canvas, SCALE_X(50), SCALE_Y(750));
     } // Draw stats and histograms

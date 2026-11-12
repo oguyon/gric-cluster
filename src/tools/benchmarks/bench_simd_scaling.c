@@ -18,6 +18,15 @@
 
 #include "gric_simd.h"
 
+#ifndef GRIC_HAVE_AVX2_TARGET
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && \
+    (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__)
+#define GRIC_HAVE_AVX2_TARGET 1
+#else
+#define GRIC_HAVE_AVX2_TARGET 0
+#endif
+#endif
+
 #if defined(__GNUC__) && !defined(__clang__)
 #define NO_VECTORIZE __attribute__((optimize("no-tree-vectorize")))
 #else
@@ -35,15 +44,19 @@ static void *bench_aligned_alloc(
     size_t alignment,
     size_t size)
 {
+    if (size == 0)
+    {
+        size = alignment;
+    }
     size_t rem = size % alignment;
     if (rem != 0)
     {
         size += (alignment - rem);
     }
-    void *ptr = aligned_alloc(alignment, size);
-    if (ptr == NULL)
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, alignment, size) != 0 || ptr == NULL)
     {
-        fprintf(stderr, "Error: aligned_alloc failed for size %zu\n", size);
+        fprintf(stderr, "Error: posix_memalign failed for size %zu\n", size);
         exit(EXIT_FAILURE);
     }
     return ptr;
@@ -67,7 +80,7 @@ static float l2_dist_scalar(
     return sum;
 }
 
-#if GRIC_HAVE_AVX512_TARGET
+#if GRIC_HAVE_AVX2_TARGET
 GRIC_TARGET_AVX2
 static float l2_dist_avx2(
     const float *restrict a,
@@ -110,7 +123,9 @@ static float l2_dist_avx2(
     }
     return sum;
 }
+#endif
 
+#if GRIC_HAVE_AVX512_TARGET
 GRIC_TARGET_AVX512
 static float l2_dist_avx512(
     const float *restrict a,
@@ -172,7 +187,7 @@ static void dist8_scalar(
     }
 }
 
-#if GRIC_HAVE_AVX512_TARGET
+#if GRIC_HAVE_AVX2_TARGET
 GRIC_TARGET_AVX2
 static void dist8_avx2(
     const float *restrict        q,
@@ -212,7 +227,9 @@ static void dist8_avx2(
         out[a] = sum;
     }
 }
+#endif
 
+#if GRIC_HAVE_AVX512_TARGET
 GRIC_TARGET_AVX512
 static void dist8_avx512(
     const float *restrict        q,
@@ -267,7 +284,7 @@ static uint32_t sq8_dist_scalar(
     return sum;
 }
 
-#if GRIC_HAVE_AVX512_TARGET
+#if GRIC_HAVE_AVX2_TARGET
 GRIC_TARGET_AVX2
 static uint32_t sq8_dist_avx2(
     const uint8_t *restrict a,
@@ -301,7 +318,9 @@ static uint32_t sq8_dist_avx2(
     }
     return sum;
 }
+#endif
 
+#if GRIC_HAVE_AVX512_TARGET
 GRIC_TARGET_AVX512
 static uint32_t sq8_dist_avx512(
     const uint8_t *restrict a,
@@ -360,7 +379,7 @@ static double l2_d64_scalar(
     return sum;
 }
 
-#if GRIC_HAVE_AVX512_TARGET
+#if GRIC_HAVE_AVX2_TARGET
 GRIC_TARGET_AVX2
 static double l2_d64_avx2(
     const double *restrict a,
@@ -401,7 +420,9 @@ static double l2_d64_avx2(
     }
     return sum;
 }
+#endif
 
+#if GRIC_HAVE_AVX512_TARGET
 GRIC_TARGET_AVX512
 static double l2_d64_avx512(
     const double *restrict a,
@@ -463,7 +484,7 @@ static void dist16_f32_scalar(
     }
 }
 
-#if GRIC_HAVE_AVX512_TARGET
+#if GRIC_HAVE_AVX2_TARGET
 GRIC_TARGET_AVX2
 static void dist16_f32_avx2(
     const float *restrict        q,
@@ -503,7 +524,9 @@ static void dist16_f32_avx2(
         out[a] = sum;
     }
 }
+#endif
 
+#if GRIC_HAVE_AVX512_TARGET
 GRIC_TARGET_AVX512
 static void dist16_f32_avx512(
     const float *restrict        q,
@@ -563,7 +586,7 @@ static void dist8_d64_scalar(
     }
 }
 
-#if GRIC_HAVE_AVX512_TARGET
+#if GRIC_HAVE_AVX2_TARGET
 GRIC_TARGET_AVX2
 static void dist8_d64_avx2(
     const double *restrict        q,
@@ -601,7 +624,9 @@ static void dist8_d64_avx2(
         out[a] = sum;
     }
 }
+#endif
 
+#if GRIC_HAVE_AVX512_TARGET
 GRIC_TARGET_AVX512
 static void dist8_d64_avx512(
     const double *restrict        q,
@@ -657,7 +682,7 @@ static uint64_t sq16_dist_scalar(
     return sum;
 }
 
-#if GRIC_HAVE_AVX512_TARGET
+#if GRIC_HAVE_AVX2_TARGET
 GRIC_TARGET_AVX2
 static uint64_t sq16_dist_avx2(
     const int16_t *restrict a,
@@ -691,7 +716,9 @@ static uint64_t sq16_dist_avx2(
     }
     return sum;
 }
+#endif
 
+#if GRIC_HAVE_AVX512_TARGET
 GRIC_TARGET_AVX512
 static uint64_t sq16_dist_avx512(
     const int16_t *restrict a,
@@ -738,7 +765,7 @@ static void fastscan_scalar(
     }
 }
 
-#if GRIC_HAVE_AVX512_TARGET
+#if GRIC_HAVE_AVX2_TARGET
 GRIC_TARGET_AVX2
 static void fastscan_avx2(
     const uint8_t *restrict codes,
@@ -770,7 +797,9 @@ static void fastscan_avx2(
         out_dists[i] += (uint16_t)lut[codes[i] & 0x0F];
     }
 }
+#endif
 
+#if GRIC_HAVE_AVX512_TARGET
 GRIC_TARGET_AVX512
 static void fastscan_avx512(
     const uint8_t *restrict codes,
@@ -821,6 +850,17 @@ typedef struct
     bool        has_avx512;
 } SimdBenchResult;
 
+static void finalize_bench_gains(
+    SimdBenchResult *res,
+    bool             can_avx512)
+{
+    res->gain_avx2 = (res->time_avx2 > 0.0) ? (res->time_scalar / res->time_avx2) : 1.0;
+    res->gain_avx512_vs_avx2 = (can_avx512 && res->time_avx512 > 0.0) ?
+        (res->time_avx2 / res->time_avx512) : 0.0;
+    res->gain_total = (can_avx512 && res->time_avx512 > 0.0) ?
+        (res->time_scalar / res->time_avx512) : 0.0;
+}
+
 static void run_l2_bench(
     int              dim,
     int              reps,
@@ -839,27 +879,28 @@ static void run_l2_bench(
     res->dim = dim;
     res->has_avx512 = can_avx512;
 
-    /* Scalar */
     volatile float sink = 0.0f;
     double t0 = get_time_sec();
     for (int r = 0; r < reps; r++)
     {
         sink += l2_dist_scalar(a, b, dim);
     }
-    double t1 = get_time_sec();
-    res->time_scalar = t1 - t0;
+    res->time_scalar = get_time_sec() - t0;
+    res->time_avx2 = res->time_scalar;
+    res->time_avx512 = 0.0;
 
-#if GRIC_HAVE_AVX512_TARGET
-    /* AVX2 */
-    double t2 = get_time_sec();
-    for (int r = 0; r < reps; r++)
+#if GRIC_HAVE_AVX2_TARGET
+    if (gric_simd_level_fast() >= GRIC_SIMD_AVX2)
     {
-        sink += l2_dist_avx2(a, b, dim);
+        double t2 = get_time_sec();
+        for (int r = 0; r < reps; r++)
+        {
+            sink += l2_dist_avx2(a, b, dim);
+        }
+        res->time_avx2 = get_time_sec() - t2;
     }
-    double t3 = get_time_sec();
-    res->time_avx2 = t3 - t2;
-
-    /* AVX-512 */
+#endif
+#if GRIC_HAVE_AVX512_TARGET
     if (can_avx512)
     {
         double t4 = get_time_sec();
@@ -867,24 +908,11 @@ static void run_l2_bench(
         {
             sink += l2_dist_avx512(a, b, dim);
         }
-        double t5 = get_time_sec();
-        res->time_avx512 = t5 - t4;
+        res->time_avx512 = get_time_sec() - t4;
     }
-    else
-    {
-        res->time_avx512 = 0.0;
-    }
-#else
-    res->time_avx2 = res->time_scalar;
-    res->time_avx512 = 0.0;
 #endif
-
-    res->gain_avx2 = (res->time_avx2 > 0.0) ? (res->time_scalar / res->time_avx2) : 1.0;
-    res->gain_avx512_vs_avx2 = (can_avx512 && res->time_avx512 > 0.0) ?
-        (res->time_avx2 / res->time_avx512) : 0.0;
-    res->gain_total = (can_avx512 && res->time_avx512 > 0.0) ?
-        (res->time_scalar / res->time_avx512) : 0.0;
-
+    (void)sink;
+    finalize_bench_gains(res, can_avx512);
     free(a);
     free(b);
 }
@@ -910,56 +938,48 @@ static void run_dist8_bench(
         q[d] = (float)rand() / (float)RAND_MAX;
     }
 
-    float out[8];
+    float out[8] = {0};
+    volatile float sink = 0.0f;
     res->kernel_name = "8-Anchor Batch Dist";
     res->dim = dim;
     res->has_avx512 = can_avx512;
 
-    /* Scalar */
     double t0 = get_time_sec();
     for (int r = 0; r < reps; r++)
     {
         dist8_scalar(q, (const float *const *)anchors, out, dim);
+        sink += out[r & 7];
     }
-    double t1 = get_time_sec();
-    res->time_scalar = t1 - t0;
+    res->time_scalar = get_time_sec() - t0;
+    res->time_avx2 = res->time_scalar;
+    res->time_avx512 = 0.0;
 
-#if GRIC_HAVE_AVX512_TARGET
-    /* AVX2 */
-    double t2 = get_time_sec();
-    for (int r = 0; r < reps; r++)
+#if GRIC_HAVE_AVX2_TARGET
+    if (gric_simd_level_fast() >= GRIC_SIMD_AVX2)
     {
-        dist8_avx2(q, (const float *const *)anchors, out, dim);
+        double t2 = get_time_sec();
+        for (int r = 0; r < reps; r++)
+        {
+            dist8_avx2(q, (const float *const *)anchors, out, dim);
+            sink += out[r & 7];
+        }
+        res->time_avx2 = get_time_sec() - t2;
     }
-    double t3 = get_time_sec();
-    res->time_avx2 = t3 - t2;
-
-    /* AVX-512 */
+#endif
+#if GRIC_HAVE_AVX512_TARGET
     if (can_avx512)
     {
         double t4 = get_time_sec();
         for (int r = 0; r < reps; r++)
         {
             dist8_avx512(q, (const float *const *)anchors, out, dim);
+            sink += out[r & 7];
         }
-        double t5 = get_time_sec();
-        res->time_avx512 = t5 - t4;
+        res->time_avx512 = get_time_sec() - t4;
     }
-    else
-    {
-        res->time_avx512 = 0.0;
-    }
-#else
-    res->time_avx2 = res->time_scalar;
-    res->time_avx512 = 0.0;
 #endif
-
-    res->gain_avx2 = (res->time_avx2 > 0.0) ? (res->time_scalar / res->time_avx2) : 1.0;
-    res->gain_avx512_vs_avx2 = (can_avx512 && res->time_avx512 > 0.0) ?
-        (res->time_avx2 / res->time_avx512) : 0.0;
-    res->gain_total = (can_avx512 && res->time_avx512 > 0.0) ?
-        (res->time_scalar / res->time_avx512) : 0.0;
-
+    (void)sink;
+    finalize_bench_gains(res, can_avx512);
     free(q);
     for (int a = 0; a < 8; a++)
     {
@@ -991,18 +1011,22 @@ static void run_sq8_bench(
     {
         sink += sq8_dist_scalar(a, b, dim);
     }
-    double t1 = get_time_sec();
-    res->time_scalar = t1 - t0;
+    res->time_scalar = get_time_sec() - t0;
+    res->time_avx2 = res->time_scalar;
+    res->time_avx512 = 0.0;
 
-#if GRIC_HAVE_AVX512_TARGET
-    double t2 = get_time_sec();
-    for (int r = 0; r < reps; r++)
+#if GRIC_HAVE_AVX2_TARGET
+    if (gric_simd_level_fast() >= GRIC_SIMD_AVX2)
     {
-        sink += sq8_dist_avx2(a, b, dim);
+        double t2 = get_time_sec();
+        for (int r = 0; r < reps; r++)
+        {
+            sink += sq8_dist_avx2(a, b, dim);
+        }
+        res->time_avx2 = get_time_sec() - t2;
     }
-    double t3 = get_time_sec();
-    res->time_avx2 = t3 - t2;
-
+#endif
+#if GRIC_HAVE_AVX512_TARGET
     if (can_avx512)
     {
         double t4 = get_time_sec();
@@ -1010,24 +1034,11 @@ static void run_sq8_bench(
         {
             sink += sq8_dist_avx512(a, b, dim);
         }
-        double t5 = get_time_sec();
-        res->time_avx512 = t5 - t4;
+        res->time_avx512 = get_time_sec() - t4;
     }
-    else
-    {
-        res->time_avx512 = 0.0;
-    }
-#else
-    res->time_avx2 = res->time_scalar;
-    res->time_avx512 = 0.0;
 #endif
-
-    res->gain_avx2 = (res->time_avx2 > 0.0) ? (res->time_scalar / res->time_avx2) : 1.0;
-    res->gain_avx512_vs_avx2 = (can_avx512 && res->time_avx512 > 0.0) ?
-        (res->time_avx2 / res->time_avx512) : 0.0;
-    res->gain_total = (can_avx512 && res->time_avx512 > 0.0) ?
-        (res->time_scalar / res->time_avx512) : 0.0;
-
+    (void)sink;
+    finalize_bench_gains(res, can_avx512);
     free(a);
     free(b);
 }
@@ -1056,18 +1067,22 @@ static void run_l2_d64_bench(
     {
         sink += l2_d64_scalar(a, b, dim);
     }
-    double t1 = get_time_sec();
-    res->time_scalar = t1 - t0;
+    res->time_scalar = get_time_sec() - t0;
+    res->time_avx2 = res->time_scalar;
+    res->time_avx512 = 0.0;
 
-#if GRIC_HAVE_AVX512_TARGET
-    double t2 = get_time_sec();
-    for (int r = 0; r < reps; r++)
+#if GRIC_HAVE_AVX2_TARGET
+    if (gric_simd_level_fast() >= GRIC_SIMD_AVX2)
     {
-        sink += l2_d64_avx2(a, b, dim);
+        double t2 = get_time_sec();
+        for (int r = 0; r < reps; r++)
+        {
+            sink += l2_d64_avx2(a, b, dim);
+        }
+        res->time_avx2 = get_time_sec() - t2;
     }
-    double t3 = get_time_sec();
-    res->time_avx2 = t3 - t2;
-
+#endif
+#if GRIC_HAVE_AVX512_TARGET
     if (can_avx512)
     {
         double t4 = get_time_sec();
@@ -1075,24 +1090,11 @@ static void run_l2_d64_bench(
         {
             sink += l2_d64_avx512(a, b, dim);
         }
-        double t5 = get_time_sec();
-        res->time_avx512 = t5 - t4;
+        res->time_avx512 = get_time_sec() - t4;
     }
-    else
-    {
-        res->time_avx512 = 0.0;
-    }
-#else
-    res->time_avx2 = res->time_scalar;
-    res->time_avx512 = 0.0;
 #endif
-
-    res->gain_avx2 = (res->time_avx2 > 0.0) ? (res->time_scalar / res->time_avx2) : 1.0;
-    res->gain_avx512_vs_avx2 = (can_avx512 && res->time_avx512 > 0.0) ?
-        (res->time_avx2 / res->time_avx512) : 0.0;
-    res->gain_total = (can_avx512 && res->time_avx512 > 0.0) ?
-        (res->time_scalar / res->time_avx512) : 0.0;
-
+    (void)sink;
+    finalize_bench_gains(res, can_avx512);
     free(a);
     free(b);
 }
@@ -1118,7 +1120,8 @@ static void run_dist16_f32_bench(
         q[d] = (float)rand() / (float)RAND_MAX;
     }
 
-    float out[16];
+    float out[16] = {0};
+    volatile float sink = 0.0f;
     res->kernel_name = "16-Anchor Float Batch";
     res->dim = dim;
     res->has_avx512 = can_avx512;
@@ -1127,44 +1130,38 @@ static void run_dist16_f32_bench(
     for (int r = 0; r < reps; r++)
     {
         dist16_f32_scalar(q, (const float *const *)anchors, out, dim);
+        sink += out[r & 15];
     }
-    double t1 = get_time_sec();
-    res->time_scalar = t1 - t0;
+    res->time_scalar = get_time_sec() - t0;
+    res->time_avx2 = res->time_scalar;
+    res->time_avx512 = 0.0;
 
-#if GRIC_HAVE_AVX512_TARGET
-    double t2 = get_time_sec();
-    for (int r = 0; r < reps; r++)
+#if GRIC_HAVE_AVX2_TARGET
+    if (gric_simd_level_fast() >= GRIC_SIMD_AVX2)
     {
-        dist16_f32_avx2(q, (const float *const *)anchors, out, dim);
+        double t2 = get_time_sec();
+        for (int r = 0; r < reps; r++)
+        {
+            dist16_f32_avx2(q, (const float *const *)anchors, out, dim);
+            sink += out[r & 15];
+        }
+        res->time_avx2 = get_time_sec() - t2;
     }
-    double t3 = get_time_sec();
-    res->time_avx2 = t3 - t2;
-
+#endif
+#if GRIC_HAVE_AVX512_TARGET
     if (can_avx512)
     {
         double t4 = get_time_sec();
         for (int r = 0; r < reps; r++)
         {
             dist16_f32_avx512(q, (const float *const *)anchors, out, dim);
+            sink += out[r & 15];
         }
-        double t5 = get_time_sec();
-        res->time_avx512 = t5 - t4;
+        res->time_avx512 = get_time_sec() - t4;
     }
-    else
-    {
-        res->time_avx512 = 0.0;
-    }
-#else
-    res->time_avx2 = res->time_scalar;
-    res->time_avx512 = 0.0;
 #endif
-
-    res->gain_avx2 = (res->time_avx2 > 0.0) ? (res->time_scalar / res->time_avx2) : 1.0;
-    res->gain_avx512_vs_avx2 = (can_avx512 && res->time_avx512 > 0.0) ?
-        (res->time_avx2 / res->time_avx512) : 0.0;
-    res->gain_total = (can_avx512 && res->time_avx512 > 0.0) ?
-        (res->time_scalar / res->time_avx512) : 0.0;
-
+    (void)sink;
+    finalize_bench_gains(res, can_avx512);
     free(q);
     for (int a = 0; a < 16; a++)
     {
@@ -1193,7 +1190,8 @@ static void run_dist8_d64_bench(
         q[d] = (double)rand() / (double)RAND_MAX;
     }
 
-    double out[8];
+    double out[8] = {0};
+    volatile double sink = 0.0;
     res->kernel_name = "8-Anchor Double Batch";
     res->dim = dim;
     res->has_avx512 = can_avx512;
@@ -1202,44 +1200,38 @@ static void run_dist8_d64_bench(
     for (int r = 0; r < reps; r++)
     {
         dist8_d64_scalar(q, (const double *const *)anchors, out, dim);
+        sink += out[r & 7];
     }
-    double t1 = get_time_sec();
-    res->time_scalar = t1 - t0;
+    res->time_scalar = get_time_sec() - t0;
+    res->time_avx2 = res->time_scalar;
+    res->time_avx512 = 0.0;
 
-#if GRIC_HAVE_AVX512_TARGET
-    double t2 = get_time_sec();
-    for (int r = 0; r < reps; r++)
+#if GRIC_HAVE_AVX2_TARGET
+    if (gric_simd_level_fast() >= GRIC_SIMD_AVX2)
     {
-        dist8_d64_avx2(q, (const double *const *)anchors, out, dim);
+        double t2 = get_time_sec();
+        for (int r = 0; r < reps; r++)
+        {
+            dist8_d64_avx2(q, (const double *const *)anchors, out, dim);
+            sink += out[r & 7];
+        }
+        res->time_avx2 = get_time_sec() - t2;
     }
-    double t3 = get_time_sec();
-    res->time_avx2 = t3 - t2;
-
+#endif
+#if GRIC_HAVE_AVX512_TARGET
     if (can_avx512)
     {
         double t4 = get_time_sec();
         for (int r = 0; r < reps; r++)
         {
             dist8_d64_avx512(q, (const double *const *)anchors, out, dim);
+            sink += out[r & 7];
         }
-        double t5 = get_time_sec();
-        res->time_avx512 = t5 - t4;
+        res->time_avx512 = get_time_sec() - t4;
     }
-    else
-    {
-        res->time_avx512 = 0.0;
-    }
-#else
-    res->time_avx2 = res->time_scalar;
-    res->time_avx512 = 0.0;
 #endif
-
-    res->gain_avx2 = (res->time_avx2 > 0.0) ? (res->time_scalar / res->time_avx2) : 1.0;
-    res->gain_avx512_vs_avx2 = (can_avx512 && res->time_avx512 > 0.0) ?
-        (res->time_avx2 / res->time_avx512) : 0.0;
-    res->gain_total = (can_avx512 && res->time_avx512 > 0.0) ?
-        (res->time_scalar / res->time_avx512) : 0.0;
-
+    (void)sink;
+    finalize_bench_gains(res, can_avx512);
     free(q);
     for (int a = 0; a < 8; a++)
     {
@@ -1271,18 +1263,22 @@ static void run_sq16_bench(
     {
         sink += sq16_dist_scalar(a, b, dim);
     }
-    double t1 = get_time_sec();
-    res->time_scalar = t1 - t0;
+    res->time_scalar = get_time_sec() - t0;
+    res->time_avx2 = res->time_scalar;
+    res->time_avx512 = 0.0;
 
-#if GRIC_HAVE_AVX512_TARGET
-    double t2 = get_time_sec();
-    for (int r = 0; r < reps; r++)
+#if GRIC_HAVE_AVX2_TARGET
+    if (gric_simd_level_fast() >= GRIC_SIMD_AVX2)
     {
-        sink += sq16_dist_avx2(a, b, dim);
+        double t2 = get_time_sec();
+        for (int r = 0; r < reps; r++)
+        {
+            sink += sq16_dist_avx2(a, b, dim);
+        }
+        res->time_avx2 = get_time_sec() - t2;
     }
-    double t3 = get_time_sec();
-    res->time_avx2 = t3 - t2;
-
+#endif
+#if GRIC_HAVE_AVX512_TARGET
     if (can_avx512)
     {
         double t4 = get_time_sec();
@@ -1290,24 +1286,11 @@ static void run_sq16_bench(
         {
             sink += sq16_dist_avx512(a, b, dim);
         }
-        double t5 = get_time_sec();
-        res->time_avx512 = t5 - t4;
+        res->time_avx512 = get_time_sec() - t4;
     }
-    else
-    {
-        res->time_avx512 = 0.0;
-    }
-#else
-    res->time_avx2 = res->time_scalar;
-    res->time_avx512 = 0.0;
 #endif
-
-    res->gain_avx2 = (res->time_avx2 > 0.0) ? (res->time_scalar / res->time_avx2) : 1.0;
-    res->gain_avx512_vs_avx2 = (can_avx512 && res->time_avx512 > 0.0) ?
-        (res->time_avx2 / res->time_avx512) : 0.0;
-    res->gain_total = (can_avx512 && res->time_avx512 > 0.0) ?
-        (res->time_scalar / res->time_avx512) : 0.0;
-
+    (void)sink;
+    finalize_bench_gains(res, can_avx512);
     free(a);
     free(b);
 }
@@ -1336,48 +1319,43 @@ static void run_fastscan_bench(
     res->dim = dim;
     res->has_avx512 = can_avx512;
 
+    volatile uint32_t sink = 0;
     double t0 = get_time_sec();
     for (int r = 0; r < reps; r++)
     {
         fastscan_scalar(codes, lut, dists, num_codes);
+        sink += dists[r & 15];
     }
-    double t1 = get_time_sec();
-    res->time_scalar = t1 - t0;
+    res->time_scalar = get_time_sec() - t0;
+    res->time_avx2 = res->time_scalar;
+    res->time_avx512 = 0.0;
 
-#if GRIC_HAVE_AVX512_TARGET
-    double t2 = get_time_sec();
-    for (int r = 0; r < reps; r++)
+#if GRIC_HAVE_AVX2_TARGET
+    if (gric_simd_level_fast() >= GRIC_SIMD_AVX2)
     {
-        fastscan_avx2(codes, lut, dists, num_codes);
+        double t2 = get_time_sec();
+        for (int r = 0; r < reps; r++)
+        {
+            fastscan_avx2(codes, lut, dists, num_codes);
+            sink += dists[r & 15];
+        }
+        res->time_avx2 = get_time_sec() - t2;
     }
-    double t3 = get_time_sec();
-    res->time_avx2 = t3 - t2;
-
+#endif
+#if GRIC_HAVE_AVX512_TARGET
     if (can_avx512)
     {
         double t4 = get_time_sec();
         for (int r = 0; r < reps; r++)
         {
             fastscan_avx512(codes, lut, dists, num_codes);
+            sink += dists[r & 15];
         }
-        double t5 = get_time_sec();
-        res->time_avx512 = t5 - t4;
+        res->time_avx512 = get_time_sec() - t4;
     }
-    else
-    {
-        res->time_avx512 = 0.0;
-    }
-#else
-    res->time_avx2 = res->time_scalar;
-    res->time_avx512 = 0.0;
 #endif
-
-    res->gain_avx2 = (res->time_avx2 > 0.0) ? (res->time_scalar / res->time_avx2) : 1.0;
-    res->gain_avx512_vs_avx2 = (can_avx512 && res->time_avx512 > 0.0) ?
-        (res->time_avx2 / res->time_avx512) : 0.0;
-    res->gain_total = (can_avx512 && res->time_avx512 > 0.0) ?
-        (res->time_scalar / res->time_avx512) : 0.0;
-
+    (void)sink;
+    finalize_bench_gains(res, can_avx512);
     free(codes);
     free(lut);
     free(dists);
@@ -1402,18 +1380,18 @@ int main(
 
     int dims[] = {64, 128, 256, 512, 1024};
     int num_dims = (int)(sizeof(dims) / sizeof(dims[0]));
-    int num_kernels = 8;
-    int total_runs = num_dims * num_kernels;
-    SimdBenchResult *results = (SimdBenchResult *)calloc(
-        (size_t)total_runs, sizeof(SimdBenchResult));
+    int total_runs = num_dims * 8;
+    SimdBenchResult *results = calloc((size_t)total_runs, sizeof(SimdBenchResult));
+    if (results == NULL)
+    {
+        return 1;
+    }
 
     int idx = 0;
     for (int d = 0; d < num_dims; d++)
     {
         int dim = dims[d];
-        int reps = 150000;
-        if (dim >= 512) reps = 50000;
-        if (dim >= 1024) reps = 25000;
+        int reps = (dim >= 1024) ? 25000 : ((dim >= 512) ? 50000 : 150000);
 
         run_l2_bench(dim, reps, can_avx512, &results[idx++]);
         run_l2_d64_bench(dim, reps, can_avx512, &results[idx++]);

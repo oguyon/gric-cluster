@@ -7,6 +7,9 @@
 #include "mcp_registry.h"
 #include "mcp_tools.h"
 #include "gric_build_info.h"
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,7 +71,18 @@ static int check_binary_rebuilt(void)
     }
     else
     {
-#if defined(__linux__)
+#if defined(__APPLE__)
+        uint32_t bsize = (uint32_t)sizeof(buf);
+        if (_NSGetExecutablePath(buf, &bsize) == 0)
+        {
+            char resolved[1024];
+            if (realpath(buf, resolved) != NULL)
+            {
+                snprintf(buf, sizeof(buf), "%s", resolved);
+            }
+            len = (ssize_t)strlen(buf);
+        }
+#elif defined(__linux__)
         len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
         if (len > 0)
         {

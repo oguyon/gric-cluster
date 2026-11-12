@@ -83,10 +83,23 @@ static int extract_points_from_log(
             char exe[1024];
             char rlim_str[64];
             char pts[1024];
-            if (sscanf(p, "%1023s %63s %1023s", exe, rlim_str, pts) == 3)
+            if (sscanf(p, "%1023s %63s %1023s", exe, rlim_str, pts) == 3 &&
+                strstr(pts, "..") == NULL)
             {
-                snprintf(out_pts, out_size, "%s", pts);
-                found = 0;
+                int safe = 1;
+                for (size_t ii = 0; pts[ii] != '\0'; ii++)
+                {
+                    if ((unsigned char)pts[ii] < 0x20 || pts[ii] == 0x7f)
+                    {
+                        safe = 0;
+                        break;
+                    }
+                }
+                if (safe)
+                {
+                    snprintf(out_pts, out_size, "%s", pts);
+                    found = 0;
+                }
             }
             break;
         }

@@ -3,10 +3,203 @@
  * @brief Parser implementation for coordinate clustering log and membership files.
  */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "format/gric_bin_header.h"
 #include "plot_internal.h"
+
+/**
+ * plot_is_comment_or_blank() - Check whether an input line is blank or starts with '#'.
+ * @line: Null-terminated line string.
+ *
+ * Return: 1 if blank or comment, 0 otherwise.
+ */
+int plot_is_comment_or_blank(
+    const char *line)
+{
+    if (line == NULL)
+    {
+        return 1;
+    }
+    while (*line == ' ' || *line == '\t' || *line == '\r' || *line == '\n')
+    {
+        line++;
+    }
+    return (*line == '\0' || *line == '#');
+}
+
+/**
+ * plot_open_membership() - Open resolved ASCII or binary membership stream.
+ * @memb_filename: Path to membership file (.txt or .bin).
+ * @is_bin:        1 if binary GRIC file, 0 if ASCII text file.
+ * @dtype_out:     Receives binary data type enum when @is_bin is non-zero.
+ *
+ * Return: Open FILE pointer positioned at payload start, or NULL on error.
+ */
+FILE *plot_open_membership(
+    const char *memb_filename,
+    int         is_bin,
+    int        *dtype_out)
+{
+    FILE *fp = fopen(memb_filename, is_bin ? "rb" : "r");
+    if (fp == NULL)
+    {
+        return NULL;
+    }
+    if (!is_bin)
+    {
+        if (dtype_out != NULL)
+        {
+            *dtype_out = 0;
+        }
+        return fp;
+    }
+
+    gric_bin_header_t hdr;
+    if (fread(&hdr, sizeof(hdr), 1, fp) != 1 ||
+        memcmp(hdr.magic, GRIC_BIN_MAGIC, 4) != 0 ||
+        hdr.header_bytes < sizeof(hdr) ||
+        fseek(fp, (long)hdr.header_bytes, SEEK_SET) != 0)
+    {
+        fclose(fp);
+        return NULL;
+    }
+    if (dtype_out != NULL)
+    {
+        *dtype_out = (int)hdr.data_type;
+    }
+    return fp;
+}
+
+/**
+ * plot_next_membership() - Read next cluster assignment from ASCII or binary stream.
+ * @fp:      Open membership FILE stream.
+ * @is_bin:  Non-zero if reading binary payload.
+ * @dtype:   Binary data type enum.
+ * @cid_out: Receives decoded cluster ID.
+ *
+ * Return: 0 on success, -1 on EOF or parse error.
+ */
+int plot_next_membership(
+    FILE *fp,
+    int   is_bin,
+    int   dtype,
+    int  *cid_out)
+{
+    if (is_bin)
+    {
+        if (dtype == GRIC_BIN_DTYPE_UINT32)
+        {
+            uint32_t v = 0;
+            if (fread(&v, sizeof(v), 1, fp) != 1)
+            {
+                return -1;
+            }
+            *cid_out = (int)v;
+            return 0;
+        }
+        if (dtype == GRIC_BIN_DTYPE_INT32)
+        {
+            int32_t v = 0;
+            if (fread(&v, sizeof(v), 1, fp) != 1)
+            {
+                return -1;
+            }
+            *cid_out = (int)v;
+            return 0;
+        }
+        return -1;
+    }
+
+    char lm[1024];
+    while (fgets(lm, sizeof(lm), fp) != NULL)
+    {
+        if (plot_is_comment_or_blank(lm))
+        {
+            continue;
+        }
+        long idx = 0;
+        int  cid = -1;
+        if (sscanf(lm, "%ld %d", &idx, &cid) == 2 || sscanf(lm, "%d", &cid) == 1)
+        {
+            *cid_out = cid;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/**
+ * resolve_membership_file() - Locate frame_membership.txt or frame_membership.bin.
+ * @log_filename: Path to clustering log file.
+ * @data:         PlotData structure updated with resolved path and format flags.
+ *
+ * Return: Open membership FILE pointer positioned at payload start, or NULL.
+ */
+static FILE *resolve_membership_file(
+    const char *log_filename,
+    PlotData   *data)
+{
+    char log_dir[4096] = {0};
+    strncpy(log_dir, log_filename, sizeof(log_dir) - 1);
+    char *slash = strrchr(log_dir, '/');
+    if (slash != NULL)
+    {
+        *slash = '\0';
+    }
+    else
+    {
+        log_dir[0] = '\0';
+    }
+
+    const char *names[2] = {"frame_membership.txt", "frame_membership.bin"};
+    for (int b = 0; b < 2; b++)
+    {
+        char cand[8192];
+        for (int pass = 0; pass < 3; pass++)
+        {
+            if (pass == 0)
+            {
+                if (data->output_dir[0] != '\0')
+                {
+                    snprintf(cand, sizeof(cand), "%s/%s", data->output_dir, names[b]);
+                }
+                else
+                {
+                    snprintf(cand, sizeof(cand), "%s", names[b]);
+                }
+            }
+            else if (pass == 1 && log_dir[0] != '\0')
+            {
+                snprintf(cand, sizeof(cand), "%s/%s", log_dir, names[b]);
+            }
+            else if (pass == 2 && log_dir[0] != '\0' && data->output_dir[0] != '\0')
+            {
+                snprintf(cand, sizeof(cand), "%s/%s/%s", log_dir, data->output_dir, names[b]);
+            }
+            else
+            {
+                continue;
+            }
+
+            int    dtype = 0;
+            size_t clen = strlen(cand);
+            FILE  *fp = (clen < sizeof(data->memb_filename))
+                            ? plot_open_membership(cand, b, &dtype)
+                            : NULL;
+            if (fp != NULL)
+            {
+                memcpy(data->memb_filename, cand, clen + 1);
+                data->memb_is_bin = b;
+                data->memb_dtype = dtype;
+                return fp;
+            }
+        }
+    }
+    return NULL;
+}
 
 /**
  * @brief Parse the coordinate clustering log and membership files.
@@ -35,6 +228,9 @@ int parse_input_data(
     data->te5 = 0;
     data->output_dir[0] = '\0';
     data->dcc_filename[0] = '\0';
+    data->memb_filename[0] = '\0';
+    data->memb_is_bin = 0;
+    data->memb_dtype = 0;
     data->total_frames = 0;
     data->total_clusters = 0;
     data->total_dists = 0;
@@ -242,20 +438,7 @@ int parse_input_data(
         data->num_stats = 2;
     } // Construct the stats lines
 
-    /* Build the membership file name */
-    char memb_filename[8192];
-    if (data->output_dir[0] != '\0')
-    {
-        snprintf(memb_filename, sizeof(memb_filename), "%s/frame_membership.txt",
-                 data->output_dir);
-    }
-    else
-    {
-        strcpy(memb_filename, "frame_membership.txt");
-    }
-
     printf("Reading points: %s\n", points_filename);
-    printf("Reading membership: %s\n", memb_filename);
 
     /* Process points and membership to populate anchors and samples per cluster */
     {
@@ -266,41 +449,15 @@ int parse_input_data(
             return 1;
         }
 
-        FILE *f_memb = fopen(memb_filename, "r");
+        FILE *f_memb = resolve_membership_file(log_filename, data);
         if (f_memb == NULL)
         {
-            /* If relative path failed, try resolving relative to log_filename directory */
-            char log_copy[4096];
-            strncpy(log_copy, log_filename, sizeof(log_copy) - 1);
-            log_copy[sizeof(log_copy) - 1] = '\0';
-            char *slash = strrchr(log_copy, '/');
-            if (slash != NULL)
-            {
-                *slash = '\0';
-                char alt_memb[16384];
-                snprintf(alt_memb, sizeof(alt_memb), "%s/frame_membership.txt", log_copy);
-                f_memb = fopen(alt_memb, "r");
-                if (f_memb == NULL && data->output_dir[0] != '\0')
-                {
-                    snprintf(alt_memb, sizeof(alt_memb), "%s/%s/frame_membership.txt",
-                             log_copy, data->output_dir);
-                    f_memb = fopen(alt_memb, "r");
-                }
-                if (f_memb != NULL)
-                {
-                    strncpy(memb_filename, alt_memb, sizeof(memb_filename) - 1);
-                    memb_filename[sizeof(memb_filename) - 1] = '\0';
-                    strncpy(data->output_dir, log_copy, sizeof(data->output_dir) - 1);
-                    data->output_dir[sizeof(data->output_dir) - 1] = '\0';
-                }
-            }
-        }
-        if (f_memb == NULL)
-        {
-            fprintf(stderr, "Error: Could not open membership file %s\n", memb_filename);
+            fprintf(stderr, "Error: Could not open membership file in %s\n",
+                    data->output_dir[0] ? data->output_dir : ".");
             fclose(f_pts);
             return 1;
         }
+        printf("Reading membership: %s\n", data->memb_filename);
 
         char *cluster_seen = calloc(10000, 1);
         if (cluster_seen == NULL)
@@ -312,21 +469,23 @@ int parse_input_data(
         }
 
         char lp[4096];
-        char lm[1024];
         long frame_count = 0;
 
-        while (fgets(lp, sizeof(lp), f_pts) != NULL && fgets(lm, sizeof(lm), f_memb) != NULL)
+        while (fgets(lp, sizeof(lp), f_pts) != NULL)
         {
-            if (lp[0] == '#')
+            if (plot_is_comment_or_blank(lp))
             {
                 continue;
             }
-            long idx;
-            int cid;
-            if (sscanf(lm, "%ld %d", &idx, &cid) == 2 && cid >= 0 && cid < 10000)
+            int cid = -1;
+            if (plot_next_membership(f_memb, data->memb_is_bin, data->memb_dtype, &cid) != 0)
+            {
+                break;
+            }
+            if (cid >= 0 && cid < 10000)
             {
                 data->samples_per_cluster[cid]++;
-                if (cluster_seen[cid] == 0)
+                if (cluster_seen[cid] == 0 && data->num_anchors < 10000)
                 {
                     data->anchors[data->num_anchors] = (Anchor){cid, 0.0, 0.0};
                     sscanf(lp, "%lf %lf", &data->anchors[data->num_anchors].x,

@@ -6,6 +6,8 @@
 #ifndef PLOT_INTERNAL_H
 #define PLOT_INTERNAL_H
 
+#include <stdio.h>
+
 typedef struct
 {
     int    id;
@@ -29,6 +31,9 @@ typedef struct
     int        te5;
     char       output_dir[4096];
     char       dcc_filename[4096];
+    char       memb_filename[4096];
+    int        memb_is_bin;
+    int        memb_dtype;
     long       total_frames;
     long       total_clusters;
     long       total_dists;
@@ -40,6 +45,29 @@ typedef struct
     HeaderLine stats[100];
     int        num_stats;
 } PlotData;
+
+/**
+ * plot_is_comment_or_blank() - Check whether an input line is blank or starts with '#'.
+ */
+int plot_is_comment_or_blank(
+    const char *line);
+
+/**
+ * plot_open_membership() - Open resolved ASCII or binary membership stream.
+ */
+FILE *plot_open_membership(
+    const char *memb_filename,
+    int         is_bin,
+    int        *dtype_out);
+
+/**
+ * plot_next_membership() - Read next cluster assignment from ASCII or binary stream.
+ */
+int plot_next_membership(
+    FILE *fp,
+    int   is_bin,
+    int   dtype,
+    int  *cid_out);
 
 /**
  * @brief Parse the coordinate clustering log and membership files.

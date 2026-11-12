@@ -327,7 +327,7 @@ static void scan_directory_recursive(
         snprintf(sub_path, sizeof(sub_path), "%s/%s", dir_path, entry->d_name);
 
         struct stat st;
-        if (stat(sub_path, &st) != 0)
+        if (lstat(sub_path, &st) != 0 || S_ISLNK(st.st_mode))
         {
             continue;
         }

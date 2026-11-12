@@ -5,8 +5,9 @@
 
 #define _GNU_SOURCE
 #include "server_job_mgmt.h"
-#include "server_http_utils.h"
 #include "cluster_shm.h"
+#include "server_http_utils.h"
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -19,27 +20,61 @@
 CliJob s_jobs[MAX_JOBS];
 int    s_job_count = 0;
 
+static int run_cmd_quiet(
+    char *const argv[])
+{
+    pid_t pid = fork();
+    if (pid < 0)
+    {
+        return -1;
+    }
+    if (pid == 0)
+    {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0)
+        {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0)
+    {
+        if (errno != EINTR)
+        {
+            return -1;
+        }
+    }
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
+} // run_cmd_quiet
+
 int ensure_tmux_session(
     const ServerConfig *config)
 {
-    if (system("tmux has-session -t gric_cli 2>/dev/null") == 0)
+    char *check_argv[] = { "tmux", "has-session", "-t", "gric_cli", NULL };
+    if (run_cmd_quiet(check_argv) == 0)
     {
         return 1;
     }
 
-    char create_cmd[PATH_MAX + 128];
-    snprintf(create_cmd, sizeof(create_cmd),
-             "tmux new-session -d -s gric_cli -c \"%s\" \"bash\"",
-             config->workdir);
-    int ret = system(create_cmd);
-    return (ret == 0);
+    char dir_arg[PATH_MAX];
+    snprintf(dir_arg, sizeof(dir_arg), "%s", config ? config->workdir : ".");
+    char *new_argv[] = {
+        "tmux", "new-session", "-d", "-s", "gric_cli", "-c", dir_arg, "bash", NULL
+    };
+    return (run_cmd_quiet(new_argv) == 0);
 } // ensure_tmux_session
 
 void stop_tmux_session(
     void)
 {
-    int ret = system("tmux kill-session -t gric_cli 2>/dev/null");
-    (void)ret;
+    char *kill_argv[] = { "tmux", "kill-session", "-t", "gric_cli", NULL };
+    (void)run_cmd_quiet(kill_argv);
 } // stop_tmux_session
 
 void handle_api_cli_session_init(
@@ -65,7 +100,8 @@ void handle_api_cli_session_stop(
 void handle_api_cli_session_status(
     int client_fd)
 {
-    int exists = (system("tmux has-session -t gric_cli 2>/dev/null") == 0);
+    char *check_argv[] = { "tmux", "has-session", "-t", "gric_cli", NULL };
+    int exists = (run_cmd_quiet(check_argv) == 0);
     char resp[256];
     snprintf(resp, sizeof(resp),
              "{\"status\":\"ok\",\"session\":\"gric_cli\",\"exists\":%s}",
@@ -73,17 +109,205 @@ void handle_api_cli_session_status(
     api_send_json(client_fd, 200, resp);
 } // handle_api_cli_session_status
 
+static void terminate_and_reap(
+    pid_t *pid_ptr,
+    int    kill_pgroup)
+{
+    if (!pid_ptr || *pid_ptr <= 0)
+    {
+        return;
+    }
+    pid_t pid = *pid_ptr;
+    if (kill_pgroup)
+    {
+        kill(-pid, SIGTERM);
+    }
+    kill(pid, SIGTERM);
+
+    int status = 0;
+    for (int i = 0; i < 10; i++)
+    {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid || (r < 0 && errno == ECHILD))
+        {
+            *pid_ptr = 0;
+            return;
+        }
+        usleep(5000);
+    }
+
+    if (kill_pgroup)
+    {
+        kill(-pid, SIGKILL);
+    }
+    kill(pid, SIGKILL);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+    {
+        /* Retry on interrupted waitpid */
+    }
+    *pid_ptr = 0;
+} // terminate_and_reap
+
+static void cleanup_stream_shm(
+    char *stream_name)
+{
+    if (!stream_name || stream_name[0] == '\0')
+    {
+        return;
+    }
+    if (strchr(stream_name, '/') != NULL || strstr(stream_name, "..") != NULL)
+    {
+        stream_name[0] = '\0';
+        return;
+    }
+
+    const char *dirs[3] = { getenv("MILK_SHM_DIR"), "/dev/shm", "/tmp" };
+    const char *exts[2] = { ".im.shm", ".sem.shm" };
+
+    for (int d = 0; d < 3; d++)
+    {
+        if (!dirs[d] || dirs[d][0] == '\0')
+        {
+            continue;
+        }
+        for (int e = 0; e < 2; e++)
+        {
+            char p[PATH_MAX];
+            int w = snprintf(p, sizeof(p), "%s/%s%s", dirs[d], stream_name, exts[e]);
+            if (w > 0 && (size_t)w < sizeof(p))
+            {
+                struct stat st;
+                if (lstat(p, &st) == 0 && S_ISREG(st.st_mode))
+                {
+                    unlink(p);
+                }
+            }
+        }
+    }
+    stream_name[0] = '\0';
+} // cleanup_stream_shm
+
+static void reap_single_job(
+    CliJob *job)
+{
+    if (!job || !job->active || job->pid <= 0)
+    {
+        return;
+    }
+
+    int status = 0;
+    pid_t res = waitpid(job->pid, &status, WNOHANG);
+    if (res == job->pid || (res < 0 && errno == ECHILD))
+    {
+        job->active = 0;
+        job->finished = 1;
+        if (res == job->pid)
+        {
+            if (WIFEXITED(status))
+            {
+                job->exit_code = WEXITSTATUS(status);
+            }
+            else if (WIFSIGNALED(status))
+            {
+                job->exit_code = 128 + WTERMSIG(status);
+            }
+        }
+        terminate_and_reap(&job->streamer_pid, 0);
+        cleanup_stream_shm(job->stream_name);
+    }
+} // reap_single_job
+
+void server_reap_jobs(
+    void)
+{
+    for (int ii = 0; ii < MAX_JOBS; ii++)
+    {
+        reap_single_job(&s_jobs[ii]);
+    }
+} // server_reap_jobs
+
+static int open_safe_shm_file(
+    const char *shm_path)
+{
+    if (!shm_path || shm_path[0] == '\0' || strstr(shm_path, "..") != NULL)
+    {
+        return -1;
+    }
+
+    int flags = O_RDONLY | O_NONBLOCK;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+
+    char resolved[PATH_MAX];
+    if (shm_path[0] == '/')
+    {
+        const char *milk_dir = getenv("MILK_SHM_DIR");
+        size_t mlen = (milk_dir && milk_dir[0] != '\0') ? strlen(milk_dir) : 0;
+        int allowed = (strncmp(shm_path, "/tmp/", 5) == 0 ||
+                       strncmp(shm_path, "/dev/shm/", 9) == 0 ||
+                       (mlen > 0 && strncmp(shm_path, milk_dir, mlen) == 0 &&
+                        (shm_path[mlen] == '/' || shm_path[mlen] == '\0')));
+        if (!allowed)
+        {
+            return -1;
+        }
+        int fd = open(shm_path, flags);
+        if (fd < 0)
+        {
+            return -1;
+        }
+        struct stat st;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+        {
+            close(fd);
+            return -1;
+        }
+        return fd;
+    }
+
+    if (strchr(shm_path, '/') != NULL)
+    {
+        return -1;
+    }
+
+    const char *dirs[3] = { getenv("MILK_SHM_DIR"), "/dev/shm", "/tmp" };
+    for (int d = 0; d < 3; d++)
+    {
+        if (!dirs[d] || dirs[d][0] == '\0')
+        {
+            continue;
+        }
+        int w = snprintf(resolved, sizeof(resolved), "%s/%s", dirs[d], shm_path);
+        if (w <= 0 || (size_t)w >= sizeof(resolved))
+        {
+            continue;
+        }
+        int fd = open(resolved, flags);
+        if (fd >= 0)
+        {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
+            {
+                return fd;
+            }
+            close(fd);
+        }
+    }
+    return -1;
+} // open_safe_shm_file
+
 int format_shm_telemetry_json(
     const char *shm_path,
     char       *out_buf,
     size_t      out_size)
 {
-    if (!shm_path || shm_path[0] == '\0')
+    if (!out_buf || out_size == 0)
     {
         return 0;
     }
 
-    int fd = open(shm_path, O_RDONLY);
+    int fd = open_safe_shm_file(shm_path);
     if (fd < 0)
     {
         return 0;
@@ -124,7 +348,7 @@ int format_shm_telemetry_json(
         state_str = "aborted";
     }
 
-    return snprintf(
+    int written = snprintf(
         out_buf, out_size,
         "  \"telemetry\": {\n"
         "    \"version\": %u,\n"
@@ -172,47 +396,77 @@ int format_shm_telemetry_json(
         "    \"memo_cache_entries\": %llu,\n"
         "    \"memo_cache_capacity\": %llu\n"
         "  }",
-        st.version,
-        st.pid,
-        state_str,
+        st.version, st.pid, state_str,
         (unsigned long long)st.total_frames,
         (unsigned long long)st.total_frames_processed,
-        progress,
-        st.num_clusters,
+        progress, st.num_clusters,
         (unsigned long long)st.num_new_clusters,
         (unsigned long long)st.framedist_calls,
         (unsigned long long)st.framedist_calls_sample,
         (unsigned long long)st.framedist_calls_intercluster,
         (unsigned long long)st.clusters_pruned,
         (unsigned long long)st.total_missed_frames,
-        st.elapsed_ms,
-        st.last_assignment_dist,
-        (unsigned long long)st.memory_rss_kb,
-        st.active_threads,
+        st.elapsed_ms, st.last_assignment_dist,
+        (unsigned long long)st.memory_rss_kb, st.active_threads,
         (unsigned long long)st.last_frame_dists,
         (unsigned long long)st.last_frame_dfc,
         (unsigned long long)st.last_frame_dcc,
         st.stream_lag,
-        st.time_io_ms,
-        st.time_step_1,
-        st.time_step_2,
-        st.time_step_3a,
-        st.time_step_3b,
-        st.time_step_3b_score,
-        st.time_step_3b_filter,
-        st.time_step_3b_eval,
-        st.time_step_3c,
-        st.time_step_4,
-        st.time_step_5,
-        st.time_step_refine,
-        st.entropy_last_initial,
-        st.entropy_avg_initial,
-        st.entropy_gate_ratio,
-        (unsigned long long)st.memo_hits,
-        (unsigned long long)st.memo_lookups,
+        st.time_io_ms, st.time_step_1, st.time_step_2, st.time_step_3a,
+        st.time_step_3b, st.time_step_3b_score, st.time_step_3b_filter,
+        st.time_step_3b_eval, st.time_step_3c, st.time_step_4,
+        st.time_step_5, st.time_step_refine,
+        st.entropy_last_initial, st.entropy_avg_initial, st.entropy_gate_ratio,
+        (unsigned long long)st.memo_hits, (unsigned long long)st.memo_lookups,
         (unsigned long long)st.memo_cache_entries,
         (unsigned long long)st.memo_cache_capacity);
+
+    if (written <= 0 || (size_t)written >= out_size)
+    {
+        out_buf[0] = '\0';
+        return 0;
+    }
+    return written;
 } // format_shm_telemetry_json
+
+static size_t read_job_log_slice(
+    const char *log_path,
+    long        offset,
+    char       *chunk,
+    size_t      chunk_cap,
+    long       *next_offset)
+{
+    *next_offset = offset;
+    if (!chunk || chunk_cap == 0)
+    {
+        return 0;
+    }
+    chunk[0] = '\0';
+
+    FILE *lf = fopen(log_path, "rb");
+    if (!lf)
+    {
+        return 0;
+    }
+    size_t chunk_len = 0;
+    if (fseek(lf, 0, SEEK_END) == 0)
+    {
+        long total_len = ftell(lf);
+        if (total_len > offset && fseek(lf, offset, SEEK_SET) == 0)
+        {
+            size_t to_read = (size_t)(total_len - offset);
+            if (to_read > chunk_cap - 1)
+            {
+                to_read = chunk_cap - 1;
+            }
+            chunk_len = fread(chunk, 1, to_read, lf);
+            *next_offset = offset + (long)chunk_len;
+        }
+    }
+    fclose(lf);
+    chunk[chunk_len] = '\0';
+    return chunk_len;
+} // read_job_log_slice
 
 void handle_api_cli_status(
     int                 client_fd,
@@ -238,7 +492,8 @@ void handle_api_cli_status(
     CliJob *job = NULL;
     for (int ii = 0; ii < MAX_JOBS; ii++)
     {
-        if (s_jobs[ii].pid > 0 && strcmp(s_jobs[ii].id, job_id) == 0)
+        if ((s_jobs[ii].pid > 0 || s_jobs[ii].finished) &&
+            strcmp(s_jobs[ii].id, job_id) == 0)
         {
             job = &s_jobs[ii];
             break;
@@ -251,70 +506,13 @@ void handle_api_cli_status(
         return;
     }
 
-    if (job->active)
-    {
-        int status = 0;
-        pid_t res = waitpid(job->pid, &status, WNOHANG);
-        if (res == job->pid)
-        {
-            job->active = 0;
-            job->finished = 1;
-            if (WIFEXITED(status))
-            {
-                job->exit_code = WEXITSTATUS(status);
-            }
-            else if (WIFSIGNALED(status))
-            {
-                job->exit_code = 128 + WTERMSIG(status);
-            }
-
-            if (job->streamer_pid > 0)
-            {
-                kill(job->streamer_pid, SIGTERM);
-                usleep(20000);
-                kill(job->streamer_pid, SIGKILL);
-                job->streamer_pid = 0;
-            }
-            if (job->stream_name[0] != '\0')
-            {
-                char shm_im[PATH_MAX];
-                char shm_sem[PATH_MAX];
-                snprintf(shm_im, sizeof(shm_im), "/dev/shm/%s.im.shm", job->stream_name);
-                snprintf(shm_sem, sizeof(shm_sem), "/dev/shm/%s.sem.shm", job->stream_name);
-                unlink(shm_im);
-                unlink(shm_sem);
-                job->stream_name[0] = '\0';
-            }
-        }
-    }
+    reap_single_job(job);
 
     size_t chunk_cap = 65536;
     char *chunk = (char *)malloc(chunk_cap);
-    size_t chunk_len = 0;
     long next_offset = offset;
-
-    if (chunk)
-    {
-        FILE *lf = fopen(job->log_path, "rb");
-        if (lf)
-        {
-            fseek(lf, 0, SEEK_END);
-            long total_log_len = ftell(lf);
-            if (offset < total_log_len)
-            {
-                fseek(lf, offset, SEEK_SET);
-                size_t to_read = (size_t)(total_log_len - offset);
-                if (to_read > chunk_cap - 1)
-                {
-                    to_read = chunk_cap - 1;
-                }
-                chunk_len = fread(chunk, 1, to_read, lf);
-                next_offset = offset + (long)chunk_len;
-            }
-            fclose(lf);
-        }
-        chunk[chunk_len] = '\0';
-    }
+    size_t chunk_len = read_job_log_slice(
+        job->log_path, offset, chunk, chunk_cap, &next_offset);
 
     char telemetry_json[4096] = "";
     int has_telemetry = 0;
@@ -324,16 +522,24 @@ void handle_api_cli_status(
             job->shm_path, telemetry_json, sizeof(telemetry_json));
     }
 
-    size_t json_cap = chunk_len * 2 + sizeof(telemetry_json) + 1024;
+    size_t esc_cap = chunk_len * 6 + 16;
+    char *esc_output = (char *)malloc(esc_cap);
+    size_t json_cap = esc_cap + sizeof(telemetry_json) + 1024;
     char *json_resp = (char *)malloc(json_cap);
-    if (!json_resp)
+    if (!esc_output || !json_resp)
     {
         free(chunk);
+        free(esc_output);
+        free(json_resp);
         api_send_json(client_fd, 500, "{\"error\":\"Memory allocation failed\"}");
         return;
     }
 
-    size_t jlen = (size_t)snprintf(
+    json_escape_str(chunk ? chunk : "", esc_output, esc_cap);
+    char esc_job_id[160];
+    json_escape_str(job->id, esc_job_id, sizeof(esc_job_id));
+
+    snprintf(
         json_resp, json_cap,
         "{\n"
         "  \"job_id\": \"%s\",\n"
@@ -341,65 +547,19 @@ void handle_api_cli_status(
         "  \"active\": %s,\n"
         "  \"exit_code\": %d,\n"
         "  \"offset\": %ld,\n"
-        "  \"output\": \"",
-        job->id,
+        "  \"output\": \"%s\"%s%s\n}",
+        esc_job_id,
         job->active ? "running" : (job->exit_code == 0 ? "completed" : "failed"),
         job->active ? "true" : "false",
         job->exit_code,
-        next_offset);
-
-    if (chunk)
-    {
-        for (size_t i = 0; i < chunk_len && jlen + 8 < json_cap; i++)
-        {
-            unsigned char c = (unsigned char)chunk[i];
-            switch (c)
-            {
-                case '"':
-                    json_resp[jlen++] = '\\';
-                    json_resp[jlen++] = '"';
-                    break;
-                case '\\':
-                    json_resp[jlen++] = '\\';
-                    json_resp[jlen++] = '\\';
-                    break;
-                case '\n':
-                    json_resp[jlen++] = '\\';
-                    json_resp[jlen++] = 'n';
-                    break;
-                case '\r':
-                    json_resp[jlen++] = '\\';
-                    json_resp[jlen++] = 'r';
-                    break;
-                case '\t':
-                    json_resp[jlen++] = '\\';
-                    json_resp[jlen++] = 't';
-                    break;
-                default:
-                    if (c >= 32)
-                    {
-                        json_resp[jlen++] = (char)c;
-                    }
-                    break;
-            }
-        }
-    }
-    json_resp[jlen++] = '"';
-
-    if (has_telemetry)
-    {
-        jlen += (size_t)snprintf(json_resp + jlen, json_cap - jlen, ",\n%s\n", telemetry_json);
-    }
-    else
-    {
-        json_resp[jlen++] = '\n';
-    }
-
-    json_resp[jlen++] = '}';
-    json_resp[jlen] = '\0';
+        next_offset,
+        esc_output,
+        has_telemetry ? ",\n" : "",
+        has_telemetry ? telemetry_json : "");
 
     api_send_json(client_fd, 200, json_resp);
     free(chunk);
+    free(esc_output);
     free(json_resp);
 } // handle_api_cli_status
 
@@ -407,22 +567,27 @@ void handle_api_cli_kill(
     int         client_fd,
     const char *body)
 {
+    if (!body)
+    {
+        api_send_json(client_fd, 400, "{\"error\":\"Missing request body\"}");
+        return;
+    }
+
     char job_id[64] = {0};
     const char *id_key = "\"job_id\":";
     const char *pos = strstr(body, id_key);
     if (pos)
     {
         pos += strlen(id_key);
-        while (*pos == ' ' || *pos == '"') pos++;
-        const char *end = strchr(pos, '"');
-        if (end)
+        while (*pos == ' ' || *pos == '"')
         {
-            size_t len = (size_t)(end - pos);
-            if (len < sizeof(job_id))
-            {
-                memcpy(job_id, pos, len);
-                job_id[len] = '\0';
-            }
+            pos++;
+        }
+        const char *end = strchr(pos, '"');
+        if (end && (size_t)(end - pos) < sizeof(job_id))
+        {
+            memcpy(job_id, pos, (size_t)(end - pos));
+            job_id[end - pos] = '\0';
         }
     }
 
@@ -437,28 +602,9 @@ void handle_api_cli_kill(
         if (s_jobs[ii].active && s_jobs[ii].pid > 0 &&
             strcmp(s_jobs[ii].id, job_id) == 0)
         {
-            if (s_jobs[ii].streamer_pid > 0)
-            {
-                kill(s_jobs[ii].streamer_pid, SIGTERM);
-                usleep(20000);
-                kill(s_jobs[ii].streamer_pid, SIGKILL);
-                s_jobs[ii].streamer_pid = 0;
-            }
-            if (s_jobs[ii].stream_name[0] != '\0')
-            {
-                char shm_im[PATH_MAX];
-                char shm_sem[PATH_MAX];
-                snprintf(shm_im, sizeof(shm_im), "/dev/shm/%s.im.shm", s_jobs[ii].stream_name);
-                snprintf(shm_sem, sizeof(shm_sem), "/dev/shm/%s.sem.shm", s_jobs[ii].stream_name);
-                unlink(shm_im);
-                unlink(shm_sem);
-                s_jobs[ii].stream_name[0] = '\0';
-            }
-            kill(s_jobs[ii].pid, SIGTERM);
-            usleep(100000);
-            kill(s_jobs[ii].pid, SIGKILL);
-            int sys_ret = system("tmux kill-session -t gric_cli 2>/dev/null");
-            (void)sys_ret;
+            terminate_and_reap(&s_jobs[ii].streamer_pid, 0);
+            cleanup_stream_shm(s_jobs[ii].stream_name);
+            terminate_and_reap(&s_jobs[ii].pid, 1);
             s_jobs[ii].active = 0;
             s_jobs[ii].finished = 1;
             s_jobs[ii].exit_code = 137;
@@ -476,26 +622,11 @@ void server_jobs_cleanup(
     stop_tmux_session();
     for (int ii = 0; ii < MAX_JOBS; ii++)
     {
-        if (s_jobs[ii].streamer_pid > 0)
-        {
-            kill(s_jobs[ii].streamer_pid, SIGTERM);
-            usleep(20000);
-            kill(s_jobs[ii].streamer_pid, SIGKILL);
-            s_jobs[ii].streamer_pid = 0;
-        }
-        if (s_jobs[ii].stream_name[0] != '\0')
-        {
-            char shm_im[PATH_MAX];
-            char shm_sem[PATH_MAX];
-            snprintf(shm_im, sizeof(shm_im), "/dev/shm/%s.im.shm", s_jobs[ii].stream_name);
-            snprintf(shm_sem, sizeof(shm_sem), "/dev/shm/%s.sem.shm", s_jobs[ii].stream_name);
-            unlink(shm_im);
-            unlink(shm_sem);
-            s_jobs[ii].stream_name[0] = '\0';
-        }
+        terminate_and_reap(&s_jobs[ii].streamer_pid, 0);
+        cleanup_stream_shm(s_jobs[ii].stream_name);
         if (s_jobs[ii].active && s_jobs[ii].pid > 0)
         {
-            kill(s_jobs[ii].pid, SIGTERM);
+            terminate_and_reap(&s_jobs[ii].pid, 1);
             s_jobs[ii].active = 0;
         }
         if (s_jobs[ii].log_path[0] != '\0')

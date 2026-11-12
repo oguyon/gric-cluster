@@ -6,12 +6,16 @@
  * them as MP4 files (via FFmpeg pipe) or a live ImageStreamIO stream.
  */
 
+#define _POSIX_C_SOURCE 200809L
 #include <ctype.h>
+#include <fcntl.h>
 #include <math.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include "cli_colors.h"
@@ -90,6 +94,10 @@ static double gauss_noise(
         return 0.0;
     }
     double u = ((double)rand() + 1.0) / ((double)RAND_MAX + 2.0);
+    if (u < 1e-15)
+    {
+        u = 1e-15;
+    }
     double v = ((double)rand() + 1.0) / ((double)RAND_MAX + 2.0);
     return stddev * sqrt(-2.0 * log(u)) * cos(2.0 * 3.14159265358979323846 * v);
 }
@@ -198,40 +206,26 @@ static void render_gaussian_spot_float(
     double cx = (v1 + 1.5) / 3.0 * size;
     double cy = (1.0 - (v2 + 1.5) / 3.0) * size;
     double sigma = size * alpha * (v3 + 1.5) / 2.0;
-    double ts2 = 2.0 * sigma * sigma;
+    if (sigma > 1e-9)
+    {
+        double ts2 = 2.0 * sigma * sigma;
+        double r_raw = ceil(4.0 * sigma);
+        int    r = (r_raw > (double)(size * 2)) ? (size * 2) : (int)r_raw;
+        int    mx = ((int)cx - r < 0) ? 0 : ((int)cx - r);
+        int    Mx = ((int)cx + r >= size) ? (size - 1) : ((int)cx + r);
+        int    my = ((int)cy - r < 0) ? 0 : ((int)cy - r);
+        int    My = ((int)cy + r >= size) ? (size - 1) : ((int)cy + r);
 
-    int r = (int)ceil(4.0 * sigma);
-    int mx = (int)cx - r;
-    int Mx = (int)cx + r;
-    int my = (int)cy - r;
-    int My = (int)cy + r;
-
-    if (mx < 0)
-    {
-        mx = 0;
-    }
-    if (Mx >= size)
-    {
-        Mx = size - 1;
-    }
-    if (my < 0)
-    {
-        my = 0;
-    }
-    if (My >= size)
-    {
-        My = size - 1;
-    }
-
-    for (int y = my; y <= My; y++)
-    {
-        for (int x = mx; x <= Mx; x++)
+        for (int y = my; y <= My; y++)
         {
-            double d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
-            float v = (float)(255.0 * exp(-d2 / ts2));
-            if (v > 0)
+            for (int x = mx; x <= Mx; x++)
             {
-                buffer[y * size + x] = v;
+                double d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                float  v = (float)(255.0 * exp(-d2 / ts2));
+                if (v > 0.0f)
+                {
+                    buffer[y * size + x] = v;
+                }
             }
         }
     }
@@ -269,43 +263,29 @@ static void render_gaussian_spot_rgb(
     double cx = (v1 + 1.5) / 3.0 * size;
     double cy = (1.0 - (v2 + 1.5) / 3.0) * size;
     double sigma = size * alpha * (v3 + 1.5) / 2.0;
-    double ts2 = 2.0 * sigma * sigma;
+    if (sigma > 1e-9)
+    {
+        double ts2 = 2.0 * sigma * sigma;
+        double r_raw = ceil(4.0 * sigma);
+        int    r = (r_raw > (double)(size * 2)) ? (size * 2) : (int)r_raw;
+        int    mx = ((int)cx - r < 0) ? 0 : ((int)cx - r);
+        int    Mx = ((int)cx + r >= size) ? (size - 1) : ((int)cx + r);
+        int    my = ((int)cy - r < 0) ? 0 : ((int)cy - r);
+        int    My = ((int)cy + r >= size) ? (size - 1) : ((int)cy + r);
 
-    int r = (int)ceil(4.0 * sigma);
-    int mx = (int)cx - r;
-    int Mx = (int)cx + r;
-    int my = (int)cy - r;
-    int My = (int)cy + r;
-
-    if (mx < 0)
-    {
-        mx = 0;
-    }
-    if (Mx >= size)
-    {
-        Mx = size - 1;
-    }
-    if (my < 0)
-    {
-        my = 0;
-    }
-    if (My >= size)
-    {
-        My = size - 1;
-    }
-
-    for (int y = my; y <= My; y++)
-    {
-        for (int x = mx; x <= Mx; x++)
+        for (int y = my; y <= My; y++)
         {
-            double d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
-            unsigned char v = (unsigned char)(255.0 * exp(-d2 / ts2));
-            if (v > 0)
+            for (int x = mx; x <= Mx; x++)
             {
-                int idx = (y * size + x) * 3;
-                buffer[idx] = v;
-                buffer[idx + 1] = v;
-                buffer[idx + 2] = v;
+                double        d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                unsigned char v = (unsigned char)(255.0 * exp(-d2 / ts2));
+                if (v > 0)
+                {
+                    int idx = (y * size + x) * 3;
+                    buffer[idx] = v;
+                    buffer[idx + 1] = v;
+                    buffer[idx + 2] = v;
+                }
             }
         }
     }
@@ -582,6 +562,132 @@ static int parse_cli_options(
 }
 
 /**
+ * spawn_ffmpeg_pipe() - Spawn ffmpeg via fork+execvp without shell interpretation.
+ */
+static FILE *spawn_ffmpeg_pipe(
+    int         size,
+    const char *output_file,
+    pid_t      *pid_out)
+{
+    int pfd[2];
+    if (pipe(pfd) != 0)
+    {
+        return NULL;
+    }
+    fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+    fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+
+    char size_arg[64];
+    snprintf(size_arg, sizeof(size_arg), "%dx%d", size, size);
+
+    pid_t pid = fork();
+    if (pid < 0)
+    {
+        close(pfd[0]);
+        close(pfd[1]);
+        return NULL;
+    }
+    if (pid == 0)
+    {
+        close(pfd[1]);
+        if (dup2(pfd[0], STDIN_FILENO) < 0)
+        {
+            _exit(127);
+        }
+        close(pfd[0]);
+        char *const ff_argv[] = {
+            "ffmpeg", "-y", "-f", "rawvideo", "-vcodec", "rawvideo",
+            "-pix_fmt", "rgb24", "-s", size_arg, "-r", "30", "-i", "-",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "10",
+            "-preset", "slow", (char *)output_file, NULL
+        };
+        execvp("ffmpeg", ff_argv);
+        _exit(127);
+    }
+
+    close(pfd[0]);
+    FILE *fp = fdopen(pfd[1], "wb");
+    if (fp == NULL)
+    {
+        close(pfd[1]);
+        waitpid(pid, NULL, 0);
+        return NULL;
+    }
+    *pid_out = pid;
+    return fp;
+}
+
+/**
+ * load_all_samples() - Pre-read all coordinate rows into memory once for replay.
+ */
+static int load_all_samples(
+    FILE         *fin,
+    SamplePoint **out_samples,
+    size_t       *out_count)
+{
+    SamplePoint *samples = NULL;
+    size_t       count = 0;
+    size_t       cap = 0;
+    char         line[1024];
+
+    while (fgets(line, sizeof(line), fin) != NULL)
+    {
+        if (line[0] == '#' || line[0] == '\n')
+        {
+            continue;
+        }
+        double v1 = 0.0;
+        double v2 = 0.0;
+        double v3 = 0.0;
+        if (sscanf(line, "%lf %lf %lf", &v1, &v2, &v3) < 2)
+        {
+            continue;
+        }
+        if (count >= cap)
+        {
+            size_t new_cap = (cap == 0) ? 1024 : (cap * 2);
+            SamplePoint *ns = (SamplePoint *)realloc(samples, new_cap * sizeof(SamplePoint));
+            if (ns == NULL)
+            {
+                free(samples);
+                return -1;
+            }
+            samples = ns;
+            cap = new_cap;
+        }
+        samples[count++] = (SamplePoint){v1, v2, v3};
+    }
+
+    *out_samples = samples;
+    *out_count = count;
+    return (count > 0) ? 0 : -1;
+}
+
+/**
+ * pace_frame() - Sleep to maintain target frame interval.
+ */
+static void pace_frame(
+    long long        us_per_frame,
+    struct timespec *last_time)
+{
+    if (us_per_frame <= 0)
+    {
+        return;
+    }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long long el = (now.tv_sec - last_time->tv_sec) * 1000000LL +
+                   (now.tv_nsec - last_time->tv_nsec) / 1000;
+    if (el < us_per_frame)
+    {
+        long long rem = us_per_frame - el;
+        struct timespec req = {(time_t)(rem / 1000000LL), (long)((rem % 1000000LL) * 1000LL)};
+        nanosleep(&req, NULL);
+    }
+    clock_gettime(CLOCK_MONOTONIC, last_time);
+}
+
+/**
  * main() - Entry point of the spot video generator.
  * @argc: Command argument count.
  * @argv: Command argument array.
@@ -606,7 +712,7 @@ int main(
     }
 
     SpotGeneratorConfig cfg;
-    if (parse_cli_options(argc, argv, &cfg) != 0)
+    if (parse_cli_options(argc, argv, &cfg) != 0 || cfg.size <= 0 || cfg.size > 16384)
     {
         return 1;
     }
@@ -615,6 +721,16 @@ int main(
     if (!fin)
     {
         fprintf(stderr, "Error: Could not open input file %s\n", cfg.input_file);
+        return 1;
+    }
+
+    SamplePoint *samples = NULL;
+    size_t       sample_count = 0;
+    int          load_rc = load_all_samples(fin, &samples, &sample_count);
+    fclose(fin);
+    if (load_rc != 0)
+    {
+        fprintf(stderr, "Error: No valid coordinate samples in %s\n", cfg.input_file);
         return 1;
     }
 
@@ -627,27 +743,32 @@ int main(
         if (!pc_out)
         {
             fprintf(stderr, "Error: Could not open photocenter output file %s\n", pc_fname);
-            fclose(fin);
+            free(samples);
             return 1;
         }
     }
 
 #ifdef USE_IMAGESTREAMIO
-    IMAGE stream_image;
+    IMAGE  stream_image;
+    memset(&stream_image, 0, sizeof(stream_image));
     float *stream_buffer = NULL;
 #endif
     unsigned char *frame_rgb = NULL;
-    FILE *pipe = NULL;
+    FILE          *ff_pipe = NULL;
+    pid_t          ff_pid = -1;
 
     if (cfg.isio_mode)
     {
 #ifdef USE_IMAGESTREAMIO
         uint32_t dims[2] = {(uint32_t)cfg.size, (uint32_t)cfg.size};
         if (ImageStreamIO_createIm(&stream_image, cfg.output_file, 2, dims,
-                                  _DATATYPE_FLOAT, 1, 1, 1) != 0)
+                                   _DATATYPE_FLOAT, 1, 1, 1) != 0)
         {
-            fclose(fin);
-            if (pc_out) fclose(pc_out);
+            free(samples);
+            if (pc_out)
+            {
+                fclose(pc_out);
+            }
             return 1;
         }
         struct timespec ts;
@@ -655,44 +776,57 @@ int main(
         stream_image.md[0].creationtime = ts;
         stream_image.md[0].atime = ts;
         stream_image.md[0].writetime = ts;
-        stream_buffer = (float *)malloc((size_t)(cfg.size * cfg.size) * sizeof(float));
+        stream_buffer = (float *)malloc((size_t)cfg.size * (size_t)cfg.size * sizeof(float));
+        if (stream_buffer == NULL)
+        {
+            ImageStreamIO_closeIm(&stream_image);
+            free(samples);
+            if (pc_out)
+            {
+                fclose(pc_out);
+            }
+            return 1;
+        }
 #else
         fprintf(stderr, "Error: ImageStreamIO support not compiled in.\n");
-        fclose(fin);
-        if (pc_out) fclose(pc_out);
+        free(samples);
+        if (pc_out)
+        {
+            fclose(pc_out);
+        }
         return 1;
 #endif
     }
     else
     {
-        char cmd[1024];
-        snprintf(cmd, sizeof(cmd),
-                 "ffmpeg -y -f rawvideo -vcodec rawvideo -pix_fmt rgb24 -s %dx%d -r 30 -i - -c:v "
-                 "libx264 -pix_fmt yuv420p -crf 10 -preset slow \"%s\"",
-                 cfg.size, cfg.size, cfg.output_file);
-        pipe = popen(cmd, "w");
-        frame_rgb = (unsigned char *)malloc((size_t)(cfg.size * cfg.size * 3));
-        if (!pipe)
+        ff_pipe = spawn_ffmpeg_pipe(cfg.size, cfg.output_file, &ff_pid);
+        frame_rgb = (unsigned char *)malloc((size_t)cfg.size * (size_t)cfg.size * 3U);
+        if (!ff_pipe || !frame_rgb)
         {
             fprintf(stderr, "Error: Could not open ffmpeg pipe.\n");
-            fclose(fin);
-            if (pc_out) fclose(pc_out);
+            free(frame_rgb);
+            if (ff_pipe)
+            {
+                fclose(ff_pipe);
+                waitpid(ff_pid, NULL, 0);
+            }
+            free(samples);
+            if (pc_out)
+            {
+                fclose(pc_out);
+            }
             return 1;
         }
     }
 
     srand((unsigned int)time(NULL));
-    char line[1024];
-    int frame_count = 0;
-    long long us_per_frame = (cfg.fps > 0) ? (long long)(1000000.0 / cfg.fps) : 0;
-    struct timespec last_time, now;
+    int             frame_count = 0;
+    long long       us_per_frame = (cfg.fps > 0) ? (long long)(1000000.0 / cfg.fps) : 0;
+    struct timespec last_time;
     clock_gettime(CLOCK_MONOTONIC, &last_time);
     signal(SIGINT, handle_sigint);
-    int current_repeat = 0;
-
-    SamplePoint *samples = NULL;
-    size_t sample_count = 0;
-    size_t sample_capacity = 0;
+    int    current_repeat = 0;
+    size_t sample_idx = 0;
 
     while (!stop_requested)
     {
@@ -700,75 +834,44 @@ int main(
         {
             break;
         }
-        if (!fgets(line, sizeof(line) - 1, fin))
+        if (sample_idx >= sample_count)
         {
             current_repeat++;
             if (cfg.loop_mode || current_repeat < cfg.repeats)
             {
-                rewind(fin);
+                sample_idx = 0;
                 continue;
             }
             break;
         }
-        if (line[0] == '#' || line[0] == '\n')
-        {
-            continue;
-        }
 
-        double v1, v2, v3 = 0.0;
-        int items = sscanf(line, "%lf %lf %lf", &v1, &v2, &v3);
-        if (items < 2)
-        {
-            continue;
-        }
-
-        if (sample_count >= sample_capacity)
-        {
-            sample_capacity = (sample_capacity == 0) ? 1024 : sample_capacity * 2;
-            samples = (SamplePoint *)realloc(samples, sample_capacity * sizeof(SamplePoint));
-        }
-        samples[sample_count].v1 = v1;
-        samples[sample_count].v2 = v2;
-        samples[sample_count].v3 = v3;
-        sample_count++;
+        double v1 = samples[sample_idx].v1;
+        double v2 = samples[sample_idx].v2;
+        double v3 = samples[sample_idx].v3;
+        sample_idx++;
 
         if (cfg.isio_mode)
         {
 #ifdef USE_IMAGESTREAMIO
             render_gaussian_spot_float(
-                stream_buffer, cfg.size, cfg.alpha, v1, v2, v3, cfg.noise_level
-            );
-
+                stream_buffer, cfg.size, cfg.alpha, v1, v2, v3, cfg.noise_level);
             if (cfg.pc_mode && pc_out)
             {
                 double xc, yc, flux;
                 compute_centroid_float(stream_buffer, cfg.size, &xc, &yc, &flux);
-                double pc_v1 = (xc / cfg.size * 3.0) - 1.5;
-                double pc_v2 = (1.0 - yc / cfg.size) * 3.0 - 1.5;
-                fprintf(pc_out, "%f %f %f\n", pc_v1, pc_v2, flux);
+                fprintf(pc_out, "%f %f %f\n",
+                        (xc / cfg.size * 3.0) - 1.5, (1.0 - yc / cfg.size) * 3.0 - 1.5, flux);
             }
-
             if (cfg.cnt2sync)
             {
-                while (!stop_requested)
+                while (!stop_requested && stream_image.md[0].cnt0 >= stream_image.md[0].cnt2)
                 {
-                    if (stream_image.md[0].cnt0 < stream_image.md[0].cnt2)
-                    {
-                        break;
-                    }
-                    usleep(10);
+                    nanosleep(&(struct timespec){0, 10000L}, NULL);
                 }
             }
-            else if (us_per_frame > 0)
+            else
             {
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                long long el = (now.tv_sec - last_time.tv_sec) * 1000000LL +
-                               (now.tv_nsec - last_time.tv_nsec) / 1000;
-                if (el < us_per_frame)
-                {
-                    usleep((useconds_t)(us_per_frame - el));
-                }
-                clock_gettime(CLOCK_MONOTONIC, &last_time);
+                pace_frame(us_per_frame, &last_time);
             }
 
             stream_image.md[0].write = 1;
@@ -788,44 +891,27 @@ int main(
         else
         {
             render_gaussian_spot_rgb(
-                frame_rgb, cfg.size, cfg.alpha, v1, v2, v3, cfg.noise_level
-            );
-
+                frame_rgb, cfg.size, cfg.alpha, v1, v2, v3, cfg.noise_level);
             if (cfg.pc_mode && pc_out)
             {
                 double xc, yc, flux;
                 compute_centroid_u8(frame_rgb, cfg.size, &xc, &yc, &flux);
-                double pc_v1 = (xc / cfg.size * 3.0) - 1.5;
-                double pc_v2 = (1.0 - yc / cfg.size) * 3.0 - 1.5;
-                fprintf(pc_out, "%f %f %f\n", pc_v1, pc_v2, flux);
+                fprintf(pc_out, "%f %f %f\n",
+                        (xc / cfg.size * 3.0) - 1.5, (1.0 - yc / cfg.size) * 3.0 - 1.5, flux);
             }
-
-            if (pipe)
+            if (ff_pipe)
             {
-                fwrite(frame_rgb, 1, (size_t)(cfg.size * cfg.size * 3), pipe);
+                fwrite(frame_rgb, 1, (size_t)cfg.size * (size_t)cfg.size * 3U, ff_pipe);
             }
-
-            if (us_per_frame > 0)
-            {
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                long long el = (now.tv_sec - last_time.tv_sec) * 1000000LL +
-                               (now.tv_nsec - last_time.tv_nsec) / 1000;
-                if (el < us_per_frame)
-                {
-                    usleep((useconds_t)(us_per_frame - el));
-                }
-                clock_gettime(CLOCK_MONOTONIC, &last_time);
-            }
+            pace_frame(us_per_frame, &last_time);
         }
         frame_count++;
     }
 
-    export_samples_txt(cfg.output_file, samples, sample_count);
-
-    if (samples)
-    {
-        free(samples);
-    }
+    size_t exported = (cfg.max_frames > 0 && (size_t)cfg.max_frames < sample_count) ?
+                      (size_t)cfg.max_frames : sample_count;
+    export_samples_txt(cfg.output_file, samples, exported);
+    free(samples);
     if (pc_out)
     {
         fclose(pc_out);
@@ -835,23 +921,21 @@ int main(
     if (cfg.isio_mode)
     {
 #ifdef USE_IMAGESTREAMIO
-        if (stream_buffer)
-        {
-            free(stream_buffer);
-        }
+        free(stream_buffer);
+        ImageStreamIO_closeIm(&stream_image);
 #endif
     }
     else
     {
-        if (frame_rgb)
+        free(frame_rgb);
+        if (ff_pipe)
         {
-            free(frame_rgb);
-        }
-        if (pipe)
-        {
-            pclose(pipe);
+            fclose(ff_pipe);
+            if (ff_pid > 0)
+            {
+                waitpid(ff_pid, NULL, 0);
+            }
         }
     }
-    fclose(fin);
     return 0;
 }

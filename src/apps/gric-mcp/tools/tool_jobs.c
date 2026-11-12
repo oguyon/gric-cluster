@@ -31,8 +31,12 @@ static int is_safe_identifier(
     }
     for (size_t ii = 0; str[ii] != '\0'; ii++)
     {
+        if (ii >= 64)
+        {
+            return 0;
+        }
         unsigned char c = (unsigned char)str[ii];
-        if (!isalnum(c) && c != '_' && c != '-' && c != '.' && c != '/')
+        if (!isalnum(c) && c != '_' && c != '-')
         {
             return 0;
         }
@@ -449,7 +453,11 @@ int mcp_tool_job_result(
 
         if (parse_log_file(log_path, &state) == 0)
         {
-            parse_membership_file(mem_path, &state);
+            if (parse_membership_file(mem_path, &state) != 0)
+            {
+                snprintf(mem_path, sizeof(mem_path), "%s/frame_membership.bin", info.outdir);
+                parse_membership_file(mem_path, &state);
+            }
             compute_derived_stats(&state);
 
             double avg_dists = (state.num_frames > 0) ?

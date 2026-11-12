@@ -6,6 +6,7 @@
 #include "mcp_jobs.h"
 #include "shared/cjson/cJSON.h"
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -109,10 +110,61 @@ static void write_job_meta(
     cJSON_Delete(root);
 } // write_job_meta
 
+static int is_valid_job_id(
+    const char *job_id)
+{
+    if (job_id == NULL || job_id[0] == '\0')
+    {
+        return 0;
+    }
+    for (size_t ii = 0; job_id[ii] != '\0'; ii++)
+    {
+        if (ii >= 63)
+        {
+            return 0;
+        }
+        unsigned char c = (unsigned char)job_id[ii];
+        if (!isalnum(c) && c != '_' && c != '-')
+        {
+            return 0;
+        }
+    }
+    return 1;
+} // is_valid_job_id
+
+static int is_safe_cleanup_outdir(
+    const char *outdir)
+{
+    if (outdir == NULL || strncmp(outdir, "/tmp/", 5) != 0)
+    {
+        return 0;
+    }
+    size_t len = strlen(outdir);
+    if (len < 10 || strstr(outdir, "..") != NULL ||
+        strcmp(outdir, MCP_JOBS_BASE_DIR) == 0 ||
+        strncmp(outdir, MCP_JOBS_BASE_DIR "/", strlen(MCP_JOBS_BASE_DIR) + 1) == 0)
+    {
+        return 0;
+    }
+    for (size_t ii = 0; ii < len; ii++)
+    {
+        if ((unsigned char)outdir[ii] < 0x20 || outdir[ii] == 0x7f)
+        {
+            return 0;
+        }
+    }
+    return 1;
+} // is_safe_cleanup_outdir
+
 static int read_job_meta(
     const char          *job_id,
     struct mcp_job_info *info)
 {
+    if (!is_valid_job_id(job_id))
+    {
+        return -1;
+    }
+
     char meta_path[1060];
     snprintf(meta_path, sizeof(meta_path), "%s/%s/job.meta", MCP_JOBS_BASE_DIR, job_id);
 
@@ -217,6 +269,11 @@ static void parse_log_progress_tail(
 
     fseek(fp, 0, SEEK_END);
     long file_size = ftell(fp);
+    if (file_size <= 0)
+    {
+        fclose(fp);
+        return;
+    }
 
     long read_size = (file_size < LOG_READ_BUFFER_SIZE) ? file_size : LOG_READ_BUFFER_SIZE;
     fseek(fp, file_size - read_size, SEEK_SET);
@@ -289,6 +346,25 @@ static void parse_log_progress_tail(
     free(buf);
 } // parse_log_progress_tail
 
+static void reap_background_jobs(void)
+{
+    DIR *d = opendir(MCP_JOBS_BASE_DIR);
+    if (d == NULL)
+    {
+        return;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL)
+    {
+        if (is_valid_job_id(ent->d_name))
+        {
+            struct mcp_job_info tmp;
+            mcp_job_get_info(ent->d_name, &tmp);
+        }
+    }
+    closedir(d);
+} // reap_background_jobs
+
 int mcp_job_spawn(
     const char        *program,
     const char *const  argv[],
@@ -300,6 +376,7 @@ int mcp_job_spawn(
     {
         return -1;
     }
+    reap_background_jobs();
 
     g_job_counter++;
     snprintf(
@@ -407,12 +484,14 @@ int mcp_job_get_info(
             }
             write_job_meta(info);
         }
-        else if (ret == 0)
+        else if (ret == 0 || (ret < 0 && errno == ECHILD))
         {
-            /* Still running */
-            if (kill(info->pid, 0) == -1 && errno == ESRCH)
+            /* Check via POSIX kill(pid, 0) whether process still exists */
+            if (info->pid <= 0 || (kill(info->pid, 0) == -1 && errno == ESRCH))
             {
-                info->status = MCP_JOB_STATUS_FAILED;
+                parse_log_progress_tail(info);
+                info->status = (info->progress.progress_pct >= 100.0) ?
+                    MCP_JOB_STATUS_COMPLETED : MCP_JOB_STATUS_FAILED;
                 info->end_time_sec = (double)time(NULL);
                 write_job_meta(info);
             }
@@ -431,13 +510,18 @@ int mcp_job_cancel(
     const char *job_id,
     int         clean_output)
 {
+    if (!is_valid_job_id(job_id))
+    {
+        return -1;
+    }
+
     struct mcp_job_info info;
     if (mcp_job_get_info(job_id, &info) != 0)
     {
         return -1;
     }
 
-    if (info.status == MCP_JOB_STATUS_RUNNING)
+    if (info.status == MCP_JOB_STATUS_RUNNING && info.pid > 1)
     {
         kill(info.pid, SIGTERM);
 
@@ -446,7 +530,8 @@ int mcp_job_cancel(
         for (int ii = 0; ii < 5; ii++)
         {
             usleep(100000); /* 100 ms */
-            if (waitpid(info.pid, &status, WNOHANG) == info.pid)
+            pid_t w = waitpid(info.pid, &status, WNOHANG);
+            if (w == info.pid || (w < 0 && errno == ECHILD))
             {
                 stopped = 1;
                 break;
@@ -465,22 +550,18 @@ int mcp_job_cancel(
         write_job_meta(&info);
     }
 
-    if (clean_output && info.outdir[0] != '\0' && access(info.outdir, F_OK) == 0)
+    if (clean_output && is_safe_cleanup_outdir(info.outdir) && access(info.outdir, F_OK) == 0)
     {
-        /* Safe check on prefix */
-        if (strncmp(info.outdir, "/tmp/", 5) == 0)
+        pid_t rm_pid = fork();
+        if (rm_pid == 0)
         {
-            pid_t rm_pid = fork();
-            if (rm_pid == 0)
-            {
-                execlp("rm", "rm", "-rf", info.outdir, (char *)NULL);
-                _exit(1);
-            }
-            if (rm_pid > 0)
-            {
-                int rm_status = 0;
-                waitpid(rm_pid, &rm_status, 0);
-            }
+            execlp("rm", "rm", "-rf", "--", info.outdir, (char *)NULL);
+            _exit(1);
+        }
+        if (rm_pid > 0)
+        {
+            int rm_status = 0;
+            waitpid(rm_pid, &rm_status, 0);
         }
     }
 

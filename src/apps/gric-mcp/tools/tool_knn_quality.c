@@ -6,8 +6,12 @@
 #include "mcp_tools.h"
 #include "mcp_registry.h"
 #include "format/gric_bin_io.h"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <ctype.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +36,69 @@ typedef struct
     KnnNeighbor *neighbors;
 } KnnQueryResult;
 
+static int decode_bin_vectors_payload(
+    FILE                    *fp,
+    const gric_bin_header_t *hdr,
+    float                   *data,
+    size_t                   total)
+{
+    if (hdr->data_type == GRIC_BIN_DTYPE_FLOAT32)
+    {
+        return (fread(data, sizeof(float), total, fp) == total) ? 0 : -1;
+    }
+
+    size_t esz = gric_bin_data_type_size((gric_bin_data_type_t)hdr->data_type);
+    if (esz == 0 && hdr->data_type == 8)
+    {
+        esz = 1; /* INT8 */
+    }
+    if (esz == 0)
+    {
+        return -1;
+    }
+
+    uint8_t *raw = (uint8_t *)malloc(total * esz);
+    if (raw == NULL || fread(raw, esz, total, fp) != total)
+    {
+        free(raw);
+        return -1;
+    }
+
+    for (size_t ii = 0; ii < total; ii++)
+    {
+        const void *elem = raw + ii * esz;
+        switch (hdr->data_type)
+        {
+            case GRIC_BIN_DTYPE_FLOAT64:
+                data[ii] = (float)(*(const double *)elem);
+                break;
+            case GRIC_BIN_DTYPE_UINT32:
+                data[ii] = (float)(*(const uint32_t *)elem);
+                break;
+            case GRIC_BIN_DTYPE_INT32:
+                data[ii] = (float)(*(const int32_t *)elem);
+                break;
+            case GRIC_BIN_DTYPE_UINT16:
+                data[ii] = (float)(*(const uint16_t *)elem);
+                break;
+            case GRIC_BIN_DTYPE_INT16:
+                data[ii] = (float)(*(const int16_t *)elem);
+                break;
+            case GRIC_BIN_DTYPE_UINT8:
+                data[ii] = (float)(*(const uint8_t *)elem);
+                break;
+            case 8:
+                data[ii] = (float)(*(const int8_t *)elem);
+                break;
+            default:
+                free(raw);
+                return -1;
+        }
+    }
+    free(raw);
+    return 0;
+} // decode_bin_vectors_payload
+
 /**
  * load_dataset_vectors() - Load dataset coordinates from ASCII or binary file.
  */
@@ -51,19 +118,19 @@ static float *load_dataset_vectors(
     {
         rewind(fp);
         gric_bin_header_t hdr;
-        if (gric_bin_read_header(fp, &hdr, NULL) != 0)
+        if (gric_bin_read_header(fp, &hdr, NULL) != 0 || hdr.dims[0] == 0)
         {
             fclose(fp);
             return NULL;
         }
 
         long nframes = (long)hdr.dims[0];
-        int dim = (hdr.ndim > 1) ? (int)hdr.dims[1] : 1;
-        if (hdr.ndim > 2)
+        size_t dim_sz = 1;
+        for (uint16_t ax = 1; ax < hdr.ndim && ax < 4; ax++)
         {
-            dim *= (int)hdr.dims[2];
+            dim_sz *= (size_t)hdr.dims[ax];
         }
-        size_t total = (size_t)hdr.num_elements;
+        size_t total = (size_t)nframes * dim_sz;
 
         float *data = (float *)malloc(total * sizeof(float));
         if (data == NULL)
@@ -72,35 +139,16 @@ static float *load_dataset_vectors(
             return NULL;
         }
 
-        if (hdr.data_type == GRIC_BIN_DTYPE_FLOAT32)
+        if (decode_bin_vectors_payload(fp, &hdr, data, total) != 0)
         {
-            if (fread(data, sizeof(float), total, fp) != total)
-            {
-                free(data);
-                fclose(fp);
-                return NULL;
-            }
-        }
-        else if (hdr.data_type == GRIC_BIN_DTYPE_FLOAT64)
-        {
-            double *d_data = (double *)malloc(total * sizeof(double));
-            if (d_data == NULL || fread(d_data, sizeof(double), total, fp) != total)
-            {
-                free(d_data);
-                free(data);
-                fclose(fp);
-                return NULL;
-            }
-            for (size_t ii = 0; ii < total; ii++)
-            {
-                data[ii] = (float)d_data[ii];
-            }
-            free(d_data);
+            free(data);
+            fclose(fp);
+            return NULL;
         }
 
         fclose(fp);
         *out_num_frames = nframes;
-        *out_dim = dim;
+        *out_dim = (int)dim_sz;
         return data;
     } // if binary
 
@@ -335,6 +383,10 @@ int mcp_tool_knn_quality(
         }
 
         KnnNeighbor *nbrs = (KnnNeighbor *)malloc((size_t)target_k * sizeof(KnnNeighbor));
+        if (nbrs == NULL)
+        {
+            break;
+        }
         int n_count = 0;
 
         while (*p != '\0' && n_count < target_k)
@@ -386,9 +438,22 @@ int mcp_tool_knn_quality(
         eff_dtmin = 0;
     }
 
-    /* Step 3: Sample query evaluations */
+    /* Step 3: Sample query evaluations (OpenMP parallel brute-force ground truth) */
     long step = (long)count_res / sample_queries;
-    if (step < 1) step = 1;
+    if (step < 1)
+    {
+        step = 1;
+    }
+
+    size_t q_indices[500];
+    int n_sampled = 0;
+    for (size_t s = 0; s < count_res && n_sampled < sample_queries; s += (size_t)step)
+    {
+        if (res_list[s].query_id >= 0 && res_list[s].query_id < num_frames)
+        {
+            q_indices[n_sampled++] = s;
+        }
+    }
 
     double sum_recall_at_1 = 0.0;
     double sum_recall_at_k = 0.0;
@@ -397,28 +462,17 @@ int mcp_tool_knn_quality(
     double max_dist_ratio = 1.0;
     long evaluated_queries = 0;
 
-    KnnNeighbor *exact_nn = (KnnNeighbor *)malloc((size_t)target_k * sizeof(KnnNeighbor));
-    if (exact_nn == NULL)
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) \
+    reduction(+:sum_recall_at_1, sum_recall_at_k, sum_mrr, sum_dist_ratio, evaluated_queries) \
+    reduction(max:max_dist_ratio)
+#endif
+    for (int qi = 0; qi < n_sampled; qi++)
     {
-        for (size_t ii = 0; ii < count_res; ii++)
-        {
-            free(res_list[ii].neighbors);
-        }
-        free(res_list);
-        free(vectors);
-        cJSON_AddStringToObject(res, "error", "Allocation failed");
-        return -1;
-    }
-
-    for (size_t s = 0; s < count_res && evaluated_queries < sample_queries; s += (size_t)step)
-    {
+        size_t s = q_indices[qi];
         long q_id = res_list[s].query_id;
-        if (q_id < 0 || q_id >= num_frames)
-        {
-            continue;
-        }
-
-        const float *qv = vectors + q_id * dim;
+        const float *qv = vectors + (size_t)q_id * (size_t)dim;
+        KnnNeighbor exact_nn[100];
 
         for (int k = 0; k < target_k; k++)
         {
@@ -426,57 +480,49 @@ int mcp_tool_knn_quality(
             exact_nn[k].dist = 1e30;
         }
 
-        /* Brute-force ground truth search */
         for (long f = 0; f < num_frames; f++)
         {
-            if (f == q_id)
+            if (f == q_id || labs(f - q_id) < eff_dtmin)
             {
                 continue;
             }
-            if (labs(f - q_id) < eff_dtmin)
-            {
-                continue;
-            }
-
-            const float *fv = vectors + f * dim;
-            double sum_sq = 0.0;
+            const float *fv = vectors + (size_t)f * (size_t)dim;
+            float sum_sq_f = 0.0f;
             for (int d = 0; d < dim; d++)
             {
-                double diff = (double)qv[d] - (double)fv[d];
-                sum_sq += diff * diff;
+                float diff = qv[d] - fv[d];
+                sum_sq_f += diff * diff;
             }
-            double d = sqrt(sum_sq);
-            insert_sorted_nn(exact_nn, target_k, f, d);
-        } // for f
+            insert_sorted_nn(exact_nn, target_k, f, sqrt((double)sum_sq_f));
+        }
 
         if (exact_nn[0].index == -1)
         {
             continue;
         }
 
-        /* Compare reported vs exact */
         int rep_count = res_list[s].num_neighbors;
         const KnnNeighbor *rep_nbrs = res_list[s].neighbors;
 
-        /* Recall@1 */
-        int found_1 = 0;
         for (int i = 0; i < rep_count; i++)
         {
             if (rep_nbrs[i].index == exact_nn[0].index)
             {
-                found_1 = 1;
+                sum_recall_at_1 += 1.0;
+                sum_mrr += 1.0 / (double)(i + 1);
                 break;
             }
         }
-        if (found_1) sum_recall_at_1 += 1.0;
 
-        /* Recall@k */
         int matches_k = 0;
         int active_k = (target_k < rep_count) ? target_k : rep_count;
         for (int i = 0; i < active_k; i++)
         {
             long t_idx = exact_nn[i].index;
-            if (t_idx == -1) break;
+            if (t_idx == -1)
+            {
+                break;
+            }
             for (int j = 0; j < rep_count; j++)
             {
                 if (rep_nbrs[j].index == t_idx)
@@ -486,26 +532,15 @@ int mcp_tool_knn_quality(
                 }
             }
         }
-        double rec_k = (active_k > 0) ? ((double)matches_k / (double)active_k) : 1.0;
-        sum_recall_at_k += rec_k;
+        sum_recall_at_k += (active_k > 0) ? ((double)matches_k / (double)active_k) : 1.0;
 
-        /* MRR */
-        double mrr_sample = 0.0;
-        for (int i = 0; i < rep_count; i++)
-        {
-            if (rep_nbrs[i].index == exact_nn[0].index)
-            {
-                mrr_sample = 1.0 / (double)(i + 1);
-                break;
-            }
-        }
-        sum_mrr += mrr_sample;
-
-        /* Distance ratio */
         if (rep_count > 0 && exact_nn[0].dist > 1e-12)
         {
             double ratio = rep_nbrs[0].dist / exact_nn[0].dist;
-            if (ratio < 1.0) ratio = 1.0;
+            if (ratio < 1.0)
+            {
+                ratio = 1.0;
+            }
             sum_dist_ratio += ratio;
             if (ratio > max_dist_ratio)
             {
@@ -518,9 +553,7 @@ int mcp_tool_knn_quality(
         }
 
         evaluated_queries++;
-    } // for s
-
-    free(exact_nn);
+    } // for qi
 
     double mean_recall_1 = (evaluated_queries > 0) ?
                            (sum_recall_at_1 / (double)evaluated_queries) : 1.0;

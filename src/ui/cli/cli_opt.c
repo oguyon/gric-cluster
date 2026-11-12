@@ -196,6 +196,11 @@ static int apply_parsed_value(
     {
         return 0;
     }
+    if (val == NULL && opt->type != GRIC_OPT_FLAG && opt->type != GRIC_OPT_BOOL)
+    {
+        fprintf(stderr, "Error: Missing value for option '%s'\n", key);
+        return -1;
+    }
 
     switch (opt->type)
     {
@@ -217,7 +222,6 @@ static int apply_parsed_value(
             }
             *(int *)opt->target = (is_negation ? 0 : 1);
             return 0;
-
         case GRIC_OPT_BOOL:
             if (val == NULL)
             {
@@ -238,7 +242,6 @@ static int apply_parsed_value(
             }
             fprintf(stderr, "Error: Invalid boolean value '%s' for option '%s'\n", val, key);
             return -1;
-
         case GRIC_OPT_INT:
         {
             char *endptr = NULL;
@@ -252,7 +255,6 @@ static int apply_parsed_value(
             *(int *)opt->target = (int)num;
             return 0;
         }
-
         case GRIC_OPT_INT64:
         {
             char *endptr = NULL;
@@ -266,7 +268,6 @@ static int apply_parsed_value(
             *(int64_t *)opt->target = num;
             return 0;
         }
-
         case GRIC_OPT_UINT32:
         {
             char *endptr = NULL;
@@ -280,7 +281,6 @@ static int apply_parsed_value(
             *(uint32_t *)opt->target = (uint32_t)num;
             return 0;
         }
-
         case GRIC_OPT_UINT64:
         {
             char *endptr = NULL;
@@ -475,6 +475,55 @@ int gric_opt_parse_arg(
     return 0;
 } // gric_opt_parse_arg
 
+static char **s_conf_str_pool = NULL;
+static size_t s_conf_str_len = 0;
+static size_t s_conf_str_cap = 0;
+static int    s_conf_atexit_registered = 0;
+
+static void free_conf_str_pool(void)
+{
+    for (size_t i = 0; i < s_conf_str_len; i++)
+    {
+        free(s_conf_str_pool[i]);
+    }
+    free(s_conf_str_pool);
+    s_conf_str_pool = NULL;
+    s_conf_str_len = 0;
+    s_conf_str_cap = 0;
+} // free_conf_str_pool
+
+static const char *conf_pool_dup(
+    const char *src)
+{
+    size_t n = strlen(src) + 1;
+    char *copy = (char *)malloc(n);
+    if (copy == NULL)
+    {
+        return NULL;
+    }
+    memcpy(copy, src, n);
+
+    if (s_conf_str_len >= s_conf_str_cap)
+    {
+        size_t new_cap = (s_conf_str_cap == 0) ? 16 : s_conf_str_cap * 2;
+        char **grown = (char **)realloc(s_conf_str_pool, new_cap * sizeof(char *));
+        if (grown == NULL)
+        {
+            free(copy);
+            return NULL;
+        }
+        s_conf_str_pool = grown;
+        s_conf_str_cap = new_cap;
+        if (!s_conf_atexit_registered)
+        {
+            atexit(free_conf_str_pool);
+            s_conf_atexit_registered = 1;
+        }
+    }
+    s_conf_str_pool[s_conf_str_len++] = copy;
+    return copy;
+} // conf_pool_dup
+
 int gric_opt_parse_config_file(
     const char            *filename,
     const struct gric_opt *opts,
@@ -549,10 +598,30 @@ int gric_opt_parse_config_file(
         }
         else
         {
-            /* Space-separated key value or standalone flag */
-            if (sscanf(p, "%127s %511s", key, val) < 1)
+            const char *ks = p;
+            while (*p != '\0' && *p != ' ' && *p != '\t')
+            {
+                p++;
+            }
+            size_t klen = (size_t)(p - ks);
+            if (klen == 0)
             {
                 continue;
+            }
+            if (klen >= sizeof(key))
+            {
+                klen = sizeof(key) - 1;
+            }
+            memcpy(key, ks, klen);
+            key[klen] = '\0';
+            while (*p == ' ' || *p == '\t')
+            {
+                p++;
+            }
+            if (*p != '\0')
+            {
+                strncpy(val, p, sizeof(val) - 1);
+                val[sizeof(val) - 1] = '\0';
             }
         }
 
@@ -563,6 +632,25 @@ int gric_opt_parse_config_file(
             if (gric_opt_match_key(key, &opts[ii], &is_negation))
             {
                 const char *vptr = (val[0] != '\0') ? val : NULL;
+                if (vptr == NULL && opts[ii].type != GRIC_OPT_FLAG &&
+                    opts[ii].type != GRIC_OPT_BOOL && opts[ii].type != GRIC_OPT_CUSTOM)
+                {
+                    fprintf(stderr, "Error: Malformed config %s:%d: '%s' requires a value\n",
+                            filename, line_num, key);
+                    fclose(fp);
+                    return -1;
+                }
+                if (vptr != NULL &&
+                    ((opts[ii].type == GRIC_OPT_STRING && opts[ii].target_size == 0) ||
+                     opts[ii].type == GRIC_OPT_CUSTOM))
+                {
+                    vptr = conf_pool_dup(vptr);
+                    if (vptr == NULL)
+                    {
+                        fclose(fp);
+                        return -1;
+                    }
+                }
                 if (apply_parsed_value(&opts[ii], key, vptr, is_negation, custom_ctx) != 0)
                 {
                     fprintf(stderr, "Error: Config file %s:%d failed to parse key '%s'\n",

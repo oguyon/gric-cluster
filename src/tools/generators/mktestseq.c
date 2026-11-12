@@ -115,15 +115,21 @@ static int write_sequence_output(
         }
 
         float *fbuf = (float *)malloc(hdr.num_elements * sizeof(float));
-        if (fbuf != NULL)
+        if (fbuf == NULL)
         {
-            for (long i = 0; i < total_points * dim; i++)
-            {
-                fbuf[i] = (float)final_buffer[i];
-            }
-            fwrite(fbuf, sizeof(float), hdr.num_elements, f);
-            free(fbuf);
+            fprintf(stderr, "Error: Out of memory writing binary sequence\n");
+            return 1;
         }
+        for (long i = 0; i < total_points * dim; i++)
+        {
+            fbuf[i] = (float)final_buffer[i];
+        }
+        if (fwrite(fbuf, sizeof(float), hdr.num_elements, f) != hdr.num_elements)
+        {
+            free(fbuf);
+            return 1;
+        }
+        free(fbuf);
     }
     else
     {
@@ -141,6 +147,84 @@ static int write_sequence_output(
     return 0;
 } // write_sequence_output
 
+static void parse_pattern_spec(
+    const char      *raw_pattern,
+    long             n_points,
+    GeneratorConfig *config)
+{
+    char pat_buf[128];
+    snprintf(pat_buf, sizeof(pat_buf), "%s", raw_pattern ? raw_pattern : "2Drandom");
+    char *pattern_str = pat_buf;
+
+    config->type = GEN_RANDOM;
+    config->dim = 2;
+    config->param = 0.0;
+
+    char *dim_end = strchr(pattern_str, 'D');
+    if (dim_end != NULL)
+    {
+        *dim_end = '\0';
+        config->dim = atoi(pattern_str);
+        pattern_str = dim_end + 1;
+    }
+    if (config->dim < 1)
+    {
+        config->dim = 2;
+    }
+
+    if (strncmp(pattern_str, "randexp", 7) == 0 || strncmp(pattern_str, "randExp", 7) == 0)
+    {
+        config->type = GEN_RAND_EXP;
+    }
+    else if (strncmp(pattern_str, "random", 6) == 0)
+    {
+        config->type = GEN_RANDOM;
+    }
+    else if (strncmp(pattern_str, "sphere", 6) == 0)
+    {
+        config->type = GEN_SPHERE;
+    }
+    else if (strncmp(pattern_str, "walk", 4) == 0)
+    {
+        config->type = GEN_WALK;
+        config->param = pattern_str[4] ? atof(pattern_str + 4) : 0.1;
+    }
+    else if (strncmp(pattern_str, "circle", 6) == 0)
+    {
+        config->type = GEN_CIRCLE;
+        config->param = pattern_str[6] ? atof(pattern_str + 6) : (double)n_points;
+    }
+    else if (strncmp(pattern_str, "spiral", 6) == 0)
+    {
+        config->type = GEN_SPIRAL;
+        config->param = pattern_str[6] ? atof(pattern_str + 6) : 2.0;
+    }
+    else if (strncmp(pattern_str, "star", 4) == 0)
+    {
+        config->type = GEN_STAR;
+        config->param = pattern_str[4] ? atof(pattern_str + 4) : 20.0;
+    }
+    else if (strncmp(pattern_str, "concentric_dense", 16) == 0)
+    {
+        config->type = GEN_CONCENTRIC_DENSE;
+        config->param = pattern_str[16] ? atof(pattern_str + 16) : 10.0;
+    }
+    else if (strncmp(pattern_str, "concentric", 10) == 0)
+    {
+        config->type = GEN_CONCENTRIC;
+        config->param = pattern_str[10] ? atof(pattern_str + 10) : 5.0;
+    }
+    else if (strncmp(pattern_str, "tree", 4) == 0)
+    {
+        config->type = GEN_TREE;
+        config->param = pattern_str[4] ? atof(pattern_str + 4) : 0.0;
+        if (config->dim < 5)
+        {
+            config->dim = 5;
+        }
+    }
+} // parse_pattern_spec
+
 int main(
     int   argc,
     char *argv[])
@@ -157,7 +241,7 @@ int main(
         }
     }
 
-    if (argc < 4)
+    if (argc < 3)
     {
         fprintf(stderr, "Error: Missing required arguments.\n");
         print_usage(argv[0]);
@@ -167,7 +251,7 @@ int main(
 
     long n_points = atol(argv[1]);
     char *filename = argv[2];
-    char *pattern_str = "2Drandom";
+    const char *pattern_str = "2Drandom";
 
     long   repeats = 1;
     double noise_radius = 0.0;
@@ -180,10 +264,20 @@ int main(
     {
         if (strcmp(argv[i], "-repeat") == 0)
         {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "Error: -repeat requires an integer count\n");
+                return 1;
+            }
             repeats = atol(argv[++i]);
         }
         else if (strcmp(argv[i], "-noise") == 0)
         {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "Error: -noise requires a float radius\n");
+                return 1;
+            }
             noise_radius = atof(argv[++i]);
         }
         else if (strcmp(argv[i], "-shuffle") == 0)
@@ -211,144 +305,14 @@ int main(
         }
     }
 
+    if (n_points <= 0 || repeats <= 0)
+    {
+        fprintf(stderr, "Error: N and repeat count must be positive integers.\n");
+        return 1;
+    }
+
     GeneratorConfig config;
-    config.type = GEN_RANDOM;
-    config.dim = 2;
-    config.param = 0.0;
-
-    // Parse dimension [N]D
-    char *dim_end = strchr(pattern_str, 'D');
-    if (dim_end)
-    {
-        *dim_end = '\0';
-        config.dim = atoi(pattern_str);
-        pattern_str = dim_end + 1; // Advance past 'D'
-    }
-    else if (strncmp(pattern_str, "2D", 2) == 0)
-    {
-        config.dim = 2;
-        pattern_str += 2;
-    }
-    else if (strncmp(pattern_str, "3D", 2) == 0)
-    {
-        config.dim = 3;
-        pattern_str += 2;
-    }
-
-    if (config.dim < 1)
-    {
-        config.dim = 2;
-    }
-
-    // Parse pattern name
-    if (strncmp(pattern_str, "randexp", 7) == 0 || strncmp(pattern_str, "randExp", 7) == 0)
-    {
-        config.type = GEN_RAND_EXP;
-    }
-    else if (strncmp(pattern_str, "random", 6) == 0)
-    {
-        config.type = GEN_RANDOM;
-    }
-    else if (strncmp(pattern_str, "sphere", 6) == 0)
-    {
-        config.type = GEN_SPHERE;
-    }
-    else if (strncmp(pattern_str, "walk", 4) == 0)
-    {
-        config.type = GEN_WALK;
-        char *p = pattern_str + 4;
-        if (*p)
-        {
-            config.param = atof(p);
-        }
-        else
-        {
-            config.param = 0.1;
-        }
-    }
-    else if (strncmp(pattern_str, "circle", 6) == 0)
-    {
-        config.type = GEN_CIRCLE;
-        char *p = pattern_str + 6;
-        if (*p)
-        {
-            config.param = atof(p);
-        }
-        else
-        {
-            config.param = (double)n_points;
-        }
-    }
-    else if (strncmp(pattern_str, "spiral", 6) == 0)
-    {
-        config.type = GEN_SPIRAL;
-        char *p = pattern_str + 6;
-        if (*p)
-        {
-            config.param = atof(p);
-        }
-        else
-        {
-            config.param = 2.0;
-        }
-    }
-    else if (strncmp(pattern_str, "star", 4) == 0)
-    {
-        config.type = GEN_STAR;
-        char *p = pattern_str + 4;
-        if (*p)
-        {
-            config.param = atof(p);
-        }
-        else
-        {
-            config.param = 20.0;
-        }
-    }
-    else if (strncmp(pattern_str, "concentric_dense", 16) == 0)
-    {
-        config.type = GEN_CONCENTRIC_DENSE;
-        char *p = pattern_str + 16;
-        if (*p)
-        {
-            config.param = atof(p);
-        }
-        else
-        {
-            config.param = 10.0;
-        }
-    }
-    else if (strncmp(pattern_str, "concentric", 10) == 0)
-    {
-        config.type = GEN_CONCENTRIC;
-        char *p = pattern_str + 10;
-        if (*p)
-        {
-            config.param = atof(p);
-        }
-        else
-        {
-            config.param = 5.0;
-        }
-    }
-    else if (strncmp(pattern_str, "tree", 4) == 0)
-    {
-        config.type = GEN_TREE;
-        char *p = pattern_str + 4;
-        if (*p)
-        {
-            config.param = atof(p);
-        }
-        else
-        {
-            config.param = 0.0;
-        }
-        // The tree pattern requires at least 5 dimensions
-        if (config.dim < 5)
-        {
-            config.dim = 5;
-        }
-    }
+    parse_pattern_spec(pattern_str, n_points, &config);
 
     int is_bin_out = 0;
     const char *ext = strrchr(filename, '.');
@@ -379,8 +343,16 @@ int main(
 
     long total_points = n_points * repeats;
 
-    double *base_buffer = (double *)malloc((size_t)(n_points * config.dim) * sizeof(double));
+    double *base_buffer = (double *)malloc((size_t)n_points * (size_t)config.dim * sizeof(double));
     double *current_walk = (double *)calloc((size_t)config.dim, sizeof(double));
+    if (base_buffer == NULL || current_walk == NULL)
+    {
+        fprintf(stderr, "Error: Out of memory allocating sequence buffer\n");
+        free(base_buffer);
+        free(current_walk);
+        fclose(f);
+        return 1;
+    }
 
     for (long i = 0; i < n_points; i++)
     {
@@ -423,7 +395,15 @@ int main(
     }
     free(current_walk);
 
-    double *final_buffer = (double *)malloc((size_t)(total_points * config.dim) * sizeof(double));
+    double *final_buffer =
+        (double *)malloc((size_t)total_points * (size_t)config.dim * sizeof(double));
+    if (final_buffer == NULL)
+    {
+        fprintf(stderr, "Error: Out of memory allocating output sequence buffer\n");
+        free(base_buffer);
+        fclose(f);
+        return 1;
+    }
 
     for (long r = 0; r < repeats; r++)
     {

@@ -32,6 +32,11 @@ static int is_project_root(
         return 0;
     }
     char check[2048];
+    snprintf(check, sizeof(check), "%s/src/apps/gric-mcp/gric-mcp.c", dir);
+    if (access(check, R_OK) == 0)
+    {
+        return 1;
+    }
     snprintf(check, sizeof(check), "%s/src/gric-mcp/gric-mcp.c", dir);
     return (access(check, R_OK) == 0) ? 1 : 0;
 } // is_project_root

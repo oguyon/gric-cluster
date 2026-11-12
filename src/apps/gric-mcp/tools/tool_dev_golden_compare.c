@@ -6,6 +6,7 @@
 #include "mcp_tools.h"
 #include "mcp_registry.h"
 #include "mcp_exec.h"
+#include "mcp_validate.h"
 #include "gric-cluster-analysis/analysis_state.h"
 #include <ctype.h>
 #include <math.h>
@@ -140,6 +141,26 @@ static int ensure_preset_dataset(
     return -1;
 } // ensure_preset_dataset
 
+static char *read_next_data_line(
+    FILE *fp,
+    char *buf,
+    size_t sz)
+{
+    while (fgets(buf, (int)sz, fp) != NULL)
+    {
+        char *p = buf;
+        while (*p && isspace((unsigned char)*p))
+        {
+            p++;
+        }
+        if (*p != '\0' && *p != '#')
+        {
+            return p;
+        }
+    }
+    return NULL;
+} // read_next_data_line
+
 /**
  * compute_centroid_max_drift() - Calculate maximum coordinate distance drift across anchors.
  * @baseline_dir: Path to baseline results directory containing anchors.txt.
@@ -174,18 +195,26 @@ static double compute_centroid_max_drift(
     char line_b[4096];
     char line_c[4096];
     double max_drift = 0.0;
+    char *end_b = NULL;
+    char *end_c = NULL;
 
-    while (fgets(line_b, sizeof(line_b), f_base) != NULL &&
-           fgets(line_c, sizeof(line_c), f_curr) != NULL)
+    while ((end_b = read_next_data_line(f_base, line_b, sizeof(line_b))) != NULL &&
+           (end_c = read_next_data_line(f_curr, line_c, sizeof(line_c))) != NULL)
     {
-        char *end_b = line_b;
-        char *end_c = line_c;
         double sum_sq = 0.0;
 
-        while (1)
+        while (*end_b != '\0' && *end_c != '\0')
         {
-            double val_b = strtod(end_b, &end_b);
-            double val_c = strtod(end_c, &end_c);
+            char *next_b = NULL;
+            char *next_c = NULL;
+            double val_b = strtod(end_b, &next_b);
+            double val_c = strtod(end_c, &next_c);
+            if (next_b == end_b || next_c == end_c)
+            {
+                break;
+            }
+            end_b = next_b;
+            end_c = next_c;
             double diff = val_b - val_c;
             sum_sq += diff * diff;
 
@@ -196,10 +225,6 @@ static double compute_centroid_max_drift(
             while (isspace((unsigned char)*end_c))
             {
                 end_c++;
-            }
-            if (*end_b == '\0' || *end_c == '\0')
-            {
-                break;
             }
         } // while coordinates
 
@@ -252,6 +277,62 @@ static double compute_assignment_agreement(
     return (100.0 * (double)matches) / (double)total;
 } // compute_assignment_agreement
 
+struct golden_opts
+{
+    const char *preset_name;
+    const char *custom_dataset;
+    const char *custom_baseline_dir;
+    double      custom_rlim;
+    double      max_dist_drift_pct;
+    double      min_agreement_pct;
+};
+
+static void parse_golden_args(
+    const cJSON        *args,
+    struct golden_opts *opts)
+{
+    opts->preset_name = "spiral";
+    opts->custom_dataset = NULL;
+    opts->custom_baseline_dir = NULL;
+    opts->custom_rlim = -1.0;
+    opts->max_dist_drift_pct = 5.0;
+    opts->min_agreement_pct = 99.0;
+    if (args == NULL)
+    {
+        return;
+    }
+    cJSON *p = cJSON_GetObjectItemCaseSensitive(args, "preset");
+    if (p != NULL && cJSON_IsString(p) && p->valuestring[0] != '\0')
+    {
+        opts->preset_name = p->valuestring;
+    }
+    cJSON *d = cJSON_GetObjectItemCaseSensitive(args, "dataset");
+    if (d != NULL && cJSON_IsString(d) && d->valuestring[0] != '\0')
+    {
+        opts->custom_dataset = d->valuestring;
+    }
+    cJSON *b = cJSON_GetObjectItemCaseSensitive(args, "baseline_dir");
+    if (b != NULL && cJSON_IsString(b) && b->valuestring[0] != '\0')
+    {
+        opts->custom_baseline_dir = b->valuestring;
+    }
+    cJSON *r = cJSON_GetObjectItemCaseSensitive(args, "rlim");
+    if (r != NULL && cJSON_IsNumber(r) && r->valuedouble > 0.0)
+    {
+        opts->custom_rlim = r->valuedouble;
+    }
+    cJSON *m = cJSON_GetObjectItemCaseSensitive(args, "max_dist_drift_pct");
+    if (m != NULL && cJSON_IsNumber(m))
+    {
+        opts->max_dist_drift_pct = m->valuedouble;
+    }
+    cJSON *a = cJSON_GetObjectItemCaseSensitive(args, "min_agreement_pct");
+    if (a != NULL && cJSON_IsNumber(a))
+    {
+        opts->min_agreement_pct = a->valuedouble;
+    }
+} // parse_golden_args
+
 int mcp_tool_dev_golden_compare(
     const cJSON *args,
     cJSON       *res)
@@ -264,50 +345,19 @@ int mcp_tool_dev_golden_compare(
         return -1;
     }
 
-    const char *preset_name = "spiral";
-    const char *custom_dataset = NULL;
-    const char *custom_baseline_dir = NULL;
-    double custom_rlim = -1.0;
-    double max_dist_drift_pct = 5.0;
-    double min_agreement_pct = 99.0;
+    struct golden_opts gopts;
+    parse_golden_args(args, &gopts);
+    const char *preset_name = gopts.preset_name;
+    const char *custom_dataset = gopts.custom_dataset;
+    const char *custom_baseline_dir = gopts.custom_baseline_dir;
+    double custom_rlim = gopts.custom_rlim;
+    double max_dist_drift_pct = gopts.max_dist_drift_pct;
+    double min_agreement_pct = gopts.min_agreement_pct;
 
-    if (args != NULL)
+    if (!mcp_valid_identifier(preset_name, 64) || strstr(preset_name, "..") != NULL)
     {
-        cJSON *p_item = cJSON_GetObjectItemCaseSensitive(args, "preset");
-        if (p_item != NULL && cJSON_IsString(p_item) && p_item->valuestring[0] != '\0')
-        {
-            preset_name = p_item->valuestring;
-        }
-
-        cJSON *d_item = cJSON_GetObjectItemCaseSensitive(args, "dataset");
-        if (d_item != NULL && cJSON_IsString(d_item) && d_item->valuestring[0] != '\0')
-        {
-            custom_dataset = d_item->valuestring;
-        }
-
-        cJSON *b_item = cJSON_GetObjectItemCaseSensitive(args, "baseline_dir");
-        if (b_item != NULL && cJSON_IsString(b_item) && b_item->valuestring[0] != '\0')
-        {
-            custom_baseline_dir = b_item->valuestring;
-        }
-
-        cJSON *r_item = cJSON_GetObjectItemCaseSensitive(args, "rlim");
-        if (r_item != NULL && cJSON_IsNumber(r_item) && r_item->valuedouble > 0.0)
-        {
-            custom_rlim = r_item->valuedouble;
-        }
-
-        cJSON *m_item = cJSON_GetObjectItemCaseSensitive(args, "max_dist_drift_pct");
-        if (m_item != NULL && cJSON_IsNumber(m_item))
-        {
-            max_dist_drift_pct = m_item->valuedouble;
-        }
-
-        cJSON *a_item = cJSON_GetObjectItemCaseSensitive(args, "min_agreement_pct");
-        if (a_item != NULL && cJSON_IsNumber(a_item))
-        {
-            min_agreement_pct = a_item->valuedouble;
-        }
+        cJSON_AddStringToObject(res, "error", "Invalid preset identifier");
+        return -1;
     }
 
     const struct golden_preset *preset = NULL;
@@ -367,7 +417,11 @@ int mcp_tool_dev_golden_compare(
 
         if (parse_log_file(base_log, &base_state) == 0)
         {
-            parse_membership_file(base_mem, &base_state);
+            if (parse_membership_file(base_mem, &base_state) != 0)
+            {
+                snprintf(base_mem, sizeof(base_mem), "%s/frame_membership.bin", resolved_base);
+                parse_membership_file(base_mem, &base_state);
+            }
             has_baseline_state = 1;
         }
     }
@@ -438,7 +492,11 @@ int mcp_tool_dev_golden_compare(
         cJSON_AddStringToObject(res, "error", "Failed to parse current cluster_run.log");
         return -1;
     }
-    parse_membership_file(curr_mem, &curr_state);
+    if (parse_membership_file(curr_mem, &curr_state) != 0)
+    {
+        snprintf(curr_mem, sizeof(curr_mem), "%s/frame_membership.bin", tmp_outdir);
+        parse_membership_file(curr_mem, &curr_state);
+    }
 
     /* 4. Compare metrics */
     int base_clusters = has_baseline_state ? base_state.num_clusters :
