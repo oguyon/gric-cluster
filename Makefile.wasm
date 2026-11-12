@@ -4,98 +4,145 @@ EMSCRIPTEN_ENV ?= $(HOME)/emsdk/emsdk_env.sh
 
 CC = emcc
 
-GIT_HASH := $(shell git describe --always --dirty 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo "unknown")
+GIT_HASH := $(shell git describe --always --dirty 2>/dev/null \
+	|| git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 BUILD_DATE := $(shell date "+%b %d %Y %H:%M:%S")
 
-CFLAGS = -O3 -msimd128 -DGRIC_GIT_HASH="\"$(GIT_HASH)\"" -DGRIC_BUILD_DATE="\"$(BUILD_DATE)\""
+CFLAGS = -O3 -msimd128 \
+	-DGRIC_GIT_HASH="\"$(GIT_HASH)\"" \
+	-DGRIC_BUILD_DATE="\"$(BUILD_DATE)\""
 
 INCLUDES = \
+	-Iinclude \
 	-Isrc \
-	-Isrc/gric-cluster/core \
-	-Isrc/gric-cluster/math \
-	-Isrc/gric-cluster/steps \
-	-Isrc/gric-cluster/io \
-	-Isrc/gric-cluster/trace \
-	-Isrc/gric-knn \
-	-Isrc/gric-knn/core \
-	-Isrc/gric-knn/search \
-	-Isrc/gric-knn/pruning \
-	-Isrc/gric-knn/cache \
-	-Isrc/gric-knn/cross \
-	-Isrc/gric-knn/io \
-	-Isrc/shared -Isrc/shared/quant -Isrc/shared/format -Isrc/shared/sys -Isrc/shared/cli \
+	-Isrc/base \
+	-Isrc/base/format \
+	-Isrc/base/sys \
+	-Isrc/quant \
+	-Isrc/engine/cluster/core \
+	-Isrc/engine/cluster/math \
+	-Isrc/engine/cluster/steps \
+	-Isrc/engine/cluster/io \
+	-Isrc/engine/cluster/trace \
+	-Isrc/engine/knn/core \
+	-Isrc/engine/knn/search \
+	-Isrc/engine/knn/pruning \
+	-Isrc/engine/knn/cache \
+	-Isrc/engine/knn/cross \
+	-Isrc/engine/knn/io \
 	-Isrc/engine/locate \
-	-Isrc/wasm
+	-Isrc/adapters/wasm
 
 SRCS = \
-	src/gric-cluster/math/framedistance.c \
-	src/gric-cluster/math/framedistance_cutoff.c \
-	src/gric-cluster/math/framedistance_batch.c \
-	src/gric-cluster/math/framedistance_batch_float.c \
-	src/gric-cluster/math/framedistance_batch_double.c \
-	src/gric-cluster/math/cluster_math.c \
-	src/gric-cluster/math/cluster_gemm_dist.c \
-	src/gric-cluster/math/cluster_prune.c \
-	src/gric-cluster/math/cluster_scandist.c \
-	src/gric-cluster/math/tuple_retrieval.c \
-	src/gric-cluster/core/cluster_step.c \
-	src/gric-cluster/core/cluster_step_prep.c \
-	src/gric-cluster/core/cluster_quant_filter.c \
-	src/gric-cluster/core/cluster_mgmt.c \
-	src/gric-cluster/core/frame_info_arena.c \
-	src/gric-cluster/core/cluster_bounds.c \
-	src/gric-cluster/core/tile_map.c \
-	src/gric-cluster/core/tile_state.c \
-	src/gric-cluster/io/frame_scatter.c \
-	src/gric-cluster/steps/initialize_initial_cluster.c \
-	src/gric-cluster/steps/compute_priors_and_mixing.c \
-	src/gric-cluster/steps/select_next_measurement_target.c \
-	src/gric-cluster/steps/measure_distance_to_cluster.c \
-	src/gric-cluster/steps/update_probabilities_and_pruning.c \
-	src/gric-cluster/steps/update_geometric_probabilities.c \
-	src/gric-cluster/steps/handle_new_cluster_creation.c \
-	src/gric-cluster/steps/record_step_assignment.c \
-	src/gric-cluster/steps/update_consistency_mask.c \
-	src/gric-cluster/trace/cluster_trace.c \
-	src/gric-knn/core/knn_heap.c \
-	src/gric-knn/core/knn_engine.c \
-	src/gric-knn/search/knn_tree.c \
-	src/gric-knn/search/knn_cluster_search.c \
-	src/gric-knn/search/knn_member_quant.c \
-	src/gric-knn/search/knn_member_search.c \
-	src/gric-knn/io/knn_reader.c \
-	src/gric-knn/io/knn_parser.c \
-	src/gric-knn/cache/knn_cache.c \
-	src/gric-knn/cache/knn_cache_layout.c \
-	src/gric-knn/pruning/knn_pruning.c \
-	src/gric-knn/cross/knn_cross_dataset.c \
-	src/gric-knn/cross/knn_cross_route.c \
-	src/gric-knn/cross/knn_cross_eval.c \
+	src/engine/cluster/math/framedistance.c \
+	src/engine/cluster/math/framedistance_cutoff.c \
+	src/engine/cluster/math/framedistance_batch.c \
+	src/engine/cluster/math/framedistance_batch_float.c \
+	src/engine/cluster/math/framedistance_batch_double.c \
+	src/engine/cluster/math/cluster_math.c \
+	src/engine/cluster/math/cluster_gemm_dist.c \
+	src/engine/cluster/math/cluster_prune.c \
+	src/engine/cluster/math/cluster_scandist.c \
+	src/engine/cluster/math/tuple_retrieval.c \
+	src/engine/cluster/core/cluster_step.c \
+	src/engine/cluster/core/cluster_step_prep.c \
+	src/engine/cluster/core/cluster_quant_filter.c \
+	src/engine/cluster/core/cluster_mgmt.c \
+	src/engine/cluster/core/frame_info_arena.c \
+	src/engine/cluster/core/cluster_bounds.c \
+	src/engine/cluster/core/tile_map.c \
+	src/engine/cluster/core/tile_state.c \
+	src/engine/cluster/io/frame_scatter.c \
+	src/engine/cluster/steps/initialize_initial_cluster.c \
+	src/engine/cluster/steps/compute_priors_and_mixing.c \
+	src/engine/cluster/steps/select_next_measurement_target.c \
+	src/engine/cluster/steps/measure_distance_to_cluster.c \
+	src/engine/cluster/steps/update_probabilities_and_pruning.c \
+	src/engine/cluster/steps/update_geometric_probabilities.c \
+	src/engine/cluster/steps/handle_new_cluster_creation.c \
+	src/engine/cluster/steps/record_step_assignment.c \
+	src/engine/cluster/steps/update_consistency_mask.c \
+	src/engine/cluster/trace/cluster_trace.c \
+	src/engine/knn/core/knn_heap.c \
+	src/engine/knn/core/knn_engine.c \
+	src/engine/knn/search/knn_tree.c \
+	src/engine/knn/search/knn_cluster_search.c \
+	src/engine/knn/search/knn_member_quant.c \
+	src/engine/knn/search/knn_member_search.c \
+	src/engine/knn/io/knn_reader.c \
+	src/engine/knn/io/knn_parser.c \
+	src/engine/knn/cache/knn_cache.c \
+	src/engine/knn/cache/knn_cache_layout.c \
+	src/engine/knn/pruning/knn_pruning.c \
+	src/engine/knn/cross/knn_cross_dataset.c \
+	src/engine/knn/cross/knn_cross_route.c \
+	src/engine/knn/cross/knn_cross_eval.c \
 	src/engine/locate/cluster_locator.c \
-	src/shared/format/gric_bin_io.c \
-	src/shared/sys/gric_mem.c \
-	src/shared/sys/gric_simd.c \
-	src/shared/quant/scalar_quant.c \
-	src/shared/quant/scalar_quant_fastscan.c \
-	src/shared/quant/scalar_quant_filter.c \
-	src/shared/quant/residual_quant.c \
-	src/shared/quant/product_quant.c \
-	src/shared/quant/rabit_quant.c \
-	src/shared/quant/e8_lattice.c \
-	src/shared/quant/eq16_quant.c \
-	src/shared/quant/eq16_dist.c \
-	src/shared/quant/eq16_filter.c \
-	src/shared/quant/quant_memo.c \
-	src/wasm/wasm_cluster.c \
-	src/wasm/wasm_multitile.c \
-	src/wasm/wasm_knn.c
+	src/base/format/gric_bin_io.c \
+	src/base/sys/gric_mem.c \
+	src/base/sys/gric_simd.c \
+	src/quant/scalar_quant.c \
+	src/quant/scalar_quant_fastscan.c \
+	src/quant/scalar_quant_filter.c \
+	src/quant/residual_quant.c \
+	src/quant/product_quant.c \
+	src/quant/rabit_quant.c \
+	src/quant/e8_lattice.c \
+	src/quant/eq16_quant.c \
+	src/quant/eq16_dist.c \
+	src/quant/eq16_filter.c \
+	src/quant/quant_memo.c \
+	src/adapters/wasm/wasm_cluster.c \
+	src/adapters/wasm/wasm_multitile.c \
+	src/adapters/wasm/wasm_knn.c
 
 OUT_DIR_SITE = site/simulator/wasm
 OUT_DIR_DOCS = docs/simulator/wasm
 OUT_FILE_SITE = $(OUT_DIR_SITE)/gric_cluster.js
 
-EXPORTED_FUNCTIONS = "['_wasm_cluster_init','_wasm_cluster_process_frame','_wasm_cluster_process_batch','_wasm_cluster_get_num_clusters','_wasm_cluster_get_anchors','_wasm_cluster_get_dcc','_wasm_cluster_get_transition_matrix','_wasm_cluster_get_telemetry','_wasm_cluster_get_probs','_wasm_cluster_get_evaluations','_wasm_cluster_reset','_wasm_cluster_free','_wasm_cluster_set_trace','_wasm_cluster_get_trace_count','_wasm_cluster_get_trace_events','_wasm_cluster_get_trace_event_size','_wasm_cluster_get_trace_head','_wasm_cluster_get_trace_frame_start','_wasm_cluster_clear_trace','_wasm_cluster_set_unlimited','_wasm_cluster_get_capacity','_wasm_cluster_get_version','_wasm_multitile_init','_wasm_multitile_process_frame','_wasm_multitile_get_num_tile_clusters','_wasm_multitile_get_tile_clusters','_wasm_multitile_get_tuples','_wasm_multitile_get_tile_telemetry','_wasm_multitile_get_num_tiles','_wasm_multitile_reset','_wasm_multitile_free','_wasm_knn_run_search','_malloc','_free']"
-EXPORTED_RUNTIME_METHODS = "['ccall','cwrap','getValue','setValue','HEAPF64','HEAP32','HEAPU8']"
+EMPTY :=
+SPACE := $(EMPTY) $(EMPTY)
+
+EXPORTED_FUNCS_LIST := \
+	'_wasm_cluster_init', \
+	'_wasm_cluster_process_frame', \
+	'_wasm_cluster_process_batch', \
+	'_wasm_cluster_get_num_clusters', \
+	'_wasm_cluster_get_anchors', \
+	'_wasm_cluster_get_dcc', \
+	'_wasm_cluster_get_transition_matrix', \
+	'_wasm_cluster_get_telemetry', \
+	'_wasm_cluster_get_probs', \
+	'_wasm_cluster_get_evaluations', \
+	'_wasm_cluster_reset', \
+	'_wasm_cluster_free', \
+	'_wasm_cluster_reassign_nearest', \
+	'_wasm_cluster_set_trace', \
+	'_wasm_cluster_get_trace_count', \
+	'_wasm_cluster_get_trace_events', \
+	'_wasm_cluster_get_trace_event_size', \
+	'_wasm_cluster_get_trace_head', \
+	'_wasm_cluster_get_trace_frame_start', \
+	'_wasm_cluster_clear_trace', \
+	'_wasm_cluster_set_unlimited', \
+	'_wasm_cluster_get_capacity', \
+	'_wasm_cluster_get_version', \
+	'_wasm_multitile_init', \
+	'_wasm_multitile_process_frame', \
+	'_wasm_multitile_get_num_tile_clusters', \
+	'_wasm_multitile_get_tile_clusters', \
+	'_wasm_multitile_get_tuples', \
+	'_wasm_multitile_get_tile_telemetry', \
+	'_wasm_multitile_get_num_tiles', \
+	'_wasm_multitile_reset', \
+	'_wasm_multitile_free', \
+	'_wasm_knn_run_search', \
+	'_malloc', \
+	'_free'
+
+EXPORTED_FUNCTIONS := "[$(subst $(SPACE),,$(EXPORTED_FUNCS_LIST))]"
+EXPORTED_RUNTIME_METHODS := \
+	"['ccall','cwrap','getValue','setValue','HEAPF64','HEAP32','HEAPU8']"
 
 LDFLAGS = \
 	-s MODULARIZE=1 \
@@ -113,7 +160,7 @@ all: dirs $(OUT_FILE_SITE)
 	@mkdir -p $(OUT_DIR_DOCS)
 	@cp -f $(OUT_DIR_SITE)/gric_cluster.js $(OUT_DIR_DOCS)/gric_cluster.js
 	@cp -f $(OUT_DIR_SITE)/gric_cluster.wasm $(OUT_DIR_DOCS)/gric_cluster.wasm
-	@echo "⚡ [WASM] Built & deployed: $(GIT_HASH) | $(BUILD_DATE)"
+	@echo "[WASM] Built & deployed: $(GIT_HASH) | $(BUILD_DATE)"
 
 $(OUT_FILE_SITE): $(SRCS)
 	if [ -f "$(EMSCRIPTEN_ENV)" ]; then source "$(EMSCRIPTEN_ENV)"; fi && \

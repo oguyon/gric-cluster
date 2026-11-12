@@ -176,9 +176,19 @@ impl Clusterer {
     }
 
     /// Process a batch of contiguous frames.
-    pub fn feed_batch(&mut self, flat_coords: &[f64], num_frames: usize) -> Result<Vec<i64>, Error> {
-        if flat_coords.len() != num_frames * self.ndim {
+    pub fn feed_batch(
+        &mut self,
+        flat_coords: &[f64],
+        num_frames: usize,
+    ) -> Result<Vec<i64>, Error> {
+        let expected = num_frames
+            .checked_mul(self.ndim)
+            .ok_or(Error::InvalidParam)?;
+        if flat_coords.len() != expected {
             return Err(Error::DimMismatch);
+        }
+        if num_frames == 0 {
+            return Ok(Vec::new());
         }
         let mut out = vec![-1i64; num_frames];
         let st = unsafe {
@@ -196,10 +206,14 @@ impl Clusterer {
     /// Export discovered cluster anchor vectors.
     pub fn anchors(&self) -> Vec<Vec<f64>> {
         let k = self.num_clusters();
-        if k == 0 {
+        if k == 0 || self.ndim == 0 {
             return Vec::new();
         }
-        let mut flat = vec![0.0f64; k * self.ndim];
+        let total = match k.checked_mul(self.ndim) {
+            Some(n) => n,
+            None => return Vec::new(),
+        };
+        let mut flat = vec![0.0f64; total];
         let n_exported = unsafe {
             gric_sys::gric_cluster_get_anchors(
                 self.raw,
@@ -211,8 +225,48 @@ impl Clusterer {
         if n_exported <= 0 {
             return Vec::new();
         }
+        let exported_elems = match (n_exported as usize).checked_mul(self.ndim) {
+            Some(n) if n <= flat.len() => n,
+            _ => return Vec::new(),
+        };
+        flat.truncate(exported_elems);
 
         flat.chunks(self.ndim).map(|chunk| chunk.to_vec()).collect()
+    }
+
+    /// Export per-cluster member counts.
+    pub fn member_counts(&self) -> Vec<i32> {
+        let k = self.num_clusters();
+        if k == 0 {
+            return Vec::new();
+        }
+        let mut counts = vec![0i32; k];
+        let mut n_exported = unsafe {
+            gric_sys::gric_cluster_get_anchors(
+                self.raw,
+                std::ptr::null_mut(),
+                counts.as_mut_ptr(),
+                k,
+            )
+        };
+        if n_exported < 0 {
+            if let Some(total) = k.checked_mul(self.ndim) {
+                let mut tmp = vec![0.0f64; total];
+                n_exported = unsafe {
+                    gric_sys::gric_cluster_get_anchors(
+                        self.raw,
+                        tmp.as_mut_ptr(),
+                        counts.as_mut_ptr(),
+                        k,
+                    )
+                };
+            }
+        }
+        if n_exported <= 0 {
+            return Vec::new();
+        }
+        counts.truncate((n_exported as usize).min(k));
+        counts
     }
 
     /// Process a single incoming coordinate frame of single-precision floats.
@@ -234,8 +288,14 @@ impl Clusterer {
         flat_coords: &[f32],
         num_frames: usize,
     ) -> Result<Vec<i64>, Error> {
-        if flat_coords.len() != num_frames * self.ndim {
+        let expected = num_frames
+            .checked_mul(self.ndim)
+            .ok_or(Error::InvalidParam)?;
+        if flat_coords.len() != expected {
             return Err(Error::DimMismatch);
+        }
+        if num_frames == 0 {
+            return Ok(Vec::new());
         }
         let mut out = vec![-1i64; num_frames];
         let st = unsafe {
@@ -310,5 +370,8 @@ mod tests {
         let batch = [0.05f32, 0.05f32, 10.0f32, 10.0f32];
         let ids = c.feed_batch_f32(&batch, 2).expect("feed_batch_f32 failed");
         assert_eq!(ids, vec![0, 1]);
+        assert_eq!(c.member_counts(), vec![2, 1]);
+        assert_eq!(c.feed_batch(&[], usize::MAX), Err(Error::InvalidParam));
+        assert_eq!(c.feed_batch_f32(&[], usize::MAX), Err(Error::InvalidParam));
     }
 }

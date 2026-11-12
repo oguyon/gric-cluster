@@ -59,12 +59,28 @@ def test_python_bindings():
     assert members[0] >= 2
     assert members[1] >= 2
 
-    # 5. Test context manager
+    # 5. Test context manager and float32 zero-copy feed / feed_batch
     with gric.Clusterer(ndim=2, rlim=0.5) as cl:
         data = np.random.randn(50, 2)
         lbls = cl.fit_predict(data)
         assert len(lbls) == 50
         assert cl.num_clusters > 0
+
+    with gric.Clusterer(ndim=4, rlim=1.0, max_clusters=32) as cl_f32:
+        f32_0 = np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        f32_1 = np.array([0.1, 0.1, 0.0, 0.0], dtype=np.float32)
+        f32_2 = np.array([5.0, 0.0, 0.0, 0.0], dtype=np.float32)
+        assert cl_f32.feed(f32_0) == 0
+        assert cl_f32.feed(f32_1) == 0
+        assert cl_f32.feed(f32_2) == 1
+        batch_f32 = np.array(
+            [[0.05, 0.05, 0.0, 0.0], [5.10, 0.0, 0.0, 0.0]], dtype=np.float32
+        )
+        lbls_f32 = cl_f32.feed_batch(batch_f32)
+        assert list(lbls_f32) == [0, 1]
+        mc_f32 = cl_f32.member_counts
+        assert len(mc_f32) == 2
+        assert mc_f32[0] >= 3 and mc_f32[1] >= 2
 
     # 6. Test query mode
     import tempfile

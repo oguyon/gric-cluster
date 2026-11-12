@@ -21,12 +21,28 @@ endif()
 set(MILK_FPS_SYSTEM_INCLUDES
     ${MILK_COMPAT_DIR}
     ${MILK_INCLUDE_DIRS}
+    ${MILK_INCLUDE_DIRS}/libcomputeunit
     ${MILK_INCLUDE_DIRS}/libfps
+    ${MILK_INCLUDE_DIRS}/libprocessinfo
     ${MILK_INCLUDE_DIRS}/libmilkcommon
     ${MILK_INCLUDE_DIRS}/libmilkdata
     ${MILK_INCLUDE_DIRS}/CommandLineInterface
+    ${MILK_INCLUDE_DIRS}/CommandLineInterface/CLIcore
     ${IMAGESTREAMIO_INCLUDE_DIRS}
 )
+
+find_library(MILK_COMPUTEUNIT_LIB NAMES milkcomputeunit HINTS ${MILK_LIBRARY_DIRS} NO_DEFAULT_PATH)
+if (NOT MILK_COMPUTEUNIT_LIB)
+    find_library(MILK_COMPUTEUNIT_LIB NAMES milkcomputeunit HINTS ${MILK_LIBRARY_DIRS})
+endif()
+
+if (MILK_COMPUTEUNIT_LIB)
+    set(MILK_FPS_STANDALONE_LIBS ${MILK_COMPUTEUNIT_LIB})
+    set(MILK_FPS_CLI_LIBS ${MILK_COMPUTEUNIT_LIB})
+else()
+    set(MILK_FPS_STANDALONE_LIBS milkfpsStandalone milkfpsseq)
+    set(MILK_FPS_CLI_LIBS milkfpsCLI)
+endif()
 
 # 1. Standalone FPS Daemon Executable: milk-fpsexec-gric-cluster
 add_executable(milk-fpsexec-gric-cluster
@@ -53,8 +69,7 @@ target_include_directories(milk-fpsexec-gric-cluster SYSTEM PRIVATE
 target_link_libraries(milk-fpsexec-gric-cluster PRIVATE
     gric_static
     milkfps
-    milkfpsStandalone
-    milkfpsseq
+    ${MILK_FPS_STANDALONE_LIBS}
     milkprocessinfo
     ${IMAGESTREAMIO_LIBRARIES}
     milkCOREMODmemory
@@ -112,8 +127,7 @@ target_link_libraries(milk-fpsexec-gric-knn PRIVATE
     gric_knn_static
     gric_static
     milkfps
-    milkfpsStandalone
-    milkfpsseq
+    ${MILK_FPS_STANDALONE_LIBS}
     milkprocessinfo
     ${IMAGESTREAMIO_LIBRARIES}
     milkCOREMODmemory
@@ -171,8 +185,7 @@ target_link_libraries(milk-fpsexec-gric-reconstruct PRIVATE
     gric_knn_static
     gric_static
     milkfps
-    milkfpsStandalone
-    milkfpsseq
+    ${MILK_FPS_STANDALONE_LIBS}
     milkprocessinfo
     ${IMAGESTREAMIO_LIBRARIES}
     milkCOREMODmemory
@@ -236,7 +249,7 @@ target_link_libraries(milkgric PRIVATE
     gric_static
     CLIcore
     milkfps
-    milkfpsCLI
+    ${MILK_FPS_CLI_LIBS}
     milkprocessinfo
     ${IMAGESTREAMIO_LIBRARIES}
     milkCOREMODmemory

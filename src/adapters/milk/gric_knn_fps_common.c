@@ -56,33 +56,33 @@ int64_t  fps_knn_status_stream_lag                          = 0;
 double   fps_knn_status_memory_rss_mb                       = 0.0;
 char     fps_knn_shm_status_file[FUNCTION_PARAMETER_STRMAXLEN] = "";
 
-static GricClusterShmStatus *status_shm_ptr        = NULL;
+static GricClusterShmStatus *status_shm_ptr           = NULL;
 static char                  active_shm_path[PATH_MAX] = "";
 static struct timespec       session_start_time;
 static struct timespec       prev_fps_calc_time;
-static uint64_t              prev_fps_calc_frames  = 0;
+static uint64_t              prev_fps_calc_frames     = 0;
 
 static KnnModel              knn_model;
 static KnnConfig             knn_cfg;
-static int                   model_initialized     = 0;
+static int                   model_initialized        = 0;
 static KnnFrameReader        cand_reader;
-static int                   reader_initialized    = 0;
+static int                   reader_initialized       = 0;
 
 /* Pre-allocated per-frame scratch buffers */
 static KnnMaxHeap            heap;
-static int                   heap_initialized      = 0;
-static void                 *query_buf             = NULL;
-static void                 *cand_buf              = NULL;
-static uint8_t              *query_sq8             = NULL;
-static int16_t              *query_sq16            = NULL;
-static int16_t              *query_eq16            = NULL;
-static double               *anchor_dists          = NULL;
-static ClusterScore         *scores_buf            = NULL;
+static int                   heap_initialized         = 0;
+static void                 *query_buf                = NULL;
+static void                 *cand_buf                 = NULL;
+static uint8_t              *query_sq8                = NULL;
+static int16_t              *query_sq16               = NULL;
+static int16_t              *query_eq16               = NULL;
+static double               *anchor_dists             = NULL;
+static ClusterScore         *scores_buf               = NULL;
 static KnnVisitedTracker     visited;
 static KnnTrajectoryTracker  tracker;
-static int                  *out_indices           = NULL;
-static double               *out_dists             = NULL;
-static size_t                current_ndim          = 0;
+static int                  *out_indices              = NULL;
+static double               *out_dists                = NULL;
+static size_t                current_ndim             = 0;
 
 /**
  * gric_knn_fps_custom_conf_check() - Validate runtime configuration parameters.
@@ -91,17 +91,8 @@ static size_t                current_ndim          = 0;
  */
 errno_t gric_knn_fps_custom_conf_check(void)
 {
-    if (fps_knn_in_name[0] == '\0')
-    {
-        return 1;
-    }
-
-    if (fps_knn_cluster_dir[0] == '\0')
-    {
-        return 1;
-    }
-
-    if (fps_knn_ref_data[0] == '\0')
+    if (fps_knn_in_name[0] == '\0' || fps_knn_cluster_dir[0] == '\0' ||
+        fps_knn_ref_data[0] == '\0')
     {
         return 1;
     }
@@ -111,7 +102,6 @@ errno_t gric_knn_fps_custom_conf_check(void)
         fps_knn_k = 10;
     }
 
-    /* Probe input stream in shared memory */
     IMAGE test_img;
     if (ImageStreamIO_read_sharedmem_image_toIMAGE(fps_knn_in_name, &test_img) == 0)
     {
@@ -122,105 +112,16 @@ errno_t gric_knn_fps_custom_conf_check(void)
 }
 
 /**
- * gric_knn_fps_init_engine() - Allocate and initialize resident model and buffers.
- * @ndim: Total elements per query frame.
+ * gric_knn_alloc_scratch() - Allocate per-query scratch buffers during init.
+ * @k: Number of neighbors requested.
  *
- * Return: 0 on success, or non-zero on failure.
+ * Return: 0 on success, non-zero on allocation failure.
  */
-errno_t gric_knn_fps_init_engine(
-    uint32_t ndim)
+static errno_t gric_knn_alloc_scratch(
+    int k)
 {
-    gric_knn_fps_cleanup_engine();
-
-    current_ndim = (size_t)ndim;
-
-    memset(&knn_cfg, 0, sizeof(KnnConfig));
-    knn_cfg.cluster_dir = fps_knn_cluster_dir;
-    knn_cfg.input_data_path = fps_knn_ref_data;
-    knn_cfg.k = (fps_knn_k > 0) ? (int)fps_knn_k : 10;
-    knn_cfg.rlim_cutoff = fps_knn_rlim;
-    knn_cfg.epsilon = fps_knn_eps;
-    knn_cfg.nthreads = (fps_knn_ncpu > 0) ? (int)fps_knn_ncpu : 1;
-    knn_cfg.use_double = fps_knn_use_double;
-    knn_cfg.use_sq8 = fps_knn_use_sq8;
-    knn_cfg.use_sq16 = fps_knn_use_sq16;
-    knn_cfg.use_eq16 = fps_knn_use_eq16;
-    knn_cfg.use_rq8 = fps_knn_use_rq8;
-    knn_cfg.approx_mode = fps_knn_approx_mode;
-    knn_cfg.use_cluster_graph = fps_knn_use_cluster_graph;
-    knn_cfg.no_cache_dataset = 0;
-    knn_cfg.use_batch_dist = 1;
-
-    if (knn_model_load(fps_knn_cluster_dir, fps_knn_ref_data,
-                       &knn_model, fps_knn_use_double) != 0)
-    {
-        fprintf(stderr, "Error: Failed to load k-NN model from '%s'\n",
-                fps_knn_cluster_dir);
-        return 1;
-    }
-    model_initialized = 1;
-
-    if ((size_t)knn_model.frame_elements != current_ndim)
-    {
-        fprintf(stderr, "Error: Stream dim (%zu) does not match model dim (%ld)\n",
-                current_ndim, knn_model.frame_elements);
-        gric_knn_fps_cleanup_engine();
-        return 1;
-    }
-
-    knn_model_cache_dataset(&knn_model, &knn_cfg);
-
-    if (knn_cfg.use_sq8)
-    {
-        knn_model_build_or_load_sq8(&knn_model, &knn_cfg);
-    }
-    if (knn_cfg.use_sq16)
-    {
-        knn_model_build_or_load_sq16(&knn_model, &knn_cfg);
-    }
-    if (knn_cfg.use_eq16)
-    {
-        knn_model_build_or_load_eq16(&knn_model, &knn_cfg);
-    }
-    if (knn_cfg.use_rq8)
-    {
-        knn_model_build_or_load_rq8(&knn_model, &knn_cfg);
-    }
-
-    int open_res = -1;
-    if (knn_model.dataset_buffer != NULL)
-    {
-        open_res = knn_reader_open_memory(
-            &cand_reader,
-            knn_model.dataset_buffer,
-            knn_model.total_dataset_frames,
-            knn_model.frame_elements,
-            knn_model.is_double);
-    }
-    else
-    {
-        open_res = knn_reader_open(
-            &cand_reader,
-            fps_knn_ref_data,
-            knn_model.total_dataset_frames,
-            knn_model.frame_width,
-            knn_model.frame_height,
-            knn_model.is_double);
-    }
-
-    if (open_res != 0)
-    {
-        fprintf(stderr, "Error: Failed to open candidate reader for '%s'\n",
-                fps_knn_ref_data);
-        gric_knn_fps_cleanup_engine();
-        return 1;
-    }
-    reader_initialized = 1;
-
-    int k = knn_cfg.k;
     if (knn_heap_init(&heap, k) != 0)
     {
-        gric_knn_fps_cleanup_engine();
         return 1;
     }
     heap_initialized = 1;
@@ -263,11 +164,100 @@ errno_t gric_knn_fps_init_engine(
     if (!query_buf || !cand_buf || !anchor_dists || !scores_buf ||
         !visited.tags || !out_indices || !out_dists)
     {
+        return 1;
+    }
+    return 0;
+}
+
+/**
+ * gric_knn_fps_init_engine() - Allocate and initialize resident model and buffers.
+ * @ndim: Total elements per query frame.
+ *
+ * Return: 0 on success, or non-zero on failure.
+ */
+errno_t gric_knn_fps_init_engine(
+    uint32_t ndim)
+{
+    gric_knn_fps_cleanup_engine();
+    if (ndim == 0)
+    {
+        return 1;
+    }
+    current_ndim = (size_t)ndim;
+
+    memset(&knn_cfg, 0, sizeof(KnnConfig));
+    knn_cfg.cluster_dir = fps_knn_cluster_dir;
+    knn_cfg.input_data_path = fps_knn_ref_data;
+    knn_cfg.k = (fps_knn_k > 0) ? (int)fps_knn_k : 10;
+    knn_cfg.rlim_cutoff = fps_knn_rlim;
+    knn_cfg.epsilon = fps_knn_eps;
+    knn_cfg.nthreads = (fps_knn_ncpu > 0) ? (int)fps_knn_ncpu : 1;
+    knn_cfg.use_double = fps_knn_use_double;
+    knn_cfg.use_sq8 = fps_knn_use_sq8;
+    knn_cfg.use_sq16 = fps_knn_use_sq16;
+    knn_cfg.use_eq16 = fps_knn_use_eq16;
+    knn_cfg.use_rq8 = fps_knn_use_rq8;
+    knn_cfg.approx_mode = fps_knn_approx_mode;
+    knn_cfg.use_cluster_graph = fps_knn_use_cluster_graph;
+    knn_cfg.no_cache_dataset = 0;
+    knn_cfg.use_batch_dist = 1;
+
+    if (knn_model_load(fps_knn_cluster_dir, fps_knn_ref_data,
+                       &knn_model, fps_knn_use_double) != 0)
+    {
+        fprintf(stderr, "Error: Failed to load k-NN model from '%s'\n", fps_knn_cluster_dir);
+        return 1;
+    }
+    model_initialized = 1;
+
+    if ((size_t)knn_model.frame_elements != current_ndim)
+    {
+        fprintf(stderr, "Error: Stream dim (%zu) does not match model dim (%ld)\n",
+                current_ndim, knn_model.frame_elements);
         gric_knn_fps_cleanup_engine();
         return 1;
     }
 
-    fps_knn_status_k = (uint32_t)k;
+    knn_model_cache_dataset(&knn_model, &knn_cfg);
+    if (knn_cfg.use_sq8)
+    {
+        knn_model_build_or_load_sq8(&knn_model, &knn_cfg);
+    }
+    if (knn_cfg.use_sq16)
+    {
+        knn_model_build_or_load_sq16(&knn_model, &knn_cfg);
+    }
+    if (knn_cfg.use_eq16)
+    {
+        knn_model_build_or_load_eq16(&knn_model, &knn_cfg);
+    }
+    if (knn_cfg.use_rq8)
+    {
+        knn_model_build_or_load_rq8(&knn_model, &knn_cfg);
+    }
+
+    int open_res = (knn_model.dataset_buffer != NULL)
+                       ? knn_reader_open_memory(&cand_reader, knn_model.dataset_buffer,
+                                                knn_model.total_dataset_frames,
+                                                knn_model.frame_elements, knn_model.is_double)
+                       : knn_reader_open(&cand_reader, fps_knn_ref_data,
+                                         knn_model.total_dataset_frames, knn_model.frame_width,
+                                         knn_model.frame_height, knn_model.is_double);
+    if (open_res != 0)
+    {
+        fprintf(stderr, "Error: Failed to open candidate reader for '%s'\n", fps_knn_ref_data);
+        gric_knn_fps_cleanup_engine();
+        return 1;
+    }
+    reader_initialized = 1;
+
+    if (gric_knn_alloc_scratch(knn_cfg.k) != 0)
+    {
+        gric_knn_fps_cleanup_engine();
+        return 1;
+    }
+
+    fps_knn_status_k = (uint32_t)knn_cfg.k;
     return 0;
 }
 
@@ -292,57 +282,26 @@ void gric_knn_fps_cleanup_engine(void)
         model_initialized = 0;
     }
 
-    if (query_buf)
-    {
-        free(query_buf);
-        query_buf = NULL;
-    }
-    if (cand_buf)
-    {
-        free(cand_buf);
-        cand_buf = NULL;
-    }
-    if (query_sq8)
-    {
-        free(query_sq8);
-        query_sq8 = NULL;
-    }
-    if (query_sq16)
-    {
-        free(query_sq16);
-        query_sq16 = NULL;
-    }
-    if (query_eq16)
-    {
-        free(query_eq16);
-        query_eq16 = NULL;
-    }
-    if (anchor_dists)
-    {
-        free(anchor_dists);
-        anchor_dists = NULL;
-    }
-    if (scores_buf)
-    {
-        free(scores_buf);
-        scores_buf = NULL;
-    }
-    if (visited.tags)
-    {
-        free(visited.tags);
-        visited.tags = NULL;
-    }
-    if (out_indices)
-    {
-        free(out_indices);
-        out_indices = NULL;
-    }
-    if (out_dists)
-    {
-        free(out_dists);
-        out_dists = NULL;
-    }
-
+    free(query_buf);
+    query_buf = NULL;
+    free(cand_buf);
+    cand_buf = NULL;
+    free(query_sq8);
+    query_sq8 = NULL;
+    free(query_sq16);
+    query_sq16 = NULL;
+    free(query_eq16);
+    query_eq16 = NULL;
+    free(anchor_dists);
+    anchor_dists = NULL;
+    free(scores_buf);
+    scores_buf = NULL;
+    free(visited.tags);
+    visited.tags = NULL;
+    free(out_indices);
+    out_indices = NULL;
+    free(out_dists);
+    out_dists = NULL;
     current_ndim = 0;
 }
 
@@ -360,7 +319,6 @@ errno_t gric_knn_fps_init_output_streams(
     const char *stream_name = (fps_knn_out_name[0] != '\0')
                                   ? fps_knn_out_name : "gric_knn";
 
-    /* Create 2D output stream [k x 2] (Row 0 = indices, Row 1 = distances) */
     uint32_t dims[2] = { k, 2 };
     if (ImageStreamIO_createIm_gpu(out_knn, stream_name, 2, dims,
                                    _DATATYPE_FLOAT, -1, 1, 10,
@@ -382,6 +340,138 @@ void gric_knn_fps_close_output_streams(
     if (out_knn && out_knn->used == 1)
     {
         ImageStreamIO_closeIm(out_knn);
+    }
+}
+
+/**
+ * gric_knn_prepare_query() - Resolve zero-copy query pointer or convert datatype.
+ * @raw_pixels: Source pixel buffer pointer.
+ * @datatype:   Input stream pixel datatype code.
+ * @ndim:       Elements per query frame.
+ * @out_query:  Output pointer to float/double query vector matching knn_model.is_double.
+ *
+ * Return: 0 on success, non-zero on unsupported datatype.
+ */
+static errno_t gric_knn_prepare_query(
+    const void  *raw_pixels,
+    int          datatype,
+    uint32_t     ndim,
+    const void **out_query)
+{
+    if ((datatype == _DATATYPE_FLOAT && !knn_model.is_double) ||
+        (datatype == _DATATYPE_DOUBLE && knn_model.is_double))
+    {
+        *out_query = raw_pixels;
+        return 0;
+    }
+
+    *out_query = query_buf;
+    if (datatype == _DATATYPE_FLOAT)
+    {
+        const float *f_in = (const float *)raw_pixels;
+        double *d_out = (double *)query_buf;
+        for (uint32_t ii = 0; ii < ndim; ii++)
+        {
+            d_out[ii] = (double)f_in[ii];
+        }
+        return 0;
+    }
+    if (datatype == _DATATYPE_DOUBLE)
+    {
+        const double *d_in = (const double *)raw_pixels;
+        float *f_out = (float *)query_buf;
+        for (uint32_t ii = 0; ii < ndim; ii++)
+        {
+            f_out[ii] = (float)d_in[ii];
+        }
+        return 0;
+    }
+    if (datatype == _DATATYPE_UINT16)
+    {
+        const uint16_t *u16_in = (const uint16_t *)raw_pixels;
+        if (knn_model.is_double)
+        {
+            double *d_out = (double *)query_buf;
+            for (uint32_t ii = 0; ii < ndim; ii++)
+            {
+                d_out[ii] = (double)u16_in[ii];
+            }
+        }
+        else
+        {
+            float *f_out = (float *)query_buf;
+            for (uint32_t ii = 0; ii < ndim; ii++)
+            {
+                f_out[ii] = (float)u16_in[ii];
+            }
+        }
+        return 0;
+    }
+    if (datatype == _DATATYPE_UINT8)
+    {
+        const uint8_t *u8_in = (const uint8_t *)raw_pixels;
+        if (knn_model.is_double)
+        {
+            double *d_out = (double *)query_buf;
+            for (uint32_t ii = 0; ii < ndim; ii++)
+            {
+                d_out[ii] = (double)u8_in[ii];
+            }
+        }
+        else
+        {
+            float *f_out = (float *)query_buf;
+            for (uint32_t ii = 0; ii < ndim; ii++)
+            {
+                f_out[ii] = (float)u8_in[ii];
+            }
+        }
+        return 0;
+    }
+    return 1;
+}
+
+/**
+ * gric_knn_quantize_query() - Quantize active query buffer for enabled filters.
+ * @active_query: Active float or double query vector.
+ */
+static void gric_knn_quantize_query(
+    const void *active_query)
+{
+    if (knn_cfg.use_sq8 && query_sq8 != NULL)
+    {
+        if (knn_model.is_double)
+        {
+            sq8_quantize_double((const double *)active_query, query_sq8, &knn_model.sq8_params);
+        }
+        else
+        {
+            sq8_quantize_float((const float *)active_query, query_sq8, &knn_model.sq8_params);
+        }
+    }
+
+    if (knn_cfg.use_sq16 && query_sq16 != NULL)
+    {
+        if (knn_model.is_double)
+        {
+            sq16_quantize_double((const double *)active_query, query_sq16, &knn_model.sq16_params);
+        }
+        else
+        {
+            sq16_quantize_float((const float *)active_query, query_sq16, &knn_model.sq16_params);
+        }
+    }
+
+    if (knn_cfg.use_eq16 && query_eq16 != NULL)
+    {
+        if (knn_model.is_double)
+        {
+            eq16_quantize_double((const double *)active_query, query_eq16, &knn_model.eq16_params);
+        }
+        else
+        {
+            eq16_quantize_float((const float *)active_query, query_eq16, &knn_model.eq16_params);
+        }
     }
 }
 
@@ -408,134 +498,19 @@ errno_t gric_knn_fps_process_frame(
 {
     (void)frame_time;
     (void)latency_us;
-    if (!model_initialized || !query_buf || ndim != current_ndim)
+    if (!model_initialized || !query_buf || !raw_pixels || ndim != current_ndim)
     {
         return 1;
     }
 
-    /* Convert input pixels to query buffer */
+    const void *active_query = NULL;
+    if (gric_knn_prepare_query(raw_pixels, datatype, ndim, &active_query) != 0)
     {
-        switch (datatype)
-        {
-        case _DATATYPE_FLOAT:
-        {
-            if (knn_model.is_double)
-            {
-                const float *f_in = (const float *)raw_pixels;
-                double *d_out = (double *)query_buf;
-                for (uint32_t ii = 0; ii < ndim; ii++)
-                {
-                    d_out[ii] = (double)f_in[ii];
-                }
-            }
-            else
-            {
-                memcpy(query_buf, raw_pixels, ndim * sizeof(float));
-            }
-            break;
-        }
-        case _DATATYPE_DOUBLE:
-        {
-            if (knn_model.is_double)
-            {
-                memcpy(query_buf, raw_pixels, ndim * sizeof(double));
-            }
-            else
-            {
-                const double *d_in = (const double *)raw_pixels;
-                float *f_out = (float *)query_buf;
-                for (uint32_t ii = 0; ii < ndim; ii++)
-                {
-                    f_out[ii] = (float)d_in[ii];
-                }
-            }
-            break;
-        }
-        case _DATATYPE_UINT16:
-        {
-            const uint16_t *u16_in = (const uint16_t *)raw_pixels;
-            if (knn_model.is_double)
-            {
-                double *d_out = (double *)query_buf;
-                for (uint32_t ii = 0; ii < ndim; ii++)
-                {
-                    d_out[ii] = (double)u16_in[ii];
-                }
-            }
-            else
-            {
-                float *f_out = (float *)query_buf;
-                for (uint32_t ii = 0; ii < ndim; ii++)
-                {
-                    f_out[ii] = (float)u16_in[ii];
-                }
-            }
-            break;
-        }
-        case _DATATYPE_UINT8:
-        {
-            const uint8_t *u8_in = (const uint8_t *)raw_pixels;
-            if (knn_model.is_double)
-            {
-                double *d_out = (double *)query_buf;
-                for (uint32_t ii = 0; ii < ndim; ii++)
-                {
-                    d_out[ii] = (double)u8_in[ii];
-                }
-            }
-            else
-            {
-                float *f_out = (float *)query_buf;
-                for (uint32_t ii = 0; ii < ndim; ii++)
-                {
-                    f_out[ii] = (float)u8_in[ii];
-                }
-            }
-            break;
-        }
-        default:
-            return 1;
-        }
+        return 1;
     }
 
-    /* Quantize query buffer if filters enabled */
-    if (knn_cfg.use_sq8 && query_sq8 != NULL)
-    {
-        if (knn_model.is_double)
-        {
-            sq8_quantize_double((const double *)query_buf, query_sq8, &knn_model.sq8_params);
-        }
-        else
-        {
-            sq8_quantize_float((const float *)query_buf, query_sq8, &knn_model.sq8_params);
-        }
-    }
+    gric_knn_quantize_query(active_query);
 
-    if (knn_cfg.use_sq16 && query_sq16 != NULL)
-    {
-        if (knn_model.is_double)
-        {
-            sq16_quantize_double((const double *)query_buf, query_sq16, &knn_model.sq16_params);
-        }
-        else
-        {
-            sq16_quantize_float((const float *)query_buf, query_sq16, &knn_model.sq16_params);
-        }
-    }
-
-    if (knn_cfg.use_eq16 && query_eq16 != NULL)
-    {
-        if (knn_model.is_double)
-        {
-            eq16_quantize_double((const double *)query_buf, query_eq16, &knn_model.eq16_params);
-        }
-        else
-        {
-            eq16_quantize_float((const float *)query_buf, query_eq16, &knn_model.eq16_params);
-        }
-    }
-
-    /* Reset search state */
     knn_heap_reset(&heap);
     visited.epoch++;
     if (visited.epoch == 0)
@@ -547,25 +522,24 @@ errno_t gric_knn_fps_process_frame(
     KnnTelemetry thread_telem;
     memset(&thread_telem, 0, sizeof(KnnTelemetry));
 
-    /* Execute k-NN search */
     knn_search_cross_dataset_frame(
-        (long)frame_index, query_buf, &knn_model, &knn_cfg,
+        (long)frame_index, active_query, &knn_model, &knn_cfg,
         &cand_reader, cand_buf, anchor_dists, scores_buf,
         &heap, &tracker, &visited, &thread_telem);
 
     int k = knn_cfg.k;
     knn_heap_extract_sorted(&heap, out_indices, out_dists, k);
 
-    /* Publish to output stream [k x 2] */
     if (out_knn && out_knn->used == 1)
     {
-        out_knn->md[0].write = 1;
+        __atomic_store_n(&out_knn->md[0].write, 1, __ATOMIC_RELEASE);
         float *raw_out = (float *)out_knn->array.raw;
         for (int j = 0; j < k; j++)
         {
             raw_out[j] = (float)out_indices[j];
             raw_out[k + j] = (float)out_dists[j];
         }
+        __atomic_store_n(&out_knn->md[0].write, 0, __ATOMIC_RELEASE);
     }
 
     fps_knn_status_queries++;
@@ -587,6 +561,12 @@ errno_t gric_knn_fps_status_init(
     const char *fps_name,
     const char *custom_path)
 {
+    if (status_shm_ptr != NULL)
+    {
+        munmap(status_shm_ptr, sizeof(GricClusterShmStatus));
+        status_shm_ptr = NULL;
+    }
+
     clock_gettime(CLOCK_MONOTONIC, &session_start_time);
     prev_fps_calc_time = session_start_time;
     prev_fps_calc_frames = 0;
@@ -605,12 +585,14 @@ errno_t gric_knn_fps_status_init(
     int fd = open(active_shm_path, O_RDWR | O_CREAT | O_TRUNC, 0666);
     if (fd < 0)
     {
+        active_shm_path[0] = '\0';
         return 1;
     }
 
     if (ftruncate(fd, (off_t)sizeof(GricClusterShmStatus)) != 0)
     {
         close(fd);
+        active_shm_path[0] = '\0';
         return 1;
     }
 
@@ -620,7 +602,7 @@ errno_t gric_knn_fps_status_init(
 
     if (mapped == MAP_FAILED)
     {
-        status_shm_ptr = NULL;
+        active_shm_path[0] = '\0';
         return 1;
     }
 
@@ -642,7 +624,6 @@ errno_t gric_knn_fps_status_init(
 
     status_shm_ptr->config_rlim = fps_knn_rlim;
     status_shm_ptr->active_threads = fps_knn_ncpu;
-
     return 0;
 }
 
@@ -712,8 +693,11 @@ void gric_knn_fps_status_close(
 {
     if (status_shm_ptr != NULL)
     {
-        status_shm_ptr->status_state = (exit_state == 0) ? GRIC_STATUS_SUCCESS
-                                                         : GRIC_STATUS_ERROR;
+        if (status_shm_ptr->status_state != GRIC_STATUS_ERROR)
+        {
+            status_shm_ptr->status_state = (exit_state == 0) ? GRIC_STATUS_SUCCESS
+                                                             : GRIC_STATUS_ERROR;
+        }
         munmap(status_shm_ptr, sizeof(GricClusterShmStatus));
         status_shm_ptr = NULL;
     }

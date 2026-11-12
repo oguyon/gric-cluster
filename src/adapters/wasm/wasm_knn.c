@@ -12,18 +12,118 @@
  * k-NN WASM API
  * ------------------------------------------------------- */
 
+/**
+ * wasm_knn_calc_dist() - Compute SIMD-accelerated L2 distance between two double vectors.
+ * @a:   First vector pointer.
+ * @b:   Second vector pointer.
+ * @dim: Vector dimensionality.
+ *
+ * Return: Euclidean distance.
+ */
 static inline double wasm_knn_calc_dist(
     const double *a,
     const double *b,
     int           dim)
 {
-    double sum = 0.0;
-    for (int d = 0; d < dim; d++)
+    Frame fa = {0};
+    Frame fb = {0};
+    fa.data = (void *)a;
+    fb.data = (void *)b;
+    fa.width = dim;
+    fb.width = dim;
+    fa.height = 1;
+    fb.height = 1;
+    fa.is_double = 1;
+    fb.is_double = 1;
+    fa.is_borrowed = 1;
+    fb.is_borrowed = 1;
+    return framedist(&fa, &fb);
+}
+
+/**
+ * wasm_knn_populate_members() - Map dataset frames to home clusters and sort by radius.
+ * @h:              Active WasmHandle containing cluster assignments.
+ * @model:          Target KnnModel being populated.
+ * @dataset_points: Contiguous array of frame coordinates [total_frames * ndim].
+ * @total_frames:   Total number of dataset frames.
+ * @ndim:           Dimensionality of coordinate vectors.
+ *
+ * Return: 0 on success, -1 on allocation failure.
+ */
+static int wasm_knn_populate_members(
+    const WasmHandle *h,
+    KnnModel         *model,
+    const double     *dataset_points,
+    long              total_frames,
+    int               ndim)
+{
+    int M = model->num_clusters;
+    for (long i = 0; i < total_frames; i++)
     {
-        double diff = a[d] - b[d];
-        sum += diff * diff;
+        const double *f_coords = &dataset_points[(size_t)i * (size_t)ndim];
+        int home_c = -1;
+        double r_anchor = -1.0;
+
+        if (h->state.assignments != NULL && i < (long)h->current_frame_id && i < h->maxnbfr)
+        {
+            home_c = h->state.assignments[i];
+        }
+
+        if (home_c < 0 || home_c >= M)
+        {
+            double min_d = 1e30;
+            int best_c = 0;
+            for (int c = 0; c < M; c++)
+            {
+                double d = wasm_knn_calc_dist(f_coords, model->clusters[c].anchor_data, ndim);
+                if (d < min_d)
+                {
+                    min_d = d;
+                    best_c = c;
+                }
+            }
+            home_c = best_c;
+            r_anchor = min_d;
+        }
+        else
+        {
+            r_anchor = wasm_knn_calc_dist(f_coords, model->clusters[home_c].anchor_data, ndim);
+        }
+
+        model->frame_cluster_map[i] = home_c;
+        model->frame_r_anchor[i] = (float)r_anchor;
+
+        KnnCluster *cl = &model->clusters[home_c];
+        if (cl->num_members >= cl->capacity)
+        {
+            cl->capacity *= 2;
+            MemberMeta *new_mem = (MemberMeta *)realloc(
+                cl->members, (size_t)cl->capacity * sizeof(MemberMeta));
+            if (new_mem == NULL)
+            {
+                return -1;
+            }
+            cl->members = new_mem;
+        }
+
+        cl->members[cl->num_members].frame_id = (uint32_t)i;
+        cl->members[cl->num_members].r_anchor = (float)r_anchor;
+        cl->num_members++;
+        if (r_anchor > cl->radius)
+        {
+            cl->radius = r_anchor;
+        }
     }
-    return sqrt(sum);
+
+    for (int c = 0; c < M; c++)
+    {
+        if (model->clusters[c].num_members > 1)
+        {
+            qsort(model->clusters[c].members, (size_t)model->clusters[c].num_members,
+                  sizeof(MemberMeta), knn_compare_member_meta_radii);
+        }
+    }
+    return 0;
 }
 
 /**
@@ -147,72 +247,9 @@ int wasm_knn_run_search(
         }
     }
 
-    /* Assign each dataset frame to its home cluster and compute anchor distances */
-    for (long i = 0; i < total_frames; i++)
+    if (wasm_knn_populate_members(h, &model, dataset_points, total_frames, ndim) != 0)
     {
-        const double *f_coords = &dataset_points[i * ndim];
-        int home_c = -1;
-
-        if (h->state.assignments != NULL &&
-            i < (long)h->current_frame_id && i < h->maxnbfr)
-        {
-            home_c = h->state.assignments[i];
-        }
-
-        /* Fallback: find nearest cluster if assignment is missing or out of range */
-        if (home_c < 0 || home_c >= M)
-        {
-            double min_d = 1e30;
-            int best_c = 0;
-            for (int c = 0; c < M; c++)
-            {
-                double d = wasm_knn_calc_dist(f_coords, model.clusters[c].anchor_data, ndim);
-                if (d < min_d)
-                {
-                    min_d = d;
-                    best_c = c;
-                }
-            }
-            home_c = best_c;
-        }
-
-        double r_anchor = wasm_knn_calc_dist(f_coords, model.clusters[home_c].anchor_data, ndim);
-        model.frame_cluster_map[i] = home_c;
-        model.frame_r_anchor[i] = (float)r_anchor;
-
-        KnnCluster *cl = &model.clusters[home_c];
-        if (cl->num_members >= cl->capacity)
-        {
-            cl->capacity *= 2;
-            MemberMeta *new_mem = (MemberMeta *)realloc(
-                cl->members, (size_t)cl->capacity * sizeof(MemberMeta));
-            if (new_mem == NULL)
-            {
-                goto cleanup_model_alloc;
-            }
-            cl->members = new_mem;
-        }
-
-        cl->members[cl->num_members].frame_id = (uint32_t)i;
-        cl->members[cl->num_members].r_anchor = (float)r_anchor;
-        cl->num_members++;
-
-        if (r_anchor > cl->radius)
-        {
-            cl->radius = r_anchor;
-        }
-    } // for (long i = 0; i < total_frames; i++)
-
-    /* Sort each cluster's members array by ascending r_anchor for O(log N) binary search */
-    for (int c = 0; c < M; c++)
-    {
-        if (model.clusters[c].num_members > 1)
-        {
-            qsort(model.clusters[c].members,
-                  (size_t)model.clusters[c].num_members,
-                  sizeof(MemberMeta),
-                  knn_compare_member_meta_radii);
-        }
+        goto cleanup_model_alloc;
     }
 
     model.anchor_ptrs = (const void **)malloc((size_t)M * sizeof(const void *));
@@ -258,7 +295,7 @@ int wasm_knn_run_search(
     memset(&telemetry, 0, sizeof(KnnTelemetry));
 
     int status = knn_run_search(&config, &model, &results, &telemetry);
-    if (status != 0)
+    if (status != 0 || results.indices == NULL || results.distances == NULL)
     {
         knn_results_free(&results);
         goto cleanup_model_alloc;

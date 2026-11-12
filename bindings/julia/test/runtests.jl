@@ -34,11 +34,21 @@ using GRIC
         @test anc[2, :] == [5.0, 0.0, 0.0, 0.0]
     end
 
-    @testset "Batch Feed" begin
-        c = Clusterer(2; rlim = 0.5)
+    @testset "Batch Feed & Float32 & Views" begin
+        c = Clusterer(2, 0.5; max_clusters = 16)
         X = [0.0 0.0; 10.0 10.0]
         ids = feed_batch!(c, X)
         @test ids == [0, 1]
         @test num_clusters(c) == 2
+
+        M32 = Float32[0.05 10.05; 0.05 10.05]
+        @test feed!(c, @view M32[:, 1]) == 0
+        @test feed!(c, @view M32[:, 2]) == 1
+
+        X32 = Float32[0.02 0.02; 10.02 10.02]
+        @test feed_batch!(c, X32) == [0, 1]
+        mc = member_counts(c)
+        @test length(mc) == 2
+        @test mc[1] >= 3 && mc[2] >= 3
     end
 end

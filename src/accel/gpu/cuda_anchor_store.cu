@@ -36,6 +36,8 @@
         }                                                                     \
     } while (0)
 
+#define ANCHOR_STAGE_SLOTS 64
+
 struct GpuAnchorStore
 {
     int             max_clusters;
@@ -48,6 +50,12 @@ struct GpuAnchorStore
 
     float          *d_anchors;
     float          *d_anchor_norms;
+
+    cudaStream_t    upload_stream;
+    cudaEvent_t     norms_ready_event;
+    int             has_norms_event;
+    int             stage_cursor;
+    int             stage_wrapped;
 
     cudaStream_t    streams[2];
     float          *d_frames[2];
@@ -282,20 +290,26 @@ GpuAnchorStore *gpu_anchor_store_create(
         free(store);
         return NULL;
     }
-    cublasSetMathMode(store->cublas, CUBLAS_TF32_TENSOR_OP_MATH);
+    cublasSetMathMode(store->cublas, CUBLAS_DEFAULT_MATH);
 
     size_t anc_bytes = (size_t)store->max_clusters * (size_t)store->dim * sizeof(float);
     size_t anc_norms_bytes = (size_t)store->max_clusters * sizeof(float);
+    size_t stage_slots = (store->max_clusters < ANCHOR_STAGE_SLOTS)
+        ? (size_t)store->max_clusters
+        : (size_t)ANCHOR_STAGE_SLOTS;
+    size_t stage_bytes = stage_slots * (size_t)store->dim * sizeof(float);
     size_t frames_bytes = (size_t)store->max_batch_size * (size_t)store->dim * sizeof(float);
     size_t frame_norms_bytes = (size_t)store->max_batch_size * sizeof(float);
     size_t p_bytes = (size_t)store->max_batch_size * (size_t)store->max_clusters * sizeof(float);
     size_t best_cl_bytes = (size_t)store->max_batch_size * sizeof(int);
     size_t best_dist_bytes = (size_t)store->max_batch_size * sizeof(float);
 
-    if (cudaMalloc((void **)&store->d_anchors, anc_bytes) != cudaSuccess ||
-        cudaMalloc((void **)&store->d_anchor_norms, anc_norms_bytes) != cudaSuccess ||
-        cudaMallocHost((void **)&store->h_anchor_staging, (size_t)store->dim * sizeof(float))
+    if (cudaStreamCreateWithFlags(&store->upload_stream, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaEventCreateWithFlags(&store->norms_ready_event, cudaEventDisableTiming)
             != cudaSuccess ||
+        cudaMalloc((void **)&store->d_anchors, anc_bytes) != cudaSuccess ||
+        cudaMalloc((void **)&store->d_anchor_norms, anc_norms_bytes) != cudaSuccess ||
+        cudaMallocHost((void **)&store->h_anchor_staging, stage_bytes) != cudaSuccess ||
         cudaMalloc((void **)&store->d_top_cl, (size_t)store->max_batch_size * 32 * sizeof(int))
             != cudaSuccess ||
         cudaMalloc((void **)&store->d_top_dist, (size_t)store->max_batch_size * 32 * sizeof(float))
@@ -307,7 +321,7 @@ GpuAnchorStore *gpu_anchor_store_create(
 
     for (int s = 0; s < 2; s++)
     {
-        if (cudaStreamCreate(&store->streams[s]) != cudaSuccess ||
+        if (cudaStreamCreateWithFlags(&store->streams[s], cudaStreamNonBlocking) != cudaSuccess ||
             cudaMalloc((void **)&store->d_frames[s], frames_bytes) != cudaSuccess ||
             cudaMalloc((void **)&store->d_frame_norms[s], frame_norms_bytes) != cudaSuccess ||
             cudaMalloc((void **)&store->d_P[s], p_bytes) != cudaSuccess ||
@@ -333,6 +347,27 @@ void gpu_anchor_store_destroy(
         return;
     }
 
+    int prev_dev = -1;
+    (void)cudaGetDevice(&prev_dev);
+    (void)cudaSetDevice(store->device_id);
+
+    /* Synchronize all streams before releasing pinned host and device buffers */
+    if (store->upload_stream != NULL)
+    {
+        (void)cudaStreamSynchronize(store->upload_stream);
+    }
+    for (int s = 0; s < 2; s++)
+    {
+        if (store->streams[s] != NULL)
+        {
+            (void)cudaStreamSynchronize(store->streams[s]);
+        }
+    }
+
+    if (store->h_anchor_staging != NULL)
+    {
+        cudaFreeHost(store->h_anchor_staging);
+    }
     if (store->d_anchors != NULL)
     {
         cudaFree(store->d_anchors);
@@ -341,13 +376,21 @@ void gpu_anchor_store_destroy(
     {
         cudaFree(store->d_anchor_norms);
     }
-    if (store->h_anchor_staging != NULL)
-    {
-        cudaFreeHost(store->h_anchor_staging);
-    }
 
     for (int s = 0; s < 2; s++)
     {
+        if (store->h_frames_pinned[s] != NULL)
+        {
+            cudaFreeHost(store->h_frames_pinned[s]);
+        }
+        if (store->h_best_cl_pinned[s] != NULL)
+        {
+            cudaFreeHost(store->h_best_cl_pinned[s]);
+        }
+        if (store->h_best_dist_pinned[s] != NULL)
+        {
+            cudaFreeHost(store->h_best_dist_pinned[s]);
+        }
         if (store->d_frames[s] != NULL)
         {
             cudaFree(store->d_frames[s]);
@@ -368,24 +411,20 @@ void gpu_anchor_store_destroy(
         {
             cudaFree(store->d_best_dist[s]);
         }
-        if (store->h_frames_pinned[s] != NULL)
-        {
-            cudaFreeHost(store->h_frames_pinned[s]);
-        }
-        if (store->h_best_cl_pinned[s] != NULL)
-        {
-            cudaFreeHost(store->h_best_cl_pinned[s]);
-        }
-        if (store->h_best_dist_pinned[s] != NULL)
-        {
-            cudaFreeHost(store->h_best_dist_pinned[s]);
-        }
         if (store->streams[s] != NULL)
         {
             cudaStreamDestroy(store->streams[s]);
         }
     }
 
+    if (store->norms_ready_event != NULL)
+    {
+        cudaEventDestroy(store->norms_ready_event);
+    }
+    if (store->upload_stream != NULL)
+    {
+        cudaStreamDestroy(store->upload_stream);
+    }
     if (store->d_top_cl != NULL)
     {
         cudaFree(store->d_top_cl);
@@ -399,6 +438,11 @@ void gpu_anchor_store_destroy(
         cublasDestroy(store->cublas);
     }
 
+    if (prev_dev >= 0 && prev_dev != store->device_id)
+    {
+        (void)cudaSetDevice(prev_dev);
+    }
+
     free(store);
 }
 
@@ -407,8 +451,22 @@ void gpu_anchor_store_reset(
 {
     if (store != NULL)
     {
+        if (store->upload_stream != NULL)
+        {
+            (void)cudaStreamSynchronize(store->upload_stream);
+        }
+        for (int s = 0; s < 2; s++)
+        {
+            if (store->streams[s] != NULL)
+            {
+                (void)cudaStreamSynchronize(store->streams[s]);
+            }
+        }
         store->num_clusters = 0;
         store->num_clusters_norms = 0;
+        store->has_norms_event = 0;
+        store->stage_cursor = 0;
+        store->stage_wrapped = 0;
     }
 }
 
@@ -458,7 +516,16 @@ int gpu_anchor_store_append_anchor(
 
     int idx = store->num_clusters;
     int D = store->dim;
-    float *h_vec = store->h_anchor_staging;
+    int stage_cap = (store->max_clusters < ANCHOR_STAGE_SLOTS)
+        ? store->max_clusters
+        : ANCHOR_STAGE_SLOTS;
+
+    if (store->stage_cursor == 0 && store->stage_wrapped)
+    {
+        CUDA_CHECK(cudaStreamSynchronize(store->upload_stream));
+    }
+
+    float *h_vec = store->h_anchor_staging + (size_t)store->stage_cursor * (size_t)D;
 
     if (is_double)
     {
@@ -475,10 +542,48 @@ int gpu_anchor_store_append_anchor(
     }
 
     float *d_dst = store->d_anchors + (size_t)idx * (size_t)D;
-    CUDA_CHECK(cudaMemcpy(d_dst, h_vec, (size_t)D * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpyAsync(
+        d_dst, h_vec, (size_t)D * sizeof(float),
+        cudaMemcpyHostToDevice, store->upload_stream));
+
+    store->stage_cursor++;
+    if (store->stage_cursor >= stage_cap)
+    {
+        store->stage_cursor = 0;
+        store->stage_wrapped = 1;
+    }
 
     store->num_clusters++;
     return idx;
+}
+
+static int gpu_anchor_store_sync_norms_to_stream(
+    GpuAnchorStore *store,
+    cudaStream_t    target_stream)
+{
+    int D = store->dim;
+
+    if (store->num_clusters > store->num_clusters_norms)
+    {
+        int new_k = store->num_clusters - store->num_clusters_norms;
+        int threads = 128;
+        int blocks = (new_k + (threads / 32) - 1) / (threads / 32);
+        compute_norms_kernel<<<blocks, threads, 0, store->upload_stream>>>(
+            store->d_anchors + (size_t)store->num_clusters_norms * (size_t)D,
+            new_k, D,
+            store->d_anchor_norms + store->num_clusters_norms);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaEventRecord(store->norms_ready_event, store->upload_stream));
+        store->has_norms_event = 1;
+        store->num_clusters_norms = store->num_clusters;
+    }
+
+    if (store->has_norms_event)
+    {
+        CUDA_CHECK(cudaStreamWaitEvent(target_stream, store->norms_ready_event, 0));
+    }
+
+    return 0;
 }
 
 int gpu_anchor_store_async_find_nearest(
@@ -500,18 +605,10 @@ int gpu_anchor_store_async_find_nearest(
         return -1;
     }
 
-    /* Batch compute missing anchor norms on device */
-    if (store->num_clusters > store->num_clusters_norms)
+    /* Compute missing anchor norms on upload_stream and synchronize both slots via event */
+    if (gpu_anchor_store_sync_norms_to_stream(store, store->streams[slot]) != 0)
     {
-        int new_k = store->num_clusters - store->num_clusters_norms;
-        int threads = 128;
-        int blocks = (new_k + (threads / 32) - 1) / (threads / 32);
-        compute_norms_kernel<<<blocks, threads, 0, store->streams[slot]>>>(
-            store->d_anchors + (size_t)store->num_clusters_norms * (size_t)D,
-            new_k, D,
-            store->d_anchor_norms + store->num_clusters_norms);
-        CUDA_CHECK(cudaGetLastError());
-        store->num_clusters_norms = store->num_clusters;
+        return -1;
     }
 
     /* Asynchronous H2D transfer */
@@ -697,18 +794,10 @@ int gpu_anchor_store_find_top_m(
         return -1;
     }
 
-    /* Batch compute missing anchor norms on device */
-    if (store->num_clusters > store->num_clusters_norms)
+    /* Synchronize missing anchor uploads and norms onto streams[0] */
+    if (gpu_anchor_store_sync_norms_to_stream(store, store->streams[0]) != 0)
     {
-        int new_k = store->num_clusters - store->num_clusters_norms;
-        int threads = 128;
-        int blocks = (new_k + (threads / 32) - 1) / (threads / 32);
-        compute_norms_kernel<<<blocks, threads>>>(
-            store->d_anchors + (size_t)store->num_clusters_norms * (size_t)D,
-            new_k, D,
-            store->d_anchor_norms + store->num_clusters_norms);
-        CUDA_CHECK(cudaGetLastError());
-        store->num_clusters_norms = store->num_clusters;
+        return -1;
     }
 
     float *h_f = store->h_frames_pinned[0];
@@ -726,20 +815,21 @@ int gpu_anchor_store_find_top_m(
         memcpy(h_f, host_queries, (size_t)B * (size_t)D * sizeof(float));
     }
 
-    CUDA_CHECK(cudaMemcpy(store->d_frames[0], h_f, (size_t)B * (size_t)D * sizeof(float),
-                          cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpyAsync(
+        store->d_frames[0], h_f, (size_t)B * (size_t)D * sizeof(float),
+        cudaMemcpyHostToDevice, store->streams[0]));
 
     {
         int threads = 128;
         int blocks = (B + (threads / 32) - 1) / (threads / 32);
-        compute_norms_kernel<<<blocks, threads>>>(store->d_frames[0], B, D,
-                                                  store->d_frame_norms[0]);
+        compute_norms_kernel<<<blocks, threads, 0, store->streams[0]>>>(
+            store->d_frames[0], B, D, store->d_frame_norms[0]);
         CUDA_CHECK(cudaGetLastError());
     }
 
     float alpha = 1.0f;
     float beta = 0.0f;
-    CUBLAS_CHECK(cublasSetStream(store->cublas, NULL));
+    CUBLAS_CHECK(cublasSetStream(store->cublas, store->streams[0]));
     CUBLAS_CHECK(cublasSgemm(store->cublas, CUBLAS_OP_T, CUBLAS_OP_N,
                              K, B, D,
                              &alpha,
@@ -752,17 +842,20 @@ int gpu_anchor_store_find_top_m(
         int threads = 128;
         int warps_per_block = threads / 32;
         int blocks = (B + warps_per_block - 1) / warps_per_block;
-        top_m_distance_kernel<<<blocks, threads>>>(
+        top_m_distance_kernel<<<blocks, threads, 0, store->streams[0]>>>(
             store->d_frame_norms[0], store->d_anchor_norms, store->d_P[0],
             store->d_top_cl, store->d_top_dist,
             B, K, m);
         CUDA_CHECK(cudaGetLastError());
     }
 
-    CUDA_CHECK(cudaMemcpy(out_cl_indices, store->d_top_cl, (size_t)B * (size_t)m * sizeof(int),
-                          cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(out_cl_dists, store->d_top_dist, (size_t)B * (size_t)m * sizeof(float),
-                          cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpyAsync(
+        out_cl_indices, store->d_top_cl, (size_t)B * (size_t)m * sizeof(int),
+        cudaMemcpyDeviceToHost, store->streams[0]));
+    CUDA_CHECK(cudaMemcpyAsync(
+        out_cl_dists, store->d_top_dist, (size_t)B * (size_t)m * sizeof(float),
+        cudaMemcpyDeviceToHost, store->streams[0]));
+    CUDA_CHECK(cudaStreamSynchronize(store->streams[0]));
 
     return 0;
 }
@@ -781,6 +874,11 @@ int gpu_anchor_store_get_anchors_host(
     if (count <= 0)
     {
         return 0;
+    }
+
+    if (store->upload_stream != NULL)
+    {
+        CUDA_CHECK(cudaStreamSynchronize(store->upload_stream));
     }
 
     size_t bytes = (size_t)count * (size_t)store->dim * sizeof(float);

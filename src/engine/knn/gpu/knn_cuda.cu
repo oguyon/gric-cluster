@@ -174,7 +174,7 @@ static __global__ void update_topk_kernel(
     tau = __shfl_sync(0xffffffff, tau, 0);
 
     int g_q = q_start + q;
-    float q_norm = d_Q_norms[g_q];
+    float q_norm = d_Q_norms[q];
     const float *p_row = d_P + (size_t)q * (size_t)B_c;
 
     for (int c_base = 0; c_base < B_c; c_base += 32)
@@ -391,19 +391,19 @@ int knn_cuda_run_search(
 
     float  *d_C = NULL;
     float  *d_C_norms = NULL;
-    float  *d_Q = NULL;
-    float  *d_Q_norms = NULL;
+    float  *d_Q_slot[2] = {NULL, NULL};
+    float  *d_Q_norms_slot[2] = {NULL, NULL};
     float  *d_P[2] = {NULL, NULL};
     float  *d_topk_dist_sq[2] = {NULL, NULL};
     int    *d_topk_indices[2] = {NULL, NULL};
     double *d_out_dists[2] = {NULL, NULL};
     int    *d_out_indices[2] = {NULL, NULL};
+    float  *host_query_batch[2] = {NULL, NULL};
     double *host_out_dists[2] = {NULL, NULL};
     int    *host_out_indices[2] = {NULL, NULL};
     float  *host_cand_fp32 = NULL;
     int     host_cand_is_pinned = 0;
-    float  *host_query_fp32 = NULL;
-    int     host_query_is_pinned = 0;
+    void   *frame_scratch = NULL;
     cudaStream_t streams[2] = {NULL, NULL};
     int     batch_lens[2] = {0, 0};
     long    batch_starts[2] = {0, 0};
@@ -434,7 +434,6 @@ int knn_cuda_run_search(
     }
 
     size_t cand_matrix_bytes = (size_t)N_cand * (size_t)D * sizeof(float);
-    size_t query_matrix_bytes = (size_t)N_query * (size_t)D * sizeof(float);
 
     cublasHandle_t cublas_handle = NULL;
     KnnModel *mut_model = (KnnModel *)model;
@@ -452,24 +451,31 @@ int knn_cuda_run_search(
     }
     else
     {
-        if (mut_model->gpu_bf_cublas_handle != NULL)
+        if (mut_model->gpu_bf_cublas_handle != NULL ||
+            mut_model->gpu_d_C != NULL ||
+            mut_model->gpu_d_C_norms != NULL)
         {
-            cublasDestroy((cublasHandle_t)mut_model->gpu_bf_cublas_handle);
-            mut_model->gpu_bf_cublas_handle = NULL;
-        }
-        if (mut_model->gpu_d_C != NULL)
-        {
-            cudaFree(mut_model->gpu_d_C);
-            mut_model->gpu_d_C = NULL;
-        }
-        if (mut_model->gpu_d_C_norms != NULL)
-        {
-            cudaFree(mut_model->gpu_d_C_norms);
-            mut_model->gpu_d_C_norms = NULL;
+            (void)cudaSetDevice(mut_model->gpu_bf_device_id);
+            if (mut_model->gpu_bf_cublas_handle != NULL)
+            {
+                cublasDestroy((cublasHandle_t)mut_model->gpu_bf_cublas_handle);
+                mut_model->gpu_bf_cublas_handle = NULL;
+            }
+            if (mut_model->gpu_d_C != NULL)
+            {
+                cudaFree(mut_model->gpu_d_C);
+                mut_model->gpu_d_C = NULL;
+            }
+            if (mut_model->gpu_d_C_norms != NULL)
+            {
+                cudaFree(mut_model->gpu_d_C_norms);
+                mut_model->gpu_d_C_norms = NULL;
+            }
+            CUDA_CHECK(cudaSetDevice(config->gpu_device_id));
         }
 
         CUBLAS_CHECK(cublasCreate(&cublas_handle));
-        cublasSetMathMode(cublas_handle, CUBLAS_TF32_TENSOR_OP_MATH);
+        cublasSetMathMode(cublas_handle, CUBLAS_DEFAULT_MATH);
 
         CUDA_CHECK(cudaMalloc((void **)&d_C, cand_matrix_bytes));
         CUDA_CHECK(cudaMalloc((void **)&d_C_norms, (size_t)N_cand * sizeof(float)));
@@ -541,11 +547,17 @@ int knn_cuda_run_search(
             }
             cand_reader_opened = 1;
 
-            void *frame_scratch = malloc((size_t)D * (model->is_double ? sizeof(double) :
-                                                                         sizeof(float)));
+            frame_scratch = malloc((size_t)D * (model->is_double ? sizeof(double) : sizeof(float)));
+            if (frame_scratch == NULL)
+            {
+                goto cleanup;
+            }
             for (long i = 0; i < N_cand; i++)
             {
-                knn_reader_read_frame(&cand_reader, i, frame_scratch);
+                if (knn_reader_read_frame(&cand_reader, i, frame_scratch) != 0)
+                {
+                    goto cleanup;
+                }
                 float *dst = host_cand_fp32 + (size_t)i * (size_t)D;
                 if (model->is_double)
                 {
@@ -561,6 +573,7 @@ int knn_cuda_run_search(
                 }
             }
             free(frame_scratch);
+            frame_scratch = NULL;
             CUDA_CHECK(cudaMemcpy(d_C, host_cand_fp32, cand_matrix_bytes,
                                   cudaMemcpyHostToDevice));
             if (host_cand_is_pinned)
@@ -589,77 +602,35 @@ int knn_cuda_run_search(
         mut_model->gpu_bf_device_id = config->gpu_device_id;
     } // else (!is_bf_cached)
 
-    /* Setup query vectors */
-    if (!is_cross_dataset)
+    /* Open streaming query reader for cross-dataset queries */
+    if (is_cross_dataset)
     {
-        d_Q = d_C;
-        d_Q_norms = d_C_norms;
-    }
-    else
-    {
-        CUDA_CHECK(cudaMalloc((void **)&d_Q, query_matrix_bytes));
-        CUDA_CHECK(cudaMalloc((void **)&d_Q_norms, (size_t)N_query * sizeof(float)));
-
-        if (cudaMallocHost((void **)&host_query_fp32, query_matrix_bytes) == cudaSuccess)
-        {
-            host_query_is_pinned = 1;
-        }
-        else
-        {
-            host_query_fp32 = (float *)malloc(query_matrix_bytes);
-        }
-        if (host_query_fp32 == NULL)
-        {
-            goto cleanup;
-        }
         if (knn_reader_open(&query_reader, config->query_data_path, N_query,
                             q_w, q_h, model->is_double) != 0)
         {
             goto cleanup;
         }
         query_reader_opened = 1;
-
-        void *frame_scratch = malloc((size_t)D * (model->is_double ? sizeof(double) :
-                                                                     sizeof(float)));
-        for (long i = 0; i < N_query; i++)
+        frame_scratch = malloc((size_t)D * (model->is_double ? sizeof(double) : sizeof(float)));
+        if (frame_scratch == NULL)
         {
-            knn_reader_read_frame(&query_reader, i, frame_scratch);
-            float *dst = host_query_fp32 + (size_t)i * (size_t)D;
-            if (model->is_double)
-            {
-                const double *s = (const double *)frame_scratch;
-                for (long d = 0; d < D; d++)
-                {
-                    dst[d] = (float)s[d];
-                }
-            }
-            else
-            {
-                memcpy(dst, frame_scratch, (size_t)D * sizeof(float));
-            }
+            goto cleanup;
         }
-        free(frame_scratch);
-        CUDA_CHECK(cudaMemcpy(d_Q, host_query_fp32, query_matrix_bytes, cudaMemcpyHostToDevice));
-        if (host_query_is_pinned)
-        {
-            cudaFreeHost(host_query_fp32);
-        }
-        else
-        {
-            free(host_query_fp32);
-        }
-        host_query_fp32 = NULL;
-        host_query_is_pinned = 0;
-
-        int threads = 256;
-        int blocks = (int)((N_query + (threads / 32) - 1) / (threads / 32));
-        compute_l2_norms_kernel<<<blocks, threads>>>(d_Q, (int)N_query, (int)D, d_Q_norms);
-        CUDA_CHECK(cudaGetLastError());
     }
 
     for (int s = 0; s < 2; s++)
     {
         CUDA_CHECK(cudaStreamCreate(&streams[s]));
+
+        if (is_cross_dataset)
+        {
+            CUDA_CHECK(cudaMalloc((void **)&d_Q_slot[s],
+                                  (size_t)B_q_max * (size_t)D * sizeof(float)));
+            CUDA_CHECK(cudaMalloc((void **)&d_Q_norms_slot[s],
+                                  (size_t)B_q_max * sizeof(float)));
+            CUDA_CHECK(cudaMallocHost((void **)&host_query_batch[s],
+                                      (size_t)B_q_max * (size_t)D * sizeof(float)));
+        }
 
         CUDA_CHECK(cudaMalloc((void **)&d_P[s],
                               (size_t)B_q_max * (size_t)B_c_max * sizeof(float)));
@@ -735,7 +706,53 @@ int knn_cuda_run_search(
             CUDA_CHECK(cudaGetLastError());
         }
 
-        const float *cur_d_Q = d_Q + (size_t)q_start * (size_t)D;
+        const float *cur_d_Q = NULL;
+        const float *cur_d_Q_norms = NULL;
+
+        if (is_cross_dataset)
+        {
+            for (int i = 0; i < cur_Bq; i++)
+            {
+                if (knn_reader_read_frame(&query_reader, q_start + i, frame_scratch) != 0)
+                {
+                    goto cleanup;
+                }
+                float *dst = host_query_batch[slot] + (size_t)i * (size_t)D;
+                if (model->is_double)
+                {
+                    const double *s = (const double *)frame_scratch;
+                    for (long d = 0; d < D; d++)
+                    {
+                        dst[d] = (float)s[d];
+                    }
+                }
+                else
+                {
+                    memcpy(dst, frame_scratch, (size_t)D * sizeof(float));
+                }
+            }
+
+            CUDA_CHECK(cudaMemcpyAsync(
+                d_Q_slot[slot], host_query_batch[slot],
+                (size_t)cur_Bq * (size_t)D * sizeof(float),
+                cudaMemcpyHostToDevice, streams[slot]));
+
+            {
+                int threads = 256;
+                int blocks = (cur_Bq + (threads / 32) - 1) / (threads / 32);
+                compute_l2_norms_kernel<<<blocks, threads, 0, streams[slot]>>>(
+                    d_Q_slot[slot], cur_Bq, (int)D, d_Q_norms_slot[slot]);
+                CUDA_CHECK(cudaGetLastError());
+            }
+
+            cur_d_Q = d_Q_slot[slot];
+            cur_d_Q_norms = d_Q_norms_slot[slot];
+        }
+        else
+        {
+            cur_d_Q = d_C + (size_t)q_start * (size_t)D;
+            cur_d_Q_norms = d_C_norms + q_start;
+        }
 
         for (long c_start = 0; c_start < N_cand; c_start += B_c_max)
         {
@@ -760,7 +777,7 @@ int knn_cuda_run_search(
                 int warps_per_block = BRUTEFORCE_WARPS_PER_BLOCK;
                 int blocks = (cur_Bq + warps_per_block - 1) / warps_per_block;
                 update_topk_kernel<<<blocks, threads, 0, streams[slot]>>>(
-                    d_Q_norms, d_C_norms, d_P[slot],
+                    cur_d_Q_norms, d_C_norms, d_P[slot],
                     d_topk_dist_sq[slot], d_topk_indices[slot],
                     (int)q_start, cur_Bq,
                     (int)c_start, cur_Bc,
@@ -859,6 +876,18 @@ int knn_cuda_run_search(
 cleanup:
     for (int s = 0; s < 2; s++)
     {
+        if (streams[s] != NULL)
+        {
+            (void)cudaStreamSynchronize(streams[s]);
+        }
+    }
+
+    for (int s = 0; s < 2; s++)
+    {
+        if (host_query_batch[s] != NULL)
+        {
+            cudaFreeHost(host_query_batch[s]);
+        }
         if (host_out_indices[s] != NULL)
         {
             cudaFreeHost(host_out_indices[s]);
@@ -866,6 +895,14 @@ cleanup:
         if (host_out_dists[s] != NULL)
         {
             cudaFreeHost(host_out_dists[s]);
+        }
+        if (d_Q_norms_slot[s] != NULL)
+        {
+            cudaFree(d_Q_norms_slot[s]);
+        }
+        if (d_Q_slot[s] != NULL)
+        {
+            cudaFree(d_Q_slot[s]);
         }
         if (d_out_indices[s] != NULL)
         {
@@ -892,17 +929,6 @@ cleanup:
             cudaStreamDestroy(streams[s]);
         }
     }
-    if (is_cross_dataset)
-    {
-        if (d_Q_norms != NULL)
-        {
-            cudaFree(d_Q_norms);
-        }
-        if (d_Q != NULL)
-        {
-            cudaFree(d_Q);
-        }
-    }
     if (mut_model->gpu_d_C == NULL)
     {
         if (d_C_norms != NULL)
@@ -925,16 +951,9 @@ cleanup:
             free(host_cand_fp32);
         }
     }
-    if (host_query_fp32 != NULL)
+    if (frame_scratch != NULL)
     {
-        if (host_query_is_pinned)
-        {
-            cudaFreeHost(host_query_fp32);
-        }
-        else
-        {
-            free(host_query_fp32);
-        }
+        free(frame_scratch);
     }
     if (cand_reader_opened)
     {
@@ -956,6 +975,36 @@ cleanup:
     return status;
 }
 
+static GpuAnchorStore *s_loc_store = NULL;
+static const KnnModel *s_loc_model = NULL;
+static const void     *s_loc_anchor0 = NULL;
+static int             s_loc_num_clusters = 0;
+static long            s_loc_dim = 0;
+static int             s_loc_device_id = 0;
+static int             s_loc_max_batch = 0;
+
+void knn_cuda_free_cached_anchor_store(
+    const KnnModel *model)
+{
+    if (s_loc_store != NULL && (model == NULL || s_loc_model == model))
+    {
+        int prev_dev = 0;
+        int got_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+        (void)cudaSetDevice(s_loc_device_id);
+        gpu_anchor_store_destroy(s_loc_store);
+        s_loc_store = NULL;
+        s_loc_model = NULL;
+        s_loc_anchor0 = NULL;
+        s_loc_num_clusters = 0;
+        s_loc_dim = 0;
+        s_loc_max_batch = 0;
+        if (got_prev && prev_dev != s_loc_device_id)
+        {
+            (void)cudaSetDevice(prev_dev);
+        }
+    }
+}
+
 int knn_cuda_locate_anchors(
     const KnnModel *model,
     const void     *host_queries,
@@ -965,7 +1014,7 @@ int knn_cuda_locate_anchors(
     int            *out_cl_indices,
     float          *out_cl_dists)
 {
-    if (model == NULL || host_queries == NULL ||
+    if (model == NULL || model->clusters == NULL || host_queries == NULL ||
         out_cl_indices == NULL || out_cl_dists == NULL)
     {
         return -1;
@@ -990,33 +1039,57 @@ int knn_cuda_locate_anchors(
         return -1;
     }
 
-    int max_batch = (B < 2048) ? B : 2048;
+    int req_batch = (B < 2048) ? B : 2048;
+    int cache_hit = (s_loc_store != NULL &&
+                     s_loc_model == model &&
+                     s_loc_anchor0 == model->clusters[0].anchor_data &&
+                     s_loc_num_clusters == K &&
+                     s_loc_dim == D &&
+                     s_loc_device_id == 0 &&
+                     s_loc_max_batch >= req_batch);
 
-    GpuAnchorStoreConfig store_cfg;
-    store_cfg.max_clusters = K;
-    store_cfg.dim = (int)D;
-    store_cfg.device_id = 0;
-    store_cfg.max_batch_size = max_batch;
-
-    GpuAnchorStore *store = gpu_anchor_store_create(&store_cfg);
-    if (store == NULL)
+    if (!cache_hit)
     {
-        return -1;
-    }
+        knn_cuda_free_cached_anchor_store(NULL);
+        (void)cudaSetDevice(0);
 
-    /* Populate anchors into GPU store */
-    for (int c = 0; c < K; c++)
-    {
-        if (model->clusters[c].anchor_data == NULL)
+        int store_batch = (B < 256) ? 256 : 2048;
+
+        GpuAnchorStoreConfig store_cfg;
+        memset(&store_cfg, 0, sizeof(store_cfg));
+        store_cfg.max_clusters = K;
+        store_cfg.dim = (int)D;
+        store_cfg.device_id = 0;
+        store_cfg.max_batch_size = store_batch;
+        store_cfg.rlim = 0.0f;
+
+        GpuAnchorStore *store = gpu_anchor_store_create(&store_cfg);
+        if (store == NULL)
         {
-            gpu_anchor_store_destroy(store);
             return -1;
         }
-        gpu_anchor_store_append_anchor(store, model->clusters[c].anchor_data,
-                                       model->is_double);
+
+        for (int c = 0; c < K; c++)
+        {
+            if (model->clusters[c].anchor_data == NULL ||
+                gpu_anchor_store_append_anchor(store, model->clusters[c].anchor_data,
+                                               model->is_double) < 0)
+            {
+                gpu_anchor_store_destroy(store);
+                return -1;
+            }
+        }
+
+        s_loc_store = store;
+        s_loc_model = model;
+        s_loc_anchor0 = model->clusters[0].anchor_data;
+        s_loc_num_clusters = K;
+        s_loc_dim = D;
+        s_loc_device_id = 0;
+        s_loc_max_batch = store_batch;
     }
 
-    /* Process query batches */
+    int max_batch = (B < s_loc_max_batch) ? B : s_loc_max_batch;
     size_t elem_size = is_double ? sizeof(double) : sizeof(float);
     int ret = 0;
 
@@ -1027,7 +1100,7 @@ int knn_cuda_locate_anchors(
         int *idx_ptr = out_cl_indices + (size_t)b_start * (size_t)m;
         float *dist_ptr = out_cl_dists + (size_t)b_start * (size_t)m;
 
-        if (gpu_anchor_store_find_top_m(store, q_ptr, cur_b, is_double, m,
+        if (gpu_anchor_store_find_top_m(s_loc_store, q_ptr, cur_b, is_double, m,
                                         idx_ptr, dist_ptr) != 0)
         {
             ret = -1;
@@ -1035,7 +1108,6 @@ int knn_cuda_locate_anchors(
         }
     }
 
-    gpu_anchor_store_destroy(store);
     return ret;
 }
 

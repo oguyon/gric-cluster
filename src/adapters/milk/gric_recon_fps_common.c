@@ -36,9 +36,9 @@ char     fps_recon_weight_mode[FUNCTION_PARAMETER_STRMAXLEN] = "uniform";
 double   fps_recon_alpha                                     = 1.0;
 uint32_t fps_recon_k                                         = 10;
 uint64_t fps_recon_max_frames                                = 0;
-char     fps_recon_out_file[FUNCTION_PARAMETER_STRMAXLEN]   = "";
+char     fps_recon_out_file[FUNCTION_PARAMETER_STRMAXLEN]    = "";
 static FILE *recon_out_fp                                    = NULL;
-static int   recon_out_is_binary                              = 0;
+static int   recon_out_is_binary                             = 0;
 static char  recon_out_buf[65536];
 
 uint64_t fps_recon_status_frames                             = 0;
@@ -50,22 +50,25 @@ int64_t  fps_recon_status_stream_lag                         = 0;
 double   fps_recon_status_memory_rss_mb                      = 0.0;
 char     fps_recon_shm_status_file[FUNCTION_PARAMETER_STRMAXLEN] = "";
 
-static GricClusterShmStatus *status_shm_ptr        = NULL;
+static GricClusterShmStatus *status_shm_ptr           = NULL;
 static char                  active_shm_path[PATH_MAX] = "";
 static struct timespec       session_start_time;
 static struct timespec       prev_fps_calc_time;
-static uint64_t              prev_fps_calc_frames  = 0;
+static uint64_t              prev_fps_calc_frames     = 0;
 
 /* Resident Target Dataset B */
-static float                *target_b_data         = NULL;
-static uint64_t              target_b_samples      = 0;
-static uint64_t              target_b_dim          = 0;
-static int                   engine_initialized    = 0;
+static float                *target_b_data            = NULL;
+static uint64_t              target_b_samples         = 0;
+static uint64_t              target_b_dim             = 0;
+static int                   engine_initialized       = 0;
 
 /* Pre-allocated per-frame scratch buffers */
-static float                *scratch_out_d         = NULL;
-static float                *scratch_weights       = NULL;
-static uint32_t              scratch_max_k         = 0;
+static float                *scratch_out_d            = NULL;
+static float                *scratch_weights          = NULL;
+static float                *scratch_indices          = NULL;
+static float                *scratch_dists            = NULL;
+static int64_t              *scratch_sidx             = NULL;
+static uint32_t              scratch_max_k            = 0;
 
 #if GRIC_HAVE_AVX512_TARGET
 /**
@@ -275,11 +278,7 @@ static float recon_calc_dist_sq(
  */
 errno_t gric_recon_fps_custom_conf_check(void)
 {
-    if (fps_recon_in_name[0] == '\0')
-    {
-        return 1;
-    }
-    if (fps_recon_target_data[0] == '\0')
+    if (fps_recon_in_name[0] == '\0' || fps_recon_target_data[0] == '\0')
     {
         return 1;
     }
@@ -313,7 +312,7 @@ errno_t gric_recon_fps_init_engine(
     long b_n = 0;
     long b_w = 0;
     long b_h = 0;
-    if (knn_reader_inspect(fps_recon_target_data, &b_n, &b_w, &b_h) != 0)
+    if (knn_reader_inspect(fps_recon_target_data, &b_n, &b_w, &b_h) != 0 || b_n <= 0)
     {
         fprintf(stderr, "Error: Failed to inspect target dataset %s\n", fps_recon_target_data);
         return 1;
@@ -345,8 +344,7 @@ errno_t gric_recon_fps_init_engine(
             fprintf(stderr, "Error: Failed reading frame %ld from %s\n",
                     ii, fps_recon_target_data);
             knn_reader_close(&b_ctx);
-            free(target_b_data);
-            target_b_data = NULL;
+            gric_recon_fps_cleanup_engine();
             return 1;
         }
     }
@@ -355,14 +353,15 @@ errno_t gric_recon_fps_init_engine(
     scratch_out_d = malloc((size_t)(target_b_dim * sizeof(float)));
     scratch_max_k = 4096;
     scratch_weights = malloc((size_t)(scratch_max_k * sizeof(float)));
+    scratch_indices = malloc((size_t)(scratch_max_k * sizeof(float)));
+    scratch_dists   = malloc((size_t)(scratch_max_k * sizeof(float)));
+    scratch_sidx    = malloc((size_t)(scratch_max_k * sizeof(int64_t)));
 
-    if (!scratch_out_d || !scratch_weights)
+    if (!scratch_out_d || !scratch_weights || !scratch_indices ||
+        !scratch_dists || !scratch_sidx)
     {
         fprintf(stderr, "Error: Out of memory for reconstruction scratch buffers\n");
-        if (scratch_out_d) { free(scratch_out_d); scratch_out_d = NULL; }
-        if (scratch_weights) { free(scratch_weights); scratch_weights = NULL; }
-        free(target_b_data);
-        target_b_data = NULL;
+        gric_recon_fps_cleanup_engine();
         return 1;
     }
 
@@ -379,21 +378,18 @@ errno_t gric_recon_fps_init_engine(
  */
 void gric_recon_fps_cleanup_engine(void)
 {
-    if (target_b_data)
-    {
-        free(target_b_data);
-        target_b_data = NULL;
-    }
-    if (scratch_out_d)
-    {
-        free(scratch_out_d);
-        scratch_out_d = NULL;
-    }
-    if (scratch_weights)
-    {
-        free(scratch_weights);
-        scratch_weights = NULL;
-    }
+    free(target_b_data);
+    target_b_data = NULL;
+    free(scratch_out_d);
+    scratch_out_d = NULL;
+    free(scratch_weights);
+    scratch_weights = NULL;
+    free(scratch_indices);
+    scratch_indices = NULL;
+    free(scratch_dists);
+    scratch_dists = NULL;
+    free(scratch_sidx);
+    scratch_sidx = NULL;
     target_b_samples = 0;
     target_b_dim = 0;
     scratch_max_k = 0;
@@ -420,7 +416,7 @@ errno_t gric_recon_fps_init_output_streams(
     if (ImageStreamIO_createIm_gpu(
             out_recon, fps_recon_out_name, 2, imsize,
             _DATATYPE_FLOAT, -1, 1, 10,
-            IMAGE_NB_SEMAPHORE, 0, CIRCULAR_BUFFER) != 0)
+            IMAGE_NB_SEMAPHORE, 0, 0) != 0)
     {
         fprintf(stderr, "Error: Failed to create output stream %s\n", fps_recon_out_name);
         return 1;
@@ -462,6 +458,120 @@ void gric_recon_fps_close_output_streams(
     if (out_recon && out_recon->used == 1)
     {
         ImageStreamIO_closeIm(out_recon);
+    }
+}
+
+/**
+ * recon_compute_weights() - Validate k-NN slots and compute normalized neighbor weights.
+ * @k_used:       Number of match slots to inspect.
+ * @out_valid_n:  Output count of valid in-bounds neighbor slots.
+ */
+static void recon_compute_weights(
+    uint32_t  k_used,
+    uint32_t *out_valid_n)
+{
+    int exact_match = -1;
+    uint32_t valid_n = 0;
+
+    for (uint32_t j = 0; j < k_used; j++)
+    {
+        scratch_weights[j] = 0.0f;
+        scratch_sidx[j] = -1;
+        float fi = scratch_indices[j];
+        float fd = scratch_dists[j];
+        if (fi < 0.0f || fd < 0.0f || !isfinite(fi) || !isfinite(fd))
+        {
+            continue;
+        }
+
+        int64_t sidx = (int64_t)llround((double)fi);
+        if (sidx < 0 || (uint64_t)sidx >= target_b_samples)
+        {
+            continue;
+        }
+
+        scratch_sidx[j] = sidx;
+        valid_n++;
+        if (exact_match < 0 && fd < 1e-9f)
+        {
+            exact_match = (int)j;
+        }
+    }
+
+    *out_valid_n = valid_n;
+    if (valid_n == 0)
+    {
+        return;
+    }
+
+    if (exact_match >= 0)
+    {
+        scratch_weights[exact_match] = 1.0f;
+        return;
+    }
+
+    if (strcmp(fps_recon_weight_mode, "idw") == 0)
+    {
+        float sum_w = 0.0f;
+        for (uint32_t j = 0; j < k_used; j++)
+        {
+            if (scratch_sidx[j] >= 0)
+            {
+                float d = fmaxf(scratch_dists[j], 1e-7f);
+                scratch_weights[j] = powf(1.0f / d, (float)fps_recon_alpha);
+                sum_w += scratch_weights[j];
+            }
+        }
+        float inv_sum = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
+        for (uint32_t j = 0; j < k_used; j++)
+        {
+            scratch_weights[j] *= inv_sum;
+        }
+        return;
+    }
+
+    float uniform_w = 1.0f / (float)valid_n;
+    for (uint32_t j = 0; j < k_used; j++)
+    {
+        if (scratch_sidx[j] >= 0)
+        {
+            scratch_weights[j] = uniform_w;
+        }
+    }
+}
+
+/**
+ * recon_write_output() - Publish scratch_out_d to SHM stream and optional output file.
+ * @out_recon: Output ImageStreamIO stream handle.
+ */
+static void recon_write_output(
+    IMAGE *out_recon)
+{
+    if (out_recon && out_recon->used == 1)
+    {
+        __atomic_store_n(&out_recon->md[0].write, 1, __ATOMIC_RELEASE);
+        memcpy(out_recon->array.raw, scratch_out_d, (size_t)(target_b_dim * sizeof(float)));
+        __atomic_store_n(&out_recon->md[0].write, 0, __ATOMIC_RELEASE);
+    }
+
+    if (recon_out_fp != NULL)
+    {
+        if (recon_out_is_binary)
+        {
+            fwrite(scratch_out_d, sizeof(float), (size_t)target_b_dim, recon_out_fp);
+        }
+        else
+        {
+            for (uint64_t d = 0; d < target_b_dim; d++)
+            {
+                fprintf(recon_out_fp, (d == target_b_dim - 1) ? "%.6f\n" : "%.6f ",
+                        (double)scratch_out_d[d]);
+            }
+        }
+        if ((fps_recon_status_frames & 63) == 0)
+        {
+            fflush(recon_out_fp);
+        }
     }
 }
 
@@ -508,131 +618,73 @@ errno_t gric_recon_fps_process_frame(
     }
 
     const float *f_matches = (const float *)raw_matches;
-    const float *f_indices = f_matches;
-    const float *f_dists   = f_matches + match_k;
+    memcpy(scratch_indices, f_matches, (size_t)k_used * sizeof(float));
+    memcpy(scratch_dists, f_matches + match_k, (size_t)k_used * sizeof(float));
 
-    /* 1. Calculate weights */
-    int exact_match = -1;
-    for (uint32_t j = 0; j < k_used; j++)
-    {
-        if (f_dists[j] < 1e-9f)
-        {
-            exact_match = (int)j;
-            break;
-        }
-    }
-
-    if (exact_match >= 0)
-    {
-        for (uint32_t j = 0; j < k_used; j++)
-        {
-            scratch_weights[j] = (j == (uint32_t)exact_match) ? 1.0f : 0.0f;
-        }
-    }
-    else if (strcmp(fps_recon_weight_mode, "idw") == 0)
-    {
-        float sum_w = 0.0f;
-        for (uint32_t j = 0; j < k_used; j++)
-        {
-            float d = fmaxf(f_dists[j], 1e-7f);
-            scratch_weights[j] = powf(1.0f / d, (float)fps_recon_alpha);
-            sum_w += scratch_weights[j];
-        }
-        float inv_sum = (sum_w > 0.0f) ? (1.0f / sum_w) : 0.0f;
-        for (uint32_t j = 0; j < k_used; j++)
-        {
-            scratch_weights[j] *= inv_sum;
-        }
-    }
-    else
-    {
-        float uniform_w = 1.0f / (float)k_used;
-        for (uint32_t j = 0; j < k_used; j++)
-        {
-            scratch_weights[j] = uniform_w;
-        }
-    }
-
-    /* 2. Vectorized accumulation: D = sum_j (w_j * B[idx_j]) */
+    uint32_t valid_n = 0;
+    recon_compute_weights(k_used, &valid_n);
     memset(scratch_out_d, 0, (size_t)(target_b_dim * sizeof(float)));
 
+    if (valid_n == 0)
+    {
+        fps_recon_status_variance = 0.0;
+        fps_recon_status_k_eff =
+            (fps_recon_status_k_eff * (double)fps_recon_status_frames) /
+            (double)(fps_recon_status_frames + 1);
+        recon_write_output(out_recon);
+        fps_recon_status_frames++;
+        return 0;
+    }
+
     for (uint32_t j = 0; j < k_used; j++)
     {
-        uint32_t idx = (uint32_t)f_indices[j];
-        if (idx < target_b_samples)
+        int64_t sidx = scratch_sidx[j];
+        if (sidx >= 0 && (uint64_t)sidx < target_b_samples && scratch_weights[j] > 0.0f)
         {
-            const float *neighbor_b = target_b_data + (idx * target_b_dim);
-            recon_accum_weighted_frame(scratch_out_d, neighbor_b,
-                                       scratch_weights[j], target_b_dim);
+            const float *nb = target_b_data + ((uint64_t)sidx * target_b_dim);
+            recon_accum_weighted_frame(scratch_out_d, nb, scratch_weights[j], target_b_dim);
         }
     }
 
-    /* 3. Compute target dispersion / variance */
     float variance = 0.0f;
+    float sum_w_sq = 0.0f;
     for (uint32_t j = 0; j < k_used; j++)
     {
-        uint32_t idx = (uint32_t)f_indices[j];
-        if (idx < target_b_samples)
+        int64_t sidx = scratch_sidx[j];
+        if (sidx >= 0 && (uint64_t)sidx < target_b_samples && scratch_weights[j] > 0.0f)
         {
-            const float *neighbor_b = target_b_data + (idx * target_b_dim);
-            float dist_sq = recon_calc_dist_sq(scratch_out_d, neighbor_b, target_b_dim);
-            variance += scratch_weights[j] * dist_sq;
+            const float *nb = target_b_data + ((uint64_t)sidx * target_b_dim);
+            variance += scratch_weights[j] * recon_calc_dist_sq(scratch_out_d, nb, target_b_dim);
+            sum_w_sq += scratch_weights[j] * scratch_weights[j];
         }
     }
     fps_recon_status_variance = (double)variance;
 
-    /* 4. Compute effective number of points averaged: k_eff = 1 / sum(w_j^2) */
-    float sum_w_sq = 0.0f;
-    for (uint32_t j = 0; j < k_used; j++)
-    {
-        sum_w_sq += scratch_weights[j] * scratch_weights[j];
-    }
-    double frame_k_eff = (sum_w_sq > 1e-12f) ? (1.0 / (double)sum_w_sq) : 1.0;
+    double frame_k_eff = (sum_w_sq > 1e-12f) ? (1.0 / (double)sum_w_sq) : 0.0;
     fps_recon_status_k_eff =
         (fps_recon_status_k_eff * (double)fps_recon_status_frames + frame_k_eff) /
         (double)(fps_recon_status_frames + 1);
 
-    /* 5. Publish reconstructed frame D to ImageStreamIO stream */
-    if (out_recon && out_recon->used == 1)
-    {
-        out_recon->md[0].write = 1;
-        memcpy(out_recon->array.raw, scratch_out_d, (size_t)(target_b_dim * sizeof(float)));
-    }
-
-    /* 5. Optionally write reconstructed vector to output file */
-    if (recon_out_fp != NULL)
-    {
-        if (recon_out_is_binary)
-        {
-            fwrite(scratch_out_d, sizeof(float), (size_t)target_b_dim, recon_out_fp);
-        }
-        else
-        {
-            for (uint64_t d = 0; d < target_b_dim; d++)
-            {
-                fprintf(recon_out_fp, (d == target_b_dim - 1) ? "%.6f\n" : "%.6f ",
-                        (double)scratch_out_d[d]);
-            }
-        }
-        if ((fps_recon_status_frames & 63) == 0)
-        {
-            fflush(recon_out_fp);
-        }
-    }
-
+    recon_write_output(out_recon);
     fps_recon_status_frames++;
     return 0;
 }
 
 /**
  * gric_recon_fps_status_init() - Map shared-memory bridge status file.
- * @instance_name:     FPS instance name.
+ * @instance_name:      FPS instance name.
  * @custom_status_path: Optional explicit status file path.
  */
 void gric_recon_fps_status_init(
     const char *instance_name,
     const char *custom_status_path)
 {
+    if (status_shm_ptr != NULL)
+    {
+        munmap(status_shm_ptr, sizeof(GricClusterShmStatus));
+        status_shm_ptr = NULL;
+    }
+
     clock_gettime(CLOCK_MONOTONIC, &session_start_time);
     clock_gettime(CLOCK_MONOTONIC, &prev_fps_calc_time);
     prev_fps_calc_frames = 0;
@@ -651,12 +703,14 @@ void gric_recon_fps_status_init(
     int fd = open(active_shm_path, O_RDWR | O_CREAT | O_TRUNC, 0666);
     if (fd < 0)
     {
+        active_shm_path[0] = '\0';
         return;
     }
 
     if (ftruncate(fd, (off_t)sizeof(GricClusterShmStatus)) != 0)
     {
         close(fd);
+        active_shm_path[0] = '\0';
         return;
     }
 
@@ -666,7 +720,7 @@ void gric_recon_fps_status_init(
 
     if (mapped == MAP_FAILED)
     {
-        status_shm_ptr = NULL;
+        active_shm_path[0] = '\0';
         return;
     }
 
@@ -743,15 +797,18 @@ void gric_recon_fps_status_update(
 
 /**
  * gric_recon_fps_status_close() - Finalize and unmap the status shared memory bridge.
- * @unlink_shm: Non-zero to remove the file from /dev/shm.
+ * @unlink_shm: Non-zero on error/unlink, 0 on clean success.
  */
 void gric_recon_fps_status_close(
     int unlink_shm)
 {
     if (status_shm_ptr != NULL)
     {
-        status_shm_ptr->status_state = (unlink_shm == 0) ? GRIC_STATUS_SUCCESS :
-                                                           GRIC_STATUS_ERROR;
+        if (status_shm_ptr->status_state != GRIC_STATUS_ERROR)
+        {
+            status_shm_ptr->status_state = (unlink_shm == 0) ? GRIC_STATUS_SUCCESS
+                                                             : GRIC_STATUS_ERROR;
+        }
         munmap(status_shm_ptr, sizeof(GricClusterShmStatus));
         status_shm_ptr = NULL;
     }

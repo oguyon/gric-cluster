@@ -6,27 +6,58 @@ Supports both single-frame real-time streaming and scikit-learn style batch proc
 """
 
 import ctypes
+import ctypes.util
+import glob
 import os
 import sys
 from typing import Optional, Union, Tuple, List
 import numpy as np
 
 
+def _platform_lib_names() -> List[str]:
+    if sys.platform == "darwin":
+        return ["libgric.dylib", "libgric.so", "gric.dll"]
+    if sys.platform == "win32":
+        return ["gric.dll", "libgric.dll", "libgric.so"]
+    return ["libgric.so", "libgric.dylib", "gric.dll"]
+
+
 def _find_libgric() -> str:
     """Locate the compiled libgric shared library."""
+    lib_names = _platform_lib_names()
+
+    env_path = os.environ.get("LIBGRIC_PATH")
+    if env_path:
+        if os.path.isfile(env_path):
+            return os.path.abspath(env_path)
+        if os.path.isdir(env_path):
+            for name in lib_names:
+                candidate = os.path.join(env_path, name)
+                if os.path.isfile(candidate):
+                    return os.path.abspath(candidate)
+        return env_path
+
     pkg_dir = os.path.dirname(os.path.abspath(__file__))
-    candidates = [
-        # In-tree build directories
-        os.path.join(pkg_dir, "..", "build", "libgric.so"),
-        os.path.join(pkg_dir, "libgric.so"),
-        os.path.join(pkg_dir, "..", "libgric.so"),
-        # System library locations
-        "libgric.so",
-    ]
-    for path in candidates:
-        if os.path.exists(path):
-            return os.path.abspath(path)
-    return "libgric.so"
+    repo_root = os.path.abspath(os.path.join(pkg_dir, ".."))
+
+    search_dirs = [os.path.join(repo_root, "build")]
+    for bdir in sorted(glob.glob(os.path.join(repo_root, "build*"))):
+        if os.path.isdir(bdir) and bdir not in search_dirs:
+            search_dirs.append(bdir)
+    search_dirs.extend([pkg_dir, repo_root])
+
+    for directory in search_dirs:
+        for name in lib_names:
+            for rel in (name, os.path.join("Release", name), os.path.join("Debug", name)):
+                candidate = os.path.join(directory, rel)
+                if os.path.isfile(candidate):
+                    return os.path.abspath(candidate)
+
+    found = ctypes.util.find_library("gric")
+    if found:
+        return found
+
+    return lib_names[0]
 
 
 class _GricClusterConfig(ctypes.Structure):
@@ -60,6 +91,7 @@ class _LibGric:
     def __init__(self, lib_path: Optional[str] = None):
         if lib_path is None:
             lib_path = _find_libgric()
+        self.lib_path = lib_path
         self.lib = ctypes.CDLL(lib_path)
 
         # Function signatures
@@ -85,10 +117,25 @@ class _LibGric:
             ctypes.POINTER(ctypes.c_int64),
         ]
 
+        self.lib.gric_cluster_feed_frame_f32.restype = ctypes.c_int
+        self.lib.gric_cluster_feed_frame_f32.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_int64),
+        ]
+
         self.lib.gric_cluster_feed_batch.restype = ctypes.c_int
         self.lib.gric_cluster_feed_batch.argtypes = [
             ctypes.c_void_p,
             ctypes.POINTER(ctypes.c_double),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_int64),
+        ]
+
+        self.lib.gric_cluster_feed_batch_f32.restype = ctypes.c_int
+        self.lib.gric_cluster_feed_batch_f32.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
             ctypes.c_size_t,
             ctypes.POINTER(ctypes.c_int64),
         ]
@@ -128,8 +175,16 @@ class _LibGric:
 
     @classmethod
     def get(cls, lib_path: Optional[str] = None) -> "_LibGric":
+        if lib_path is not None:
+            resolved = os.path.abspath(lib_path) if os.path.exists(lib_path) else lib_path
+            if cls._instance is not None and cls._instance.lib_path == resolved:
+                return cls._instance
+            inst = cls(resolved)
+            if cls._instance is None:
+                cls._instance = inst
+            return inst
         if cls._instance is None:
-            cls._instance = cls(lib_path)
+            cls._instance = cls(None)
         return cls._instance
 
 
@@ -231,7 +286,7 @@ class Clusterer:
         Parameters
         ----------
         frame : array-like of shape (ndim,)
-            Coordinate vector of incoming sample.
+            Coordinate vector of incoming sample (zero-copy for C-contiguous float32/float64).
 
         Returns
         -------
@@ -239,11 +294,33 @@ class Clusterer:
             Assigned cluster ID.
         """
         self._check_alive()
-        arr = np.ascontiguousarray(frame, dtype=np.float64)
+        out_cid = ctypes.c_int64(-1)
+
+        if isinstance(frame, np.ndarray) and frame.dtype == np.float32:
+            arr = (
+                frame
+                if frame.flags.c_contiguous
+                else np.ascontiguousarray(frame, dtype=np.float32)
+            )
+            if arr.size != self._ndim:
+                raise ValueError(f"Expected frame with {self._ndim} dimensions, got {arr.size}")
+            data_ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            status = self._gric.lib.gric_cluster_feed_frame_f32(
+                self._handle, data_ptr, ctypes.byref(out_cid)
+            )
+            if status != 0:
+                raise RuntimeError(
+                    f"gric_cluster_feed_frame_f32 failed with status code {status}"
+                )
+            return int(out_cid.value)
+
+        if isinstance(frame, np.ndarray) and frame.dtype == np.float64 and frame.flags.c_contiguous:
+            arr = frame
+        else:
+            arr = np.ascontiguousarray(frame, dtype=np.float64)
         if arr.size != self._ndim:
             raise ValueError(f"Expected frame with {self._ndim} dimensions, got {arr.size}")
 
-        out_cid = ctypes.c_int64(-1)
         data_ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
         status = self._gric.lib.gric_cluster_feed_frame(
             self._handle, data_ptr, ctypes.byref(out_cid)
@@ -259,7 +336,7 @@ class Clusterer:
         Parameters
         ----------
         X : array-like of shape (n_samples, ndim)
-            2D matrix of input samples.
+            2D matrix of input samples (zero-copy for C-contiguous float32/float64).
 
         Returns
         -------
@@ -267,12 +344,47 @@ class Clusterer:
             Assigned cluster indices.
         """
         self._check_alive()
-        X_arr = np.ascontiguousarray(X, dtype=np.float64)
+        if isinstance(X, np.ndarray) and X.dtype == np.float32:
+            X_arr = (
+                X
+                if (X.ndim == 2 and X.flags.c_contiguous)
+                else np.ascontiguousarray(X, dtype=np.float32)
+            )
+            if X_arr.ndim != 2 or X_arr.shape[1] != self._ndim:
+                raise ValueError(
+                    f"Expected 2D array of shape (N, {self._ndim}), got {X_arr.shape}"
+                )
+            num_frames = X_arr.shape[0]
+            out_labels = np.empty(num_frames, dtype=np.int64)
+            if num_frames == 0:
+                return out_labels
+            data_ptr = X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            out_ptr = out_labels.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
+            status = self._gric.lib.gric_cluster_feed_batch_f32(
+                self._handle, data_ptr, num_frames, out_ptr
+            )
+            if status != 0:
+                raise RuntimeError(
+                    f"gric_cluster_feed_batch_f32 failed with status code {status}"
+                )
+            return out_labels
+
+        if (
+            isinstance(X, np.ndarray)
+            and X.dtype == np.float64
+            and X.ndim == 2
+            and X.flags.c_contiguous
+        ):
+            X_arr = X
+        else:
+            X_arr = np.ascontiguousarray(X, dtype=np.float64)
         if X_arr.ndim != 2 or X_arr.shape[1] != self._ndim:
             raise ValueError(f"Expected 2D array of shape (N, {self._ndim}), got {X_arr.shape}")
 
         num_frames = X_arr.shape[0]
         out_labels = np.empty(num_frames, dtype=np.int64)
+        if num_frames == 0:
+            return out_labels
 
         data_ptr = X_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
         out_ptr = out_labels.ctypes.data_as(ctypes.POINTER(ctypes.c_int64))
@@ -326,14 +438,18 @@ class Clusterer:
         if K == 0:
             return np.empty(0, dtype=np.int32)
 
-        coords = np.empty((K, self._ndim), dtype=np.float64)
         members = np.empty(K, dtype=np.int32)
-        coords_ptr = coords.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
         members_ptr = members.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
 
         n_exported = self._gric.lib.gric_cluster_get_anchors(
-            self._handle, coords_ptr, members_ptr, K
+            self._handle, None, members_ptr, K
         )
+        if n_exported < 0:
+            coords = np.empty((K, self._ndim), dtype=np.float64)
+            coords_ptr = coords.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+            n_exported = self._gric.lib.gric_cluster_get_anchors(
+                self._handle, coords_ptr, members_ptr, K
+            )
         if n_exported < 0:
             raise RuntimeError("Failed to export cluster member counts")
         return members[:n_exported]

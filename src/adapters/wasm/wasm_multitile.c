@@ -131,7 +131,7 @@ void *wasm_multitile_init(
     double discard_fraction,
     int    max_gprob_visitors)
 {
-    if (ndim != 2 && ndim != 3)
+    if ((ndim != 2 && ndim != 3) || maxnbfr <= 0)
     {
         return NULL;
     }
@@ -144,13 +144,14 @@ void *wasm_multitile_init(
         return NULL;
     }
 
+    int alloc_maxcl = (maxnbclust <= 0) ? 64 : maxnbclust;
     h->ndim = ndim;
     h->maxnbfr = maxnbfr;
     h->current_frame_id = 0;
 
     /* Build global config */
     h->config.algo.rlim = rlim;
-    h->config.algo.maxnbclust = maxnbclust;
+    h->config.algo.maxnbclust = alloc_maxcl;
     h->config.algo.deltaprob = 0.0;
     h->config.algo.tm_mixing_coeff = tm_mixing_coeff;
     h->config.algo.maxcl_strategy =
@@ -212,67 +213,31 @@ void *wasm_multitile_init(
         return NULL;
     }
 
-    /* Allocate scatter buffers */
-    h->scatter_buf = calloc(ndim, sizeof(Frame));
-    if (!h->scatter_buf)
+    /* Allocate scatter buffers and per-tile assignment scratch */
+    h->scatter_buf = calloc((size_t)ndim, sizeof(Frame));
+    h->tile_assigns = calloc((size_t)ndim, sizeof(int));
+    if (!h->scatter_buf || !h->tile_assigns)
     {
-        multitile_free(h->mts);
-        tilemap_free(h->tile_map);
-        free(h);
+        wasm_multitile_free(h);
         return NULL;
     }
     frame_scatter_alloc(h->tile_map, h->scatter_buf, 1);
-
-    /* Reusable source frame */
-    h->src_frame.data = calloc(ndim, sizeof(double));
-    if (!h->src_frame.data)
+    for (int m = 0; m < ndim; m++)
     {
-        frame_scatter_free(h->scatter_buf, h->ndim);
-        free(h->scatter_buf);
-        multitile_free(h->mts);
-        tilemap_free(h->tile_map);
-        free(h);
-        return NULL;
+        if (!h->scatter_buf[m].data)
+        {
+            wasm_multitile_free(h);
+            return NULL;
+        }
+        h->scatter_buf[m].is_borrowed = 1;
     }
+
     h->src_frame.is_double = 1;
+    h->src_frame.is_borrowed = 1;
     h->src_frame.width = ndim;
     h->src_frame.height = 1;
-    h->src_frame.id = 0;
-    h->src_frame.cnt0 = 0;
 
     return h;
-}
-
-/**
- * prepare_tile_task_frame() - Allocate and duplicate scattered frame for tile clustering.
- * @scatter_frame: Source scattered 1D frame buffer.
- * @task_frame:    Output task frame structure initialized for cluster_frame().
- *
- * Purpose & Context ("What is this used for?"):
- * Duplicates the scattered 1D coordinate buffer into a dedicated heap allocation.
- * Because cluster_frame() takes ownership of frame->data when instantiating new
- * cluster anchors (or calls free_frame() upon assigning to an existing cluster),
- * each tile clustering step requires an independent heap buffer.
- *
- * Return: 0 on success, or -1 on allocation failure.
- */
-static int prepare_tile_task_frame(
-    const Frame *scatter_frame,
-    Frame       *task_frame)
-{
-    size_t sz = (size_t)(scatter_frame->width * scatter_frame->height) * sizeof(double);
-    task_frame->id = scatter_frame->id;
-    task_frame->cnt0 = scatter_frame->cnt0;
-    task_frame->width = scatter_frame->width;
-    task_frame->height = scatter_frame->height;
-    task_frame->is_double = 1;
-    task_frame->data = (double *)malloc(sz);
-    if (!task_frame->data)
-    {
-        return -1;
-    }
-    memcpy(task_frame->data, scatter_frame->data, sz);
-    return 0;
 }
 
 /**
@@ -312,16 +277,16 @@ int wasm_multitile_process_frame(
 
     int M = h->mts->num_tiles;
 
-    /* Populate source frame */
-    memcpy(h->src_frame.data, coords,
-           (size_t)ndim * sizeof(double));
-    h->src_frame.id = h->current_frame_id;
-    h->src_frame.width = ndim;
-    h->src_frame.height = 1;
+    Frame src_frame = {0};
+    src_frame.data = coords;
+    src_frame.is_double = 1;
+    src_frame.is_borrowed = 1;
+    src_frame.id = h->current_frame_id;
+    src_frame.width = ndim;
+    src_frame.height = 1;
 
-    /* 1. Scatter into per-tile sub-frames */
-    frame_scatter(
-        &h->src_frame, h->tile_map, h->scatter_buf);
+    /* 1. Scatter into pre-allocated per-tile sub-frames */
+    frame_scatter(&src_frame, h->tile_map, h->scatter_buf);
 
     /* 2. Initialize cross-tile board */
     for (int m = 0; m < M; m++)
@@ -339,21 +304,22 @@ int wasm_multitile_process_frame(
             h->config.optim.pred_n);
     }
 
-    /* 4. Pass 1: cluster_frame() for each tile */
+    /* 4. Pass 1: cluster_frame() for each tile using zero-copy borrowed sub-frame */
     for (int m = 0; m < M; m++)
     {
         TileState *ts = &h->mts->tile_states[m];
-        Frame task_frame;
-        if (prepare_tile_task_frame(&h->scatter_buf[m], &task_frame) != 0)
-        {
-            return -1;
-        }
+        Frame task_frame = {0};
+        task_frame.id = h->scatter_buf[m].id;
+        task_frame.cnt0 = h->scatter_buf[m].cnt0;
+        task_frame.width = h->scatter_buf[m].width;
+        task_frame.height = h->scatter_buf[m].height;
+        task_frame.is_double = 1;
+        task_frame.is_borrowed = 1;
+        task_frame.data = h->scatter_buf[m].data;
 
         ts->pass1_old_ncl = ts->state.num_clusters;
 
-        /* Reset per-frame scratch */
-        for (int i = 0;
-             i < ts->config.algo.maxnbclust; i++)
+        for (int i = 0; i < ts->config.algo.maxnbclust; i++)
         {
             ts->temp_indices[i] = -1;
         }
@@ -362,17 +328,14 @@ int wasm_multitile_process_frame(
             ts->last_injected_assignment[i] = -1;
         }
 
-        /* Wire cross-tile hooks */
         if (h->config.optim.xtile_mode == 1)
         {
-            ts->state.cross_tile_hook =
-                inject_cross_tile_priors;
+            ts->state.cross_tile_hook = inject_cross_tile_priors;
             ts->state.cross_tile_ctx = ts;
         }
         else if (h->config.optim.xtile_mode == 2)
         {
-            ts->state.cross_tile_hook =
-                inject_cross_tile_priors_st;
+            ts->state.cross_tile_hook = inject_cross_tile_priors_st;
             ts->state.cross_tile_ctx = ts;
         }
         else
@@ -393,45 +356,36 @@ int wasm_multitile_process_frame(
             ts->verbose_candidates);
 
         ts->pass1_assignment = (res >= 0) ? res : -1;
-        __atomic_store_n(
-            &ts->xtile_board[m], res,
-            __ATOMIC_RELEASE);
-    } // for each tile m (Pass 1)
+        h->tile_assigns[m] = ts->pass1_assignment;
+        __atomic_store_n(&ts->xtile_board[m], res, __ATOMIC_RELEASE);
+    }
 
     /* 5. Pass 2: Bayesian fusion */
     if (h->mts->tuple_count > 0 && M > 1)
     {
         for (int m = 0; m < M; m++)
         {
-            pass2_fuse(
-                h->mts, m, &h->scatter_buf[m]);
+            pass2_fuse(h->mts, m, &h->scatter_buf[m]);
+            h->tile_assigns[m] = h->mts->tile_states[m].pass1_assignment;
         }
     }
 
     /* 6. Record assignment tuple (if history has room) */
     if (h->mts->tuple_count < h->maxnbfr)
     {
-        long base =
-            h->mts->tuple_count * (long)M;
+        long base = h->mts->tuple_count * (long)M;
         long t = h->mts->tuple_count;
-        int maxcl =
-            h->mts->tile_states[0]
-                .config.algo.maxnbclust;
+        int maxcl = h->mts->tile_states[0].config.algo.maxnbclust;
 
         for (int m = 0; m < M; m++)
         {
-            int ass =
-                h->mts->tile_states[m]
-                    .pass1_assignment;
+            int ass = h->tile_assigns[m];
             h->mts->tuple_history[base + m] = ass;
             if (ass >= 0 && ass < maxcl)
             {
-                h->mts->occurrence_prev[
-                    t * (long)M + m] =
-                    h->mts->occurrence_head[
-                        m * maxcl + ass];
-                h->mts->occurrence_head[
-                    m * maxcl + ass] = (int)t;
+                h->mts->occurrence_prev[t * (long)M + m] =
+                    h->mts->occurrence_head[m * maxcl + ass];
+                h->mts->occurrence_head[m * maxcl + ass] = (int)t;
             }
         }
 
@@ -714,6 +668,53 @@ void wasm_multitile_get_tile_telemetry(
 }
 
 /**
+ * wasm_multitile_reset_telemetry() - Zero tile telemetry counters while preserving buffers.
+ * @t: Telemetry structure to reset.
+ * @N: Allocated cluster capacity for per-step arrays.
+ */
+static void wasm_multitile_reset_telemetry(
+    ClusterTelemetry *t,
+    int               N)
+{
+    double *pfsum = t->pruned_fraction_sum;
+    long *scnt = t->step_counts;
+    long *dcnt = t->dist_counts;
+    long *pcnt = t->pruned_counts_by_dist;
+    long *qcnt = t->cluster_query_counts;
+    int max_steps = t->max_steps_recorded;
+
+    memset(t, 0, sizeof(ClusterTelemetry));
+
+    t->pruned_fraction_sum = pfsum;
+    t->step_counts = scnt;
+    t->dist_counts = dcnt;
+    t->pruned_counts_by_dist = pcnt;
+    t->cluster_query_counts = qcnt;
+    t->max_steps_recorded = max_steps;
+
+    if (pfsum)
+    {
+        memset(pfsum, 0, (size_t)N * sizeof(double));
+    }
+    if (scnt)
+    {
+        memset(scnt, 0, (size_t)N * sizeof(long));
+    }
+    if (dcnt)
+    {
+        memset(dcnt, 0, (size_t)(N + 1) * sizeof(long));
+    }
+    if (pcnt)
+    {
+        memset(pcnt, 0, (size_t)(N + 1) * sizeof(long));
+    }
+    if (qcnt)
+    {
+        memset(qcnt, 0, (size_t)N * sizeof(long));
+    }
+}
+
+/**
  * wasm_multitile_reset() - Reset all tile states and tuple history while retaining memory.
  * @ptr: Opaque WasmMultiTileHandle pointer.
  *
@@ -783,6 +784,8 @@ void wasm_multitile_reset(void *ptr)
         {
             ts->state.assignments[i] = -1;
         }
+        frame_info_arena_destroy(&ts->state.frame_info_arena);
+        frame_info_arena_init(&ts->state.frame_info_arena, FRAME_INFO_ARENA_DEFAULT_CHUNK_SIZE);
         memset(ts->state.frame_infos, 0,
                (size_t)h->maxnbfr * sizeof(FrameInfo));
         memset(ts->state.transition_matrix, 0,
@@ -792,62 +795,18 @@ void wasm_multitile_reset(void *ptr)
         {
             ClusterScratch *s = &ts->state.scratch;
             dcc_reset_matrix(&ts->state, ts->config.optim.sparse_dcc_mode);
-            size_t mw =
-                (size_t)N * N * ((N + 63) / 64);
-            memset(s->consistency_mask, 0,
-                   mw * sizeof(uint64_t));
+            if (s->consistency_mask != NULL)
+            {
+                size_t mw = (size_t)N * (size_t)N * (((size_t)N + 63) / 64);
+                memset(s->consistency_mask, 0, mw * sizeof(uint64_t));
+            }
             s->refine_queue_size = 0;
             s->refine_queue_idx = 0;
             s->refine_queue_last_num_clusters = 0;
             s->tuple_pred_count = 0;
         } // Reset scratch
 
-        /* Reset telemetry (preserve pointers) */
-        {
-            ClusterTelemetry *t =
-                &ts->state.telemetry;
-            double *pfsum = t->pruned_fraction_sum;
-            long *scnt = t->step_counts;
-            long *dcnt = t->dist_counts;
-            long *pcnt = t->pruned_counts_by_dist;
-            long *qcnt = t->cluster_query_counts;
-            int max_steps = t->max_steps_recorded;
-
-            memset(t, 0, sizeof(ClusterTelemetry));
-
-            t->pruned_fraction_sum = pfsum;
-            t->step_counts = scnt;
-            t->dist_counts = dcnt;
-            t->pruned_counts_by_dist = pcnt;
-            t->cluster_query_counts = qcnt;
-            t->max_steps_recorded = max_steps;
-
-            if (pfsum)
-            {
-                memset(pfsum, 0,
-                       (size_t)N * sizeof(double));
-            }
-            if (scnt)
-            {
-                memset(scnt, 0,
-                       (size_t)N * sizeof(long));
-            }
-            if (dcnt)
-            {
-                memset(dcnt, 0,
-                       (size_t)(N + 1) * sizeof(long));
-            }
-            if (pcnt)
-            {
-                memset(pcnt, 0,
-                       (size_t)(N + 1) * sizeof(long));
-            }
-            if (qcnt)
-            {
-                memset(qcnt, 0,
-                       (size_t)N * sizeof(long));
-            }
-        } // Reset telemetry
+        wasm_multitile_reset_telemetry(&ts->state.telemetry, N);
     } // for each tile
 
     /* Reset tuple history */
@@ -893,13 +852,37 @@ void wasm_multitile_free(void *ptr)
 
     if (h->scatter_buf)
     {
-        frame_scatter_free(
-            h->scatter_buf, h->ndim);
+        frame_scatter_free(h->scatter_buf, h->ndim);
         free(h->scatter_buf);
     }
+    free(h->tile_assigns);
 
     if (h->mts)
     {
+        if (h->mts->tile_states)
+        {
+            for (int m = 0; m < h->mts->num_tiles; m++)
+            {
+                TileState *ts = &h->mts->tile_states[m];
+                int N = ts->config.algo.maxnbclust;
+                if (ts->state.clusters)
+                {
+                    for (int i = 0; i < N; i++)
+                    {
+                        free(ts->state.clusters[i].anchor.data);
+                        ts->state.clusters[i].anchor.data = NULL;
+                    }
+                }
+                if (ts->state.cluster_visitors)
+                {
+                    for (int i = 0; i < N; i++)
+                    {
+                        free(ts->state.cluster_visitors[i].records);
+                        ts->state.cluster_visitors[i].records = NULL;
+                    }
+                }
+            }
+        }
         multitile_free(h->mts);
     }
 
@@ -908,7 +891,7 @@ void wasm_multitile_free(void *ptr)
         tilemap_free(h->tile_map);
     }
 
-    if (h->src_frame.data)
+    if (h->src_frame.data && !h->src_frame.is_borrowed)
     {
         free(h->src_frame.data);
     }

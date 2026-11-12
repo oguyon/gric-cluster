@@ -7,8 +7,13 @@
 #define GRIC_FPS_COMMON_H
 
 #include <libmilkcommon/milk_compiler.h>
+#if defined(__has_include) && __has_include("milk_runnable.h")
+#define GRIC_HAS_MILK_RUNNABLE 1
+#include "milk_runnable.h"
+#else
 #include "fps.h"
 #include "fps_procinfo_macros.h"
+#endif
 #include "processinfo.h"
 #include "shared/gric_stream_layout.h"
 #include <ImageStreamIO/ImageStreamIO.h>

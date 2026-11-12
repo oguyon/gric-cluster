@@ -201,8 +201,8 @@ GpuIvfIndex *gpu_ivf_index_create(
                         error_cleanup);
     }
 
-    /* Build INT8 residual quantization structures if dimension is divisible by 4 */
-    if (D >= 4 && (D % 4 == 0))
+    /* Build INT8 residual quantization structures only for D == 128 GPU DP4A kernel */
+    if (D == 128)
     {
         int dim_w = D / 4;
         float   *h_scales = (float *)malloc((size_t)K * sizeof(float));
@@ -254,7 +254,7 @@ GpuIvfIndex *gpu_ivf_index_create(
                 {
                     int cand_idx = off + j;
                     const float *cand_v = h_vectors_ivf + (size_t)cand_idx * (size_t)D;
-                    int32_t total_norm_sq = 0;
+                    int64_t total_norm_sq = 0;
 
                     for (int w = 0; w < dim_w; w++)
                     {
@@ -274,7 +274,7 @@ GpuIvfIndex *gpu_ivf_index_create(
                                 val = 127;
                             }
                             b[sub] = (int8_t)val;
-                            total_norm_sq += val * val;
+                            total_norm_sq += (int64_t)val * (int64_t)val;
                         }
                         int32_t packed = ((uint32_t)(uint8_t)b[0]) |
                                          (((uint32_t)(uint8_t)b[1]) << 8) |
@@ -282,7 +282,9 @@ GpuIvfIndex *gpu_ivf_index_create(
                                          (((uint32_t)(uint8_t)b[3]) << 24);
                         h_rq8_words[(size_t)cand_idx * (size_t)dim_w + (size_t)w] = packed;
                     }
-                    h_norms_sq[cand_idx] = total_norm_sq;
+                    h_norms_sq[cand_idx] = (total_norm_sq > (int64_t)INT32_MAX)
+                        ? INT32_MAX
+                        : (int32_t)total_norm_sq;
                 }
             } // for (int c = 0; c < K; c++)
             free(temp_anchor);
@@ -298,22 +300,53 @@ GpuIvfIndex *gpu_ivf_index_create(
                            (size_t)total_members * (size_t)dim_w *
                            sizeof(int32_t)) == cudaSuccess &&
                 cudaMalloc((void **)&idx->d_member_norms_sq,
-                           (size_t)total_members * sizeof(int32_t)) == cudaSuccess)
-            {
+                           (size_t)total_members * sizeof(int32_t)) == cudaSuccess &&
                 cudaMemcpy(idx->d_cluster_scales, h_scales,
-                           (size_t)K * sizeof(float), cudaMemcpyHostToDevice);
+                           (size_t)K * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
                 cudaMemcpy(idx->d_cluster_inv_scales, h_inv_scales,
-                           (size_t)K * sizeof(float), cudaMemcpyHostToDevice);
+                           (size_t)K * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
                 cudaMemcpy(idx->d_cluster_err_radii, h_err_radii,
-                           (size_t)K * sizeof(float), cudaMemcpyHostToDevice);
+                           (size_t)K * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess &&
                 cudaMemcpy(idx->d_vectors_rq8_words, h_rq8_words,
                            (size_t)total_members * (size_t)dim_w * sizeof(int32_t),
-                           cudaMemcpyHostToDevice);
+                           cudaMemcpyHostToDevice) == cudaSuccess &&
                 cudaMemcpy(idx->d_member_norms_sq, h_norms_sq,
-                           (size_t)total_members * sizeof(int32_t), cudaMemcpyHostToDevice);
-
+                           (size_t)total_members * sizeof(int32_t),
+                           cudaMemcpyHostToDevice) == cudaSuccess)
+            {
                 idx->has_rq8 = 1;
                 idx->dim_words = dim_w;
+            }
+            else
+            {
+                (void)cudaGetLastError();
+                if (idx->d_cluster_scales != NULL)
+                {
+                    cudaFree(idx->d_cluster_scales);
+                    idx->d_cluster_scales = NULL;
+                }
+                if (idx->d_cluster_inv_scales != NULL)
+                {
+                    cudaFree(idx->d_cluster_inv_scales);
+                    idx->d_cluster_inv_scales = NULL;
+                }
+                if (idx->d_cluster_err_radii != NULL)
+                {
+                    cudaFree(idx->d_cluster_err_radii);
+                    idx->d_cluster_err_radii = NULL;
+                }
+                if (idx->d_vectors_rq8_words != NULL)
+                {
+                    cudaFree(idx->d_vectors_rq8_words);
+                    idx->d_vectors_rq8_words = NULL;
+                }
+                if (idx->d_member_norms_sq != NULL)
+                {
+                    cudaFree(idx->d_member_norms_sq);
+                    idx->d_member_norms_sq = NULL;
+                }
+                idx->has_rq8 = 0;
+                idx->dim_words = 0;
             }
         }
 
@@ -322,7 +355,7 @@ GpuIvfIndex *gpu_ivf_index_create(
         free(h_err_radii);
         free(h_rq8_words);
         free(h_norms_sq);
-    } // if (D >= 4 && (D % 4 == 0))
+    } // if (D == 128)
 
     free(h_offsets);
     free(h_sizes);
@@ -354,6 +387,10 @@ void gpu_ivf_index_destroy(
     {
         return;
     }
+
+    int prev_dev = -1;
+    (void)cudaGetDevice(&prev_dev);
+    (void)cudaSetDevice(idx->device_id);
 
     if (idx->d_cluster_scales != NULL)
     {
@@ -414,6 +451,11 @@ void gpu_ivf_index_destroy(
     {
         cudaFree(idx->d_vectors_ivf);
         idx->d_vectors_ivf = NULL;
+    }
+
+    if (prev_dev >= 0 && prev_dev != idx->device_id)
+    {
+        (void)cudaSetDevice(prev_dev);
     }
 
     free(idx);

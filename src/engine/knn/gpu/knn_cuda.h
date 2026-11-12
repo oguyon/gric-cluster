@@ -61,6 +61,16 @@ int knn_cuda_locate_anchors(
     int            *out_cl_indices,
     float          *out_cl_dists);
 
+#ifdef USE_CUDA
+/**
+ * @brief Invalidate cached GpuAnchorStore if bound to @model.
+ *
+ * @param model KnnModel being destroyed (or NULL to free unconditionally).
+ */
+void knn_cuda_free_cached_anchor_store(
+    const KnnModel *model);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

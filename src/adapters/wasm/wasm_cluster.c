@@ -80,24 +80,103 @@ int is_ascii_input_mode(void)
 
 /**
  * free_frame() - WASM version of frame cleanup.
- *
- * In native code, free_frame() frees both the Frame
- * struct and its data buffer. In WASM, the Frame struct
- * is embedded in WasmHandle (must NOT be freed), but
- * we DO free the data buffer since processFrame()
- * allocates a fresh one per call.
- *
- * If the step code stole the data pointer (set it to
- * NULL for cluster anchor ownership), this is a no-op.
+ * @frame_ptr: Frame whose owned pixel buffer should be released.
  */
-void free_frame(Frame *frame_ptr)
+void free_frame(
+    Frame *frame_ptr)
 {
-    if (frame_ptr != NULL && frame_ptr->data != NULL)
+    if (frame_ptr != NULL && frame_ptr->data != NULL &&
+        !frame_ptr->is_borrowed && !frame_ptr->is_mmap)
     {
         free(frame_ptr->data);
         frame_ptr->data = NULL;
     }
-    /* Do NOT free(frame_ptr) — it's embedded in WasmHandle */
+}
+
+/**
+ * wasm_init_scratch() - Allocate per-cluster scratch buffers for WASM handle.
+ * @h:       Active WasmHandle being initialized.
+ * @alloc_N: Initial cluster slot capacity.
+ *
+ * Return: 0 on success, or -1 on allocation failure.
+ */
+static int wasm_init_scratch(
+    WasmHandle *h,
+    int         alloc_N)
+{
+    size_t sz_N = (size_t)alloc_N;
+    ClusterScratch *s = &h->state.scratch;
+
+    s->mixed_probs = (double *)calloc(sz_N, sizeof(double));
+    s->clmembflag = (int *)calloc(sz_N, sizeof(int));
+    s->active_clusters = (int *)calloc(sz_N, sizeof(int));
+    s->num_active_clusters = 0;
+    s->probsortedclindex = (int *)calloc(sz_N, sizeof(int));
+    s->cluster_probs = (double *)calloc(sz_N, sizeof(double));
+    s->current_gprobs = (double *)calloc(sz_N, sizeof(double));
+
+    dcc_init_matrix(&h->state, sz_N, h->config.optim.sparse_dcc_mode, 0);
+
+    if (h->config.optim.entropy_mode > 0)
+    {
+        size_t mask_words = sz_N * sz_N * (((size_t)alloc_N + 63) / 64);
+        s->consistency_mask = (uint64_t *)calloc(mask_words, sizeof(uint64_t));
+        s->d_min_scratch = (double *)calloc(sz_N, sizeof(double));
+        s->d_max_scratch = (double *)calloc(sz_N, sizeof(double));
+    }
+
+    s->entropy_p_current = (double *)calloc(sz_N, sizeof(double));
+    s->entropy_candidates = (Candidate *)calloc(sz_N, sizeof(Candidate));
+    s->entropy_prob_scores = (TargetScore *)calloc(sz_N, sizeof(TargetScore));
+    s->entropy_prune_scores = (TargetScore *)calloc(sz_N, sizeof(TargetScore));
+    s->entropy_active_indices = (int *)calloc(sz_N, sizeof(int));
+    s->entropy_plog2p = (double *)calloc(sz_N, sizeof(double));
+    s->entropy_visited = (uint8_t *)calloc(sz_N, sizeof(uint8_t));
+    s->refine_queue = (Candidate *)calloc(sz_N, sizeof(Candidate));
+    s->refine_queue_capacity = alloc_N;
+    s->tuple_pred_candidates = (int *)calloc(sz_N, sizeof(int));
+    s->pred_candidates = (int *)calloc(sz_N, sizeof(int));
+    s->local_candidates = (int *)calloc(sz_N, sizeof(int));
+
+    if (!s->mixed_probs || !s->clmembflag || !s->active_clusters || !s->probsortedclindex ||
+        !s->cluster_probs || !s->current_gprobs || !s->dcc_min_rows ||
+        (h->config.optim.entropy_mode > 0 &&
+         (!s->consistency_mask || !s->d_min_scratch || !s->d_max_scratch)) ||
+        !s->entropy_p_current || !s->entropy_candidates || !s->entropy_prob_scores ||
+        !s->entropy_prune_scores || !s->entropy_active_indices || !s->entropy_plog2p ||
+        !s->entropy_visited || !s->refine_queue || !s->tuple_pred_candidates ||
+        !s->pred_candidates || !s->local_candidates)
+    {
+        return -1;
+    }
+    return 0;
+}
+
+/**
+ * wasm_init_telemetry() - Allocate per-cluster telemetry arrays for WASM handle.
+ * @t:       Telemetry structure to populate.
+ * @alloc_N: Initial cluster slot capacity.
+ *
+ * Return: 0 on success, or -1 on allocation failure.
+ */
+static int wasm_init_telemetry(
+    ClusterTelemetry *t,
+    int               alloc_N)
+{
+    size_t sz_N = (size_t)alloc_N;
+    t->max_steps_recorded = alloc_N;
+    t->pruned_fraction_sum = (double *)calloc(sz_N, sizeof(double));
+    t->step_counts = (long *)calloc(sz_N, sizeof(long));
+    t->dist_counts = (long *)calloc(sz_N + 1, sizeof(long));
+    t->pruned_counts_by_dist = (long *)calloc(sz_N + 1, sizeof(long));
+    t->cluster_query_counts = (long *)calloc(sz_N, sizeof(long));
+
+    if (!t->pruned_fraction_sum || !t->step_counts || !t->dist_counts ||
+        !t->pruned_counts_by_dist || !t->cluster_query_counts)
+    {
+        return -1;
+    }
+    return 0;
 }
 
 /* -------------------------------------------------------
@@ -106,34 +185,6 @@ void free_frame(Frame *frame_ptr)
 
 /**
  * wasm_cluster_init() - Allocate and initialize a single-tile clustering instance.
- * @rlim:                       Clustering radius limit for candidate neighborhood.
- * @maxnbclust:                 Maximum number of clusters (or 0 for dynamic growth).
- * @maxnbfr:                    Maximum number of frames expected in session.
- * @ndim:                       Feature dimensionality per frame.
- * @entropy_mode:               Entropy gating and early-exit mode flag.
- * @te4_mode:                   Triangle-inequality lower bound test 4 flag.
- * @te5_mode:                   Triangle-inequality lower bound test 5 flag.
- * @pred_mode:                  Temporal Markov prediction mode flag.
- * @pred_h:                     Prediction history horizon.
- * @gprob_mode:                 Geometric prior probability mode flag.
- * @tm_mixing_coeff:            Mixing coefficient between transition matrix and priors.
- * @soft_bayesian_mode:         Soft Bayesian likelihood weighting flag.
- * @xtile_mode:                 Cross-tile tuple tracking flag.
- * @sparse_dcc_mode:            Sparse inter-cluster distance cache mode.
- * @sparse_dcc_extra_evals:     Extra DCC evaluation count limit.
- * @entropy_gate_bits:          Information entropy gating threshold in bits.
- * @entropy_first_gate_bits:    First-stage entropy threshold.
- * @entropy_fast_mode:          Accelerated approximation mode for entropy log2.
- * @soft_bayesian_sigma_coeff:  Standard deviation scaling for soft likelihood.
- * @maxcl_strategy:             Cluster eviction or limit strategy.
- * @discard_fraction:           Fraction of lowest-weight clusters to discard when full.
- * @max_gprob_visitors:         Maximum visitor depth for geometric probability.
- *
- * Purpose & Context ("What is this used for?"):
- * Serves as the primary constructor for the WebAssembly single-tile clustering
- * engine. Allocates the opaque WasmHandle struct, initializes cluster tables,
- * distance caches, scratch buffers, and telemetry structures, exposing the
- * core C clustering algorithm to browser-based interactive tools and Web Workers.
  *
  * Return: Opaque pointer to initialized WasmHandle on success, or NULL on failure.
  */
@@ -162,34 +213,36 @@ void *wasm_cluster_init(
     double discard_fraction,
     int    max_gprob_visitors)
 {
-    WasmHandle *h = (WasmHandle *)calloc(
-        1, sizeof(WasmHandle)
-    );
+    if (ndim <= 0 || maxnbfr <= 0)
+    {
+        return NULL;
+    }
+
+    WasmHandle *h = (WasmHandle *)calloc(1, sizeof(WasmHandle));
     if (!h)
     {
         return NULL;
     }
+
+    int alloc_N = (maxnbclust <= 0) ? 64 : maxnbclust;
+    size_t sz_N = (size_t)alloc_N;
 
     h->ndim = ndim;
     h->maxnbfr = maxnbfr;
     h->current_frame_id = 0;
     h->prev_assigned = -1;
     h->user_maxcl = maxnbclust;
+    h->unlimited_clusters = (maxnbclust <= 0) ? 1 : 0;
 
-    /* --- ConfigAlgorithm --- */
     h->config.algo.rlim = rlim;
-    h->config.algo.maxnbclust = maxnbclust;
+    h->config.algo.maxnbclust = alloc_N;
     h->config.algo.deltaprob = 0.0;
     h->config.algo.tm_mixing_coeff = tm_mixing_coeff;
-    h->config.algo.maxcl_strategy =
-        (MaxClustStrategy)maxcl_strategy;
+    h->config.algo.maxcl_strategy = (MaxClustStrategy)maxcl_strategy;
     h->config.algo.discard_fraction = discard_fraction;
     h->config.algo.use_double = 1;
-
-    /* --- ConfigInput --- */
     h->config.input.maxnbfr = maxnbfr;
 
-    /* --- ConfigOptim --- */
     h->config.optim.entropy_mode = entropy_mode;
     h->config.optim.te4_mode = te4_mode;
     h->config.optim.te5_mode = te5_mode;
@@ -200,179 +253,48 @@ void *wasm_cluster_init(
     h->config.optim.gprob_mode = gprob_mode;
     h->config.optim.fmatch_a = 2.0;
     h->config.optim.fmatch_b = 0.5;
-    h->config.optim.max_gprob_visitors =
-        max_gprob_visitors;
+    h->config.optim.max_gprob_visitors = max_gprob_visitors;
     h->config.optim.entropy_max_targets = 24;
     h->config.optim.entropy_min_prob = 0.001;
-    h->config.optim.entropy_gate_bits =
-        entropy_gate_bits;
-    h->config.optim.entropy_first_gate_bits =
-        entropy_first_gate_bits;
-    h->config.optim.entropy_fast_mode =
-        entropy_fast_mode;
+    h->config.optim.entropy_gate_bits = entropy_gate_bits;
+    h->config.optim.entropy_first_gate_bits = entropy_first_gate_bits;
+    h->config.optim.entropy_fast_mode = entropy_fast_mode;
     h->config.optim.entropy_leader_shortcut = 0;
     h->config.optim.entropy_leader_cutoff = 0.50;
     h->config.optim.sparse_dcc_mode = sparse_dcc_mode;
-    h->config.optim.sparse_dcc_extra_evals =
-        sparse_dcc_extra_evals;
-    h->config.optim.soft_bayesian_mode =
-        soft_bayesian_mode;
-    h->config.optim.soft_bayesian_sigma_coeff =
-        soft_bayesian_sigma_coeff;
+    h->config.optim.sparse_dcc_extra_evals = sparse_dcc_extra_evals;
+    h->config.optim.soft_bayesian_mode = soft_bayesian_mode;
+    h->config.optim.soft_bayesian_sigma_coeff = soft_bayesian_sigma_coeff;
     h->config.optim.xtile_mode = xtile_mode;
     h->config.optim.xtile_decay = 0.70;
     h->config.optim.use_batch_dist = 1;
 
-    /* --- ConfigOutput (all disabled for WASM) --- */
-    h->config.output.verbose_level = 0;
-    h->config.output.progress_mode = 0;
+    frame_info_arena_init(&h->state.frame_info_arena, FRAME_INFO_ARENA_DEFAULT_CHUNK_SIZE);
+    h->state.clusters = (Cluster *)calloc(sz_N, sizeof(Cluster));
+    h->state.cluster_visitors = (VisitorList *)calloc(sz_N, sizeof(VisitorList));
+    h->state.assignments = (int *)malloc((size_t)maxnbfr * sizeof(int));
+    h->state.frame_infos = (FrameInfo *)calloc((size_t)maxnbfr, sizeof(FrameInfo));
+    h->state.transition_matrix = (long *)calloc(sz_N * sz_N, sizeof(long));
 
-    /* --- Allocate ClusterState arrays --- */
-    int N = maxnbclust;
+    h->temp_indices = (int *)calloc(sz_N, sizeof(int));
+    h->temp_dists = (double *)calloc(sz_N, sizeof(double));
+    h->sorting_candidates = (Candidate *)calloc(sz_N, sizeof(Candidate));
 
-    h->state.clusters =
-        (Cluster *)calloc(N, sizeof(Cluster));
-    h->state.cluster_visitors =
-        (VisitorList *)calloc(N, sizeof(VisitorList));
-    h->state.assignments =
-        (int *)malloc((size_t)maxnbfr * sizeof(int));
-    h->state.frame_infos =
-        (FrameInfo *)calloc(maxnbfr, sizeof(FrameInfo));
-    h->state.num_clusters = 0;
-    h->state.distall_out = NULL;
-    h->state.shm_ptr = NULL;
-    h->state.cross_tile_hook = NULL;
-    h->state.cross_tile_ctx = NULL;
-
-    /* Transition matrix */
-    h->state.transition_matrix =
-        (long *)calloc((size_t)N * N, sizeof(long));
-
-    /* Scratch buffers */
-    {
-        ClusterScratch *s = &h->state.scratch;
-
-        s->mixed_probs =
-            (double *)calloc(N, sizeof(double));
-        s->clmembflag =
-            (int *)calloc(N, sizeof(int));
-        s->probsortedclindex =
-            (int *)calloc(N, sizeof(int));
-        s->cluster_probs =
-            (double *)calloc(N, sizeof(double));
-        s->current_gprobs =
-            (double *)calloc(N, sizeof(double));
-
-        dcc_init_matrix(&h->state, (size_t)N, sparse_dcc_mode, 0);
-
-        size_t mask_words =
-            (size_t)N * N * ((N + 63) / 64);
-        s->consistency_mask =
-            (uint64_t *)calloc(mask_words,
-                               sizeof(uint64_t));
-
-        s->entropy_p_current =
-            (double *)calloc(N, sizeof(double));
-        s->entropy_candidates =
-            (Candidate *)calloc(N, sizeof(Candidate));
-        s->entropy_prob_scores =
-            (TargetScore *)calloc(N,
-                                  sizeof(TargetScore));
-        s->entropy_prune_scores =
-            (TargetScore *)calloc(N,
-                                  sizeof(TargetScore));
-        s->entropy_active_indices =
-            (int *)calloc(N, sizeof(int));
-        s->entropy_plog2p =
-            (double *)calloc(N, sizeof(double));
-        s->entropy_visited =
-            (uint8_t *)calloc(N, sizeof(uint8_t));
-        s->refine_queue =
-            (Candidate *)calloc(N, sizeof(Candidate));
-        s->refine_queue_size = 0;
-        s->refine_queue_idx = 0;
-        s->refine_queue_capacity = N;
-        s->refine_queue_last_num_clusters = 0;
-        s->tuple_pred_candidates =
-            (int *)calloc(N, sizeof(int));
-        s->tuple_pred_count = 0;
-        s->pred_candidates =
-            (int *)calloc(N, sizeof(int));
-        s->local_candidates =
-            (int *)calloc(N, sizeof(int));
-    } // Scratch buffers
-
-    /* Telemetry arrays */
-    {
-        ClusterTelemetry *t = &h->state.telemetry;
-        t->max_steps_recorded = N;
-        t->pruned_fraction_sum =
-            (double *)calloc(N, sizeof(double));
-        t->step_counts =
-            (long *)calloc(N, sizeof(long));
-        t->dist_counts =
-            (long *)calloc(N + 1, sizeof(long));
-        t->pruned_counts_by_dist =
-            (long *)calloc(N + 1, sizeof(long));
-        t->cluster_query_counts =
-            (long *)calloc(N, sizeof(long));
-    } // Telemetry arrays
-
-    /* Per-frame scratch arrays */
-    h->temp_indices =
-        (int *)calloc(N, sizeof(int));
-    h->temp_dists =
-        (double *)calloc(N, sizeof(double));
-    h->sorting_candidates =
-        (Candidate *)calloc(N, sizeof(Candidate));
-
-    /* Reusable input frame */
-    h->frame.data =
-        (double *)calloc(ndim, sizeof(double));
     h->frame.is_double = 1;
+    h->frame.is_borrowed = 1;
     h->frame.width = ndim;
     h->frame.height = 1;
-    h->frame.id = 0;
-    h->frame.cnt0 = 0;
 
-    if (h->state.clusters == NULL ||
-        h->state.cluster_visitors == NULL ||
-        h->state.assignments == NULL ||
-        h->state.frame_infos == NULL ||
-        h->state.transition_matrix == NULL ||
-        h->state.scratch.mixed_probs == NULL ||
-        h->state.scratch.clmembflag == NULL ||
-        h->state.scratch.probsortedclindex == NULL ||
-        h->state.scratch.cluster_probs == NULL ||
-        h->state.scratch.current_gprobs == NULL ||
-        h->state.scratch.dcc_min_rows == NULL ||
-        h->state.scratch.consistency_mask == NULL ||
-        h->state.scratch.entropy_p_current == NULL ||
-        h->state.scratch.entropy_candidates == NULL ||
-        h->state.scratch.entropy_prob_scores == NULL ||
-        h->state.scratch.entropy_prune_scores == NULL ||
-        h->state.scratch.entropy_active_indices == NULL ||
-        h->state.scratch.entropy_plog2p == NULL ||
-        h->state.scratch.entropy_visited == NULL ||
-        h->state.scratch.refine_queue == NULL ||
-        h->state.scratch.tuple_pred_candidates == NULL ||
-        h->state.scratch.pred_candidates == NULL ||
-        h->state.scratch.local_candidates == NULL ||
-        h->state.telemetry.pruned_fraction_sum == NULL ||
-        h->state.telemetry.step_counts == NULL ||
-        h->state.telemetry.dist_counts == NULL ||
-        h->state.telemetry.pruned_counts_by_dist == NULL ||
-        h->state.telemetry.cluster_query_counts == NULL ||
-        h->temp_indices == NULL ||
-        h->temp_dists == NULL ||
-        h->sorting_candidates == NULL ||
-        h->frame.data == NULL)
+    if (!h->state.clusters || !h->state.cluster_visitors || !h->state.assignments ||
+        !h->state.frame_infos || !h->state.transition_matrix || !h->temp_indices ||
+        !h->temp_dists || !h->sorting_candidates ||
+        wasm_init_scratch(h, alloc_N) != 0 ||
+        wasm_init_telemetry(&h->state.telemetry, alloc_N) != 0)
     {
         wasm_cluster_free(h);
         return NULL;
     }
 
-    /* Initialize assignments to -1 */
     for (long i = 0; i < maxnbfr; i++)
     {
         h->state.assignments[i] = -1;
@@ -386,27 +308,21 @@ void *wasm_cluster_init(
  * ------------------------------------------------------- */
 
 /**
- * grow_nxn_matrix() - Reallocate and re-stride a 2D N-by-N square matrix.
- * @old:       Existing square matrix buffer to expand (freed on success).
+ * grow_nxn_matrix_staged() - Allocate and copy an expanded N-by-N matrix without freeing old.
+ * @old:       Existing square matrix buffer to copy from (may be NULL).
  * @old_n:     Current row and column dimension.
  * @new_n:     New target row and column dimension (must be >= old_n).
  * @elem_size: Size in bytes of each matrix element.
  *
- * Purpose & Context ("What is this used for?"):
- * Used during dynamic capacity expansion when maxnbclust is exceeded in
- * unlimited-cluster WASM mode. Expands 2D inter-cluster matrices (such as DCC
- * distance bounds and transition matrices) while properly copying existing rows
- * to match the wider stride of the enlarged matrix.
- *
- * Return: Pointer to newly allocated, re-strided buffer, or NULL on allocation error.
+ * Return: Newly allocated buffer on success, or NULL on allocation error.
  */
-static void *grow_nxn_matrix(
-    void   *old,
-    int     old_n,
-    int     new_n,
-    size_t  elem_size)
+static void *grow_nxn_matrix_staged(
+    const void *old,
+    int         old_n,
+    int         new_n,
+    size_t      elem_size)
 {
-    void *new_buf = calloc((size_t)new_n * new_n, elem_size);
+    void *new_buf = calloc((size_t)new_n * (size_t)new_n, elem_size);
     if (!new_buf)
     {
         return NULL;
@@ -417,179 +333,169 @@ static void *grow_nxn_matrix(
         for (int i = 0; i < old_n; i++)
         {
             memcpy(
-                (char *)new_buf + (i * new_n * elem_size),
-                (char *)old + (i * old_n * elem_size),
-                (size_t)old_n * elem_size
-            );
+                (char *)new_buf + ((size_t)i * (size_t)new_n * elem_size),
+                (const char *)old + ((size_t)i * (size_t)old_n * elem_size),
+                (size_t)old_n * elem_size);
         }
-        free(old);
     }
     return new_buf;
+}
+
+/**
+ * wasm_grow_buf() - Reallocate a 1D array and zero-fill newly added tail elements.
+ * @ptr:     Address of buffer pointer to expand in place.
+ * @old_cnt: Previous element count.
+ * @new_cnt: Target element count.
+ * @elem_sz: Element size in bytes.
+ *
+ * Return: 0 on success, or -1 on allocation failure (leaving *ptr intact).
+ */
+static int wasm_grow_buf(
+    void  **ptr,
+    size_t  old_cnt,
+    size_t  new_cnt,
+    size_t  elem_sz)
+{
+    void *tmp = realloc(*ptr, new_cnt * elem_sz);
+    if (!tmp)
+    {
+        return -1;
+    }
+    if (new_cnt > old_cnt)
+    {
+        memset((char *)tmp + old_cnt * elem_sz, 0, (new_cnt - old_cnt) * elem_sz);
+    }
+    *ptr = tmp;
+    return 0;
+}
+
+/**
+ * wasm_grow_scratch() - Expand all ClusterScratch 1D buffers to new_N capacity.
+ * @s:     ClusterScratch pointer.
+ * @old_N: Previous cluster capacity.
+ * @new_N: Target cluster capacity.
+ *
+ * Return: 0 on success, or -1 on allocation failure.
+ */
+static int wasm_grow_scratch(
+    ClusterScratch *s,
+    size_t          old_N,
+    size_t          new_N)
+{
+    if (wasm_grow_buf((void **)&s->mixed_probs, old_N, new_N, sizeof(double)) != 0 ||
+        wasm_grow_buf((void **)&s->clmembflag, old_N, new_N, sizeof(int)) != 0 ||
+        wasm_grow_buf((void **)&s->active_clusters, old_N, new_N, sizeof(int)) != 0 ||
+        wasm_grow_buf((void **)&s->probsortedclindex, old_N, new_N, sizeof(int)) != 0 ||
+        wasm_grow_buf((void **)&s->cluster_probs, old_N, new_N, sizeof(double)) != 0 ||
+        wasm_grow_buf((void **)&s->current_gprobs, old_N, new_N, sizeof(double)) != 0 ||
+        wasm_grow_buf((void **)&s->entropy_p_current, old_N, new_N, sizeof(double)) != 0 ||
+        wasm_grow_buf((void **)&s->entropy_candidates, old_N, new_N, sizeof(Candidate)) != 0 ||
+        wasm_grow_buf((void **)&s->entropy_prob_scores, old_N, new_N, sizeof(TargetScore)) != 0 ||
+        wasm_grow_buf((void **)&s->entropy_prune_scores, old_N, new_N, sizeof(TargetScore)) != 0 ||
+        wasm_grow_buf((void **)&s->entropy_active_indices, old_N, new_N, sizeof(int)) != 0 ||
+        wasm_grow_buf((void **)&s->entropy_plog2p, old_N, new_N, sizeof(double)) != 0 ||
+        wasm_grow_buf((void **)&s->entropy_visited, old_N, new_N, sizeof(uint8_t)) != 0 ||
+        wasm_grow_buf((void **)&s->refine_queue, old_N, new_N, sizeof(Candidate)) != 0 ||
+        wasm_grow_buf((void **)&s->tuple_pred_candidates, old_N, new_N, sizeof(int)) != 0 ||
+        wasm_grow_buf((void **)&s->pred_candidates, old_N, new_N, sizeof(int)) != 0 ||
+        wasm_grow_buf((void **)&s->local_candidates, old_N, new_N, sizeof(int)) != 0)
+    {
+        return -1;
+    }
+
+    if ((s->d_min_scratch &&
+         wasm_grow_buf((void **)&s->d_min_scratch, old_N, new_N, sizeof(double)) != 0) ||
+        (s->d_max_scratch &&
+         wasm_grow_buf((void **)&s->d_max_scratch, old_N, new_N, sizeof(double)) != 0) ||
+        (s->pred_probs &&
+         wasm_grow_buf((void **)&s->pred_probs, old_N, new_N, sizeof(double)) != 0) ||
+        (s->sq16_cand_indices &&
+         wasm_grow_buf((void **)&s->sq16_cand_indices, old_N, new_N, sizeof(int)) != 0) ||
+        (s->sq16_anchor_ptrs &&
+         wasm_grow_buf((void **)&s->sq16_anchor_ptrs, old_N, new_N, sizeof(const int16_t *)) != 0))
+    {
+        return -1;
+    }
+
+    s->refine_queue_capacity = (int)new_N;
+    return 0;
 }
 
 /**
  * grow_capacity() - Double the maximum cluster capacity of a WASM clustering instance.
  * @h: Opaque WasmHandle instance pointer.
  *
- * Purpose & Context ("What is this used for?"):
- * Enables dynamic cluster growth in WebAssembly execution when maxnbclust was
- * set to 0 (unlimited mode). Doubles array allocations for clusters, scratch
- * buffers, telemetry tables, and re-strides 2D matrices (DCC, transition matrix)
- * without losing previously computed cluster anchors or membership statistics.
- *
  * Return: 0 on success, or -1 on memory allocation error.
  */
-static int grow_capacity(WasmHandle *h)
+static int grow_capacity(
+    WasmHandle *h)
 {
     int old_N = h->config.algo.maxnbclust;
-    int new_N = old_N * 2;
-
-    Cluster *new_clusters = (Cluster *)realloc(
-        h->state.clusters,
-        (size_t)new_N * sizeof(Cluster)
-    );
-    if (!new_clusters)
-    {
-        return -1;
-    }
-    memset(new_clusters + old_N, 0, (size_t)(new_N - old_N) * sizeof(Cluster));
-    h->state.clusters = new_clusters;
-
-    VisitorList *new_visitors = (VisitorList *)realloc(
-        h->state.cluster_visitors,
-        (size_t)new_N * sizeof(VisitorList)
-    );
-    if (!new_visitors)
-    {
-        return -1;
-    }
-    memset(new_visitors + old_N, 0, (size_t)(new_N - old_N) * sizeof(VisitorList));
-    h->state.cluster_visitors = new_visitors;
-
+    int new_N = (old_N > 0) ? old_N * 2 : 64;
+    size_t sz_old = (size_t)(old_N > 0 ? old_N : 0);
+    size_t sz_new = (size_t)new_N;
     ClusterScratch *s = &h->state.scratch;
-#define GROW_LINEAR(ptr, type)                                             \
-    do                                                                     \
-    {                                                                      \
-        type *tmp = (type *)realloc(ptr, (size_t)new_N * sizeof(type));    \
-        if (!tmp)                                                          \
-        {                                                                  \
-            return -1;                                                     \
-        }                                                                  \
-        memset(tmp + old_N, 0, (size_t)(new_N - old_N) * sizeof(type));     \
-        ptr = tmp;                                                         \
-    } while (0)
-
-    GROW_LINEAR(s->mixed_probs, double);
-    GROW_LINEAR(s->clmembflag, int);
-    GROW_LINEAR(s->probsortedclindex, int);
-    GROW_LINEAR(s->cluster_probs, double);
-    GROW_LINEAR(s->current_gprobs, double);
-    GROW_LINEAR(s->entropy_p_current, double);
-    GROW_LINEAR(s->entropy_candidates, Candidate);
-    GROW_LINEAR(s->entropy_prob_scores, TargetScore);
-    GROW_LINEAR(s->entropy_prune_scores, TargetScore);
-    GROW_LINEAR(s->entropy_active_indices, int);
-    GROW_LINEAR(s->entropy_plog2p, double);
-    GROW_LINEAR(s->entropy_visited, uint8_t);
-    GROW_LINEAR(s->refine_queue, Candidate);
-    GROW_LINEAR(s->tuple_pred_candidates, int);
-
-    s->refine_queue_capacity = new_N;
-
     ClusterTelemetry *t = &h->state.telemetry;
-    GROW_LINEAR(t->pruned_fraction_sum, double);
-    GROW_LINEAR(t->step_counts, long);
-    GROW_LINEAR(t->cluster_query_counts, long);
 
-#define GROW_LINEAR_N1(ptr, type)                                          \
-    do                                                                     \
-    {                                                                      \
-        type *tmp = (type *)realloc(ptr, (size_t)(new_N + 1) * sizeof(type)); \
-        if (!tmp)                                                          \
-        {                                                                  \
-            return -1;                                                     \
-        }                                                                  \
-        memset(tmp + (old_N + 1), 0, (size_t)(new_N - old_N) * sizeof(type)); \
-        ptr = tmp;                                                         \
-    } while (0)
-
-    GROW_LINEAR_N1(t->dist_counts, long);
-    GROW_LINEAR_N1(t->pruned_counts_by_dist, long);
-
-    GROW_LINEAR(h->temp_indices, int);
-    GROW_LINEAR(h->temp_dists, double);
-    GROW_LINEAR(h->sorting_candidates, Candidate);
-
-#undef GROW_LINEAR
-#undef GROW_LINEAR_N1
-
-    long *new_tm = (long *)grow_nxn_matrix(
-        h->state.transition_matrix, old_N, new_N, sizeof(long)
-    );
+    long *new_tm = (long *)grow_nxn_matrix_staged(
+        h->state.transition_matrix, old_N, new_N, sizeof(long));
     if (!new_tm)
     {
         return -1;
     }
+
+    uint64_t *new_mask = NULL;
+    if (h->config.optim.entropy_mode > 0 || s->consistency_mask != NULL)
+    {
+        size_t mask_words = sz_new * sz_new * ((sz_new + 63) / 64);
+        new_mask = (uint64_t *)calloc(mask_words, sizeof(uint64_t));
+        if (!new_mask)
+        {
+            free(new_tm);
+            return -1;
+        }
+    }
+
+    if (wasm_grow_buf((void **)&h->state.clusters, sz_old, sz_new, sizeof(Cluster)) != 0 ||
+        wasm_grow_buf((void **)&h->state.cluster_visitors, sz_old, sz_new,
+                      sizeof(VisitorList)) != 0 ||
+        wasm_grow_scratch(s, sz_old, sz_new) != 0 ||
+        wasm_grow_buf((void **)&t->pruned_fraction_sum, sz_old, sz_new, sizeof(double)) != 0 ||
+        wasm_grow_buf((void **)&t->step_counts, sz_old, sz_new, sizeof(long)) != 0 ||
+        wasm_grow_buf((void **)&t->cluster_query_counts, sz_old, sz_new, sizeof(long)) != 0 ||
+        wasm_grow_buf((void **)&t->dist_counts, sz_old + 1, sz_new + 1, sizeof(long)) != 0 ||
+        wasm_grow_buf((void **)&t->pruned_counts_by_dist, sz_old + 1, sz_new + 1,
+                      sizeof(long)) != 0 ||
+        wasm_grow_buf((void **)&h->temp_indices, sz_old, sz_new, sizeof(int)) != 0 ||
+        wasm_grow_buf((void **)&h->temp_dists, sz_old, sz_new, sizeof(double)) != 0 ||
+        wasm_grow_buf((void **)&h->sorting_candidates, sz_old, sz_new, sizeof(Candidate)) != 0 ||
+        dcc_grow_capacity(&h->state, sz_new, h->config.optim.sparse_dcc_mode) != 0)
+    {
+        free(new_tm);
+        free(new_mask);
+        return -1;
+    }
+
+    free(h->state.transition_matrix);
     h->state.transition_matrix = new_tm;
-
-    if (dcc_grow_capacity(&h->state, (size_t)new_N, h->config.optim.sparse_dcc_mode) != 0)
-    {
-        return -1;
-    }
-
-    size_t new_mask_words = (size_t)new_N * new_N * ((new_N + 63) / 64);
-    uint64_t *new_mask = (uint64_t *)calloc(new_mask_words, sizeof(uint64_t));
-    if (!new_mask)
-    {
-        return -1;
-    }
-    free(s->consistency_mask);
-    s->consistency_mask = new_mask;
-
     h->config.algo.maxnbclust = new_N;
     t->max_steps_recorded = new_N;
 
-    return 0;
-}
-
-/**
- * wasm_cluster_ensure_frame_buffer() - Ensure scratch frame buffer is allocated.
- * @h:    Opaque WasmHandle pointer.
- * @ndim: Dimensionality of frame.
- *
- * Purpose & Context ("What is this used for?"):
- * Replenishes h->frame.data after ownership of the buffer is transferred to a newly
- * created cluster anchor in cluster_frame(). Reuses existing heap buffer when not stolen.
- *
- * Return: 0 on success, or -1 on allocation failure.
- */
-static int wasm_cluster_ensure_frame_buffer(
-    WasmHandle *h,
-    int         ndim)
-{
-    if (h->frame.data == NULL)
+    if (new_mask != NULL)
     {
-        h->frame.data = (double *)malloc((size_t)ndim * sizeof(double));
-        if (!h->frame.data)
-        {
-            return -1;
-        }
-        h->frame.is_double = 1;
+        free(s->consistency_mask);
+        s->consistency_mask = new_mask;
+        recompute_consistency_mask(&h->config, &h->state);
     }
+
     return 0;
 }
 
 /**
- * wasm_cluster_process_frame() - Cluster a single incoming coordinate frame.
+ * wasm_cluster_process_frame() - Cluster a single incoming coordinate frame zero-copy.
  * @ptr:    Opaque WasmHandle pointer.
  * @coords: Array of double-precision coordinates of length ndim.
  * @ndim:   Dimensionality of the input coordinate vector.
- *
- * Purpose & Context ("What is this used for?"):
- * Serves as the real-time frame ingestion entry point for WebAssembly clients.
- * Feeds a newly arrived coordinate vector into the incremental clustering engine,
- * executing triangle-inequality pruning, entropy gating, and temporal prediction
- * to assign the frame to an existing cluster or create a new cluster anchor.
  *
  * Return: Assigned cluster index (>= 0), or negative value on error (-1: invalid,
  *         -2: maximum cluster limit reached).
@@ -606,36 +512,12 @@ int wasm_cluster_process_frame(
         return -1;
     }
 
-    /*
-     * The C step functions (initialize_initial_cluster,
-     * handle_new_cluster_creation) take ownership of
-     * current_frame->data via shallow copy + NULL:
-     *
-     *   state->clusters[k].anchor = *current_frame;
-     *   current_frame->data = NULL;
-     *
-     * This means each call must provide a FRESH heap
-     * allocation, just like native getframe() does.
-     * After cluster_frame() returns, h->frame.data
-     * will be NULL if the step code stole it.
-     */
-    if (wasm_cluster_ensure_frame_buffer(h, ndim) != 0)
-    {
-        return -1;
-    }
-
-    memcpy(h->frame.data, coords,
-           (size_t)ndim * sizeof(double));
-    h->frame.id = h->current_frame_id;
-    h->frame.width = ndim;
-    h->frame.height = 1;
-
-    if (h->user_maxcl == 0 &&
+    if ((h->unlimited_clusters || h->user_maxcl <= 0) &&
         h->state.num_clusters >= h->config.algo.maxnbclust - 1)
     {
         if (grow_capacity(h) != 0)
         {
-            return -1; /* OOM */
+            return -1;
         }
     }
 
@@ -644,34 +526,36 @@ int wasm_cluster_process_frame(
         trace_buffer_begin_frame(h->state.trace);
     }
 
+    Frame f_in = {0};
+    f_in.data = coords;
+    f_in.is_double = 1;
+    f_in.is_borrowed = 1;
+    f_in.id = h->current_frame_id;
+    f_in.width = ndim;
+    f_in.height = 1;
+
     int result = cluster_frame(
         &h->config,
         &h->state,
-        &h->frame,
+        &f_in,
         &h->prev_assigned,
-        NULL, /* ascii_out */
+        NULL,
         h->temp_indices,
         h->temp_dists,
         h->sorting_candidates,
-        NULL  /* verbose_candidates */
-    );
+        NULL);
 
     h->current_frame_id++;
     return result;
 }
 
 /**
- * wasm_cluster_process_batch() - Process a contiguous batch of coordinate frames.
+ * wasm_cluster_process_batch() - Process a contiguous batch of coordinate frames zero-copy.
  * @ptr:             Opaque WasmHandle pointer.
  * @coords_flat:     Contiguous array of input coordinates [num_frames * ndim].
  * @out_assignments: Output array to store assigned cluster indices [num_frames] (may be NULL).
  * @num_frames:      Number of consecutive frames in the batch.
  * @ndim:            Dimensionality of each frame vector.
- *
- * Purpose & Context ("What is this used for?"):
- * Maximizes throughput across the JavaScript-WebAssembly boundary by batching
- * multiple frames into a single function call, minimizing boundary crossing
- * overhead. Iterates through all frames and records per-frame cluster assignments.
  *
  * Return: Number of successfully processed frames (0..num_frames), or -1 on error.
  */
@@ -684,45 +568,40 @@ int wasm_cluster_process_batch(
     int     ndim)
 {
     WasmHandle *h = (WasmHandle *)ptr;
-    if (!h || !coords_flat || num_frames <= 0 ||
-        ndim != h->ndim)
+    if (!h || !coords_flat || num_frames <= 0 || ndim != h->ndim)
     {
         return -1;
     }
 
     for (int f = 0; f < num_frames; f++)
     {
-        if (wasm_cluster_ensure_frame_buffer(h, ndim) != 0)
-        {
-            return f;
-        }
-
-        memcpy(h->frame.data, &coords_flat[f * ndim], (size_t)ndim * sizeof(double));
-        h->frame.id = h->current_frame_id;
-        h->frame.width = ndim;
-        h->frame.height = 1;
-
-        if (h->user_maxcl == 0 &&
+        if ((h->unlimited_clusters || h->user_maxcl <= 0) &&
             h->state.num_clusters >= h->config.algo.maxnbclust - 1)
         {
             if (grow_capacity(h) != 0)
             {
-                /* Return count of frames processed successfully before OOM */
                 return f;
             }
         }
 
+        Frame f_in = {0};
+        f_in.data = &coords_flat[(size_t)f * (size_t)ndim];
+        f_in.is_double = 1;
+        f_in.is_borrowed = 1;
+        f_in.id = h->current_frame_id;
+        f_in.width = ndim;
+        f_in.height = 1;
+
         int assigned = cluster_frame(
             &h->config,
             &h->state,
-            &h->frame,
+            &f_in,
             &h->prev_assigned,
             NULL,
             h->temp_indices,
             h->temp_dists,
             h->sorting_candidates,
-            NULL
-        );
+            NULL);
 
         if (assigned == -2)
         {
@@ -1059,6 +938,7 @@ void wasm_cluster_reset(void *ptr)
     }
 
     int N = h->config.algo.maxnbclust;
+    size_t sz_N = (size_t)N;
     long maxnbfr = h->maxnbfr;
 
     h->current_frame_id = 0;
@@ -1070,7 +950,6 @@ void wasm_cluster_reset(void *ptr)
         trace_buffer_clear(h->state.trace);
     }
 
-    /* Free per-cluster anchor data */
     for (int i = 0; i < N; i++)
     {
         if (h->state.clusters[i].anchor.data)
@@ -1078,53 +957,47 @@ void wasm_cluster_reset(void *ptr)
             free(h->state.clusters[i].anchor.data);
             h->state.clusters[i].anchor.data = NULL;
         }
-    }
-
-    memset(h->state.clusters, 0,
-           (size_t)N * sizeof(Cluster));
-
-    /* Free visitor list arrays */
-    for (int i = 0; i < N; i++)
-    {
         if (h->state.cluster_visitors[i].records)
         {
-            free(
-                h->state.cluster_visitors[i].records
-            );
+            free(h->state.cluster_visitors[i].records);
         }
     }
-    memset(h->state.cluster_visitors, 0,
-           (size_t)N * sizeof(VisitorList));
 
-    /* Reset assignments */
+    memset(h->state.clusters, 0, sz_N * sizeof(Cluster));
+    memset(h->state.cluster_visitors, 0, sz_N * sizeof(VisitorList));
+
     for (long i = 0; i < maxnbfr; i++)
     {
         h->state.assignments[i] = -1;
     }
 
-    memset(h->state.frame_infos, 0,
-           (size_t)maxnbfr * sizeof(FrameInfo));
-    memset(h->state.transition_matrix, 0,
-           (size_t)N * N * sizeof(long));
+    frame_info_arena_destroy(&h->state.frame_info_arena);
+    frame_info_arena_init(&h->state.frame_info_arena, FRAME_INFO_ARENA_DEFAULT_CHUNK_SIZE);
+    memset(h->state.frame_infos, 0, (size_t)maxnbfr * sizeof(FrameInfo));
+    memset(h->state.transition_matrix, 0, sz_N * sz_N * sizeof(long));
 
-    /* Reset scratch */
     {
         ClusterScratch *s = &h->state.scratch;
-
         dcc_reset_matrix(&h->state, h->config.optim.sparse_dcc_mode);
-
-        size_t mask_words =
-            (size_t)N * N * ((N + 63) / 64);
-        memset(s->consistency_mask, 0,
-               mask_words * sizeof(uint64_t));
-
+        if (s->consistency_mask != NULL)
+        {
+            size_t mask_words = sz_N * sz_N * ((sz_N + 63) / 64);
+            memset(s->consistency_mask, 0, mask_words * sizeof(uint64_t));
+        }
+        memset(s->mixed_probs, 0, sz_N * sizeof(double));
+        memset(s->clmembflag, 0, sz_N * sizeof(int));
+        memset(s->active_clusters, 0, sz_N * sizeof(int));
+        memset(s->probsortedclindex, 0, sz_N * sizeof(int));
+        memset(s->cluster_probs, 0, sz_N * sizeof(double));
+        memset(s->current_gprobs, 0, sz_N * sizeof(double));
+        s->num_active_clusters = 0;
+        s->probsorted_count = 0;
         s->refine_queue_size = 0;
         s->refine_queue_idx = 0;
         s->refine_queue_last_num_clusters = 0;
         s->tuple_pred_count = 0;
-    } // Reset scratch
+    }
 
-    /* Reset telemetry (preserve array pointers) */
     {
         ClusterTelemetry *t = &h->state.telemetry;
         double *pfsum = t->pruned_fraction_sum;
@@ -1145,30 +1018,25 @@ void wasm_cluster_reset(void *ptr)
 
         if (pfsum)
         {
-            memset(pfsum, 0,
-                   (size_t)N * sizeof(double));
+            memset(pfsum, 0, sz_N * sizeof(double));
         }
         if (scnt)
         {
-            memset(scnt, 0,
-                   (size_t)N * sizeof(long));
+            memset(scnt, 0, sz_N * sizeof(long));
         }
         if (dcnt)
         {
-            memset(dcnt, 0,
-                   (size_t)(N + 1) * sizeof(long));
+            memset(dcnt, 0, (sz_N + 1) * sizeof(long));
         }
         if (pcnt)
         {
-            memset(pcnt, 0,
-                   (size_t)(N + 1) * sizeof(long));
+            memset(pcnt, 0, (sz_N + 1) * sizeof(long));
         }
         if (qcnt)
         {
-            memset(qcnt, 0,
-                   (size_t)N * sizeof(long));
+            memset(qcnt, 0, sz_N * sizeof(long));
         }
-    } // Reset telemetry
+    }
 }
 
 /**
@@ -1284,7 +1152,6 @@ void wasm_cluster_free(void *ptr)
         h->state.trace = NULL;
     }
 
-    /* Free per-cluster anchor data */
     if (h->state.clusters != NULL)
     {
         for (int i = 0; i < N; i++)
@@ -1296,31 +1163,29 @@ void wasm_cluster_free(void *ptr)
         }
     }
 
-    /* Free visitor list arrays */
     if (h->state.cluster_visitors != NULL)
     {
         for (int i = 0; i < N; i++)
         {
             if (h->state.cluster_visitors[i].records)
             {
-                free(
-                    h->state.cluster_visitors[i].records
-                );
+                free(h->state.cluster_visitors[i].records);
             }
         }
     }
 
+    frame_info_arena_destroy(&h->state.frame_info_arena);
     free(h->state.clusters);
     free(h->state.cluster_visitors);
     free(h->state.assignments);
     free(h->state.frame_infos);
     free(h->state.transition_matrix);
 
-    /* Free scratch */
     {
         ClusterScratch *s = &h->state.scratch;
         free(s->mixed_probs);
         free(s->clmembflag);
+        free(s->active_clusters);
         free(s->probsortedclindex);
         free(s->cluster_probs);
         free(s->current_gprobs);
@@ -1337,9 +1202,13 @@ void wasm_cluster_free(void *ptr)
         free(s->tuple_pred_candidates);
         free(s->pred_candidates);
         free(s->local_candidates);
-    } // Free scratch
+        free(s->d_min_scratch);
+        free(s->d_max_scratch);
+        free(s->pred_probs);
+        free(s->sq16_cand_indices);
+        free((void *)s->sq16_anchor_ptrs);
+    }
 
-    /* Free telemetry arrays */
     {
         ClusterTelemetry *t = &h->state.telemetry;
         free(t->pruned_fraction_sum);
@@ -1347,13 +1216,13 @@ void wasm_cluster_free(void *ptr)
         free(t->dist_counts);
         free(t->pruned_counts_by_dist);
         free(t->cluster_query_counts);
-    } // Free telemetry arrays
+    }
 
     free(h->temp_indices);
     free(h->temp_dists);
     free(h->sorting_candidates);
 
-    if (h->frame.data)
+    if (h->frame.data && !h->frame.is_borrowed && !h->frame.is_mmap)
     {
         free(h->frame.data);
     }
@@ -1534,10 +1403,12 @@ void wasm_cluster_set_unlimited(
 
     if (unlimited)
     {
+        h->unlimited_clusters = 1;
         h->user_maxcl = 0;
     }
     else
     {
+        h->unlimited_clusters = 0;
         h->user_maxcl = h->config.algo.maxnbclust;
     }
 }

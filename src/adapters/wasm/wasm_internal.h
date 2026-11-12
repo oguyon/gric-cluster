@@ -78,6 +78,7 @@ typedef struct
     int            current_frame_id;
     int            prev_assigned;
     int            user_maxcl;
+    int            unlimited_clusters;
     int           *temp_indices;
     double        *temp_dists;
     Candidate     *sorting_candidates;
@@ -92,6 +93,7 @@ typedef struct
     MultiTileState *mts;
     TileMap        *tile_map;
     Frame          *scatter_buf;
+    int            *tile_assigns;
     int             ndim;
     long            maxnbfr;
     int             current_frame_id;

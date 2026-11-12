@@ -10,6 +10,7 @@
  */
 
 #include "knn_cuda_ivf.h"
+#include "knn_cuda.h"
 #include "gpu/cuda_common.h"
 #include "gpu/cuda_ivf_index.h"
 #include "knn_reader.h"
@@ -124,8 +125,8 @@ __global__ void select_candidate_clusters_kernel(
         }
     }
 
-    int g_q = q_start + q;
-    float q_norm = d_Q_norms[g_q];
+    (void)q_start;
+    float q_norm = d_Q_norms[q];
     const float *p_row = d_P_anchors + (size_t)q * (size_t)K;
 
     if (d_cluster_graph_adj != NULL && cluster_graph_k > 0)
@@ -808,178 +809,267 @@ __global__ void knn_ivf_streaming_single_frame_kernel(
     int tid = threadIdx.x;
     int lane = tid % 32;
     int warp_id = tid / 32;
+    int num_warps = (blockDim.x + 31) / 32;
+    if (num_warps > 32)
+    {
+        num_warps = 32;
+    }
 
     __shared__ float s_query_norm;
+    __shared__ float s_active_bounds[MAX_ACTIVE_CLUSTERS];
     __shared__ int   s_active_clusters[MAX_ACTIVE_CLUSTERS];
-    __shared__ int   s_active_count;
-    __shared__ float s_warp_dists[4][MAX_STATIC_K];
-    __shared__ int   s_warp_ids[4][MAX_STATIC_K];
+    __shared__ float s_warp_tau[32];
+    __shared__ float s_warp_dists[32][MAX_STATIC_K];
+    __shared__ int   s_warp_ids[32][MAX_STATIC_K];
 
-    if (tid == 0)
+    if (k <= 0)
     {
-        s_query_norm = 0.0f;
+        return;
+    }
+
+    int eff_k = (k < MAX_STATIC_K) ? k : MAX_STATIC_K;
+    int eff_nprobe = (nprobe < MAX_ACTIVE_CLUSTERS) ? nprobe : MAX_ACTIVE_CLUSTERS;
+    if (eff_nprobe > K)
+    {
+        eff_nprobe = K;
+    }
+    if (eff_nprobe < 1)
+    {
+        eff_nprobe = (K > 0) ? 1 : 0;
+    }
+
+    if (eff_nprobe <= 0)
+    {
+        for (int i = tid; i < k; i += blockDim.x)
+        {
+            d_out_indices[i] = -1;
+            d_out_dists[i]   = -1.0;
+        }
+        return;
+    }
+
+    /* Step 1: Compute query norm across active warps */
+    float local_q_norm = 0.0f;
+    if (warp_id < num_warps)
+    {
+        for (int d = tid; d < D; d += num_warps * 32)
+        {
+            float val = d_query[d];
+            local_q_norm += val * val;
+        }
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset /= 2)
+        {
+            local_q_norm += __shfl_down_sync(0xffffffff, local_q_norm, offset);
+        }
+        if (lane == 0)
+        {
+            s_warp_tau[warp_id] = local_q_norm;
+        }
     }
     __syncthreads();
 
-    /* Step 1: Compute query norm */
-    float local_q_norm = 0.0f;
-    for (int d = tid; d < D; d += blockDim.x)
+    if (tid == 0)
     {
-        float val = d_query[d];
-        local_q_norm += val * val;
+        float sum_norm = 0.0f;
+        for (int w = 0; w < num_warps; w++)
+        {
+            sum_norm += s_warp_tau[w];
+        }
+        s_query_norm = sum_norm;
     }
-    #pragma unroll
-    for (int offset = 16; offset > 0; offset /= 2)
+    for (int i = tid; i < eff_nprobe; i += blockDim.x)
     {
-        local_q_norm += __shfl_down_sync(0xffffffff, local_q_norm, offset);
-    }
-    if (lane == 0)
-    {
-        atomicAdd(&s_query_norm, local_q_norm);
+        s_active_bounds[i]   = 1e30f;
+        s_active_clusters[i] = -1;
     }
     __syncthreads();
 
     float q_norm = s_query_norm;
 
-    /* Step 2: Threadblock selects top candidate clusters */
-    float best_b = 1e30f;
-    int   best_c = -1;
-
-    for (int c = tid; c < K; c += blockDim.x)
+    /* Step 2: Select global smallest-lower-bound eff_nprobe clusters */
+    for (int c_base = 0; c_base < K; c_base += num_warps)
     {
-        const float *a_vec = d_anchors + (size_t)c * (size_t)D;
-        float dot = 0.0f;
-        for (int d = 0; d < D; d++)
+        if (warp_id < num_warps)
         {
-            dot += d_query[d] * a_vec[d];
+            int c = c_base + warp_id;
+            float lb = 1e30f;
+            if (c < K)
+            {
+                const float *a_vec = d_anchors + (size_t)c * (size_t)D;
+                float dot = 0.0f;
+                for (int d = lane; d < D; d += 32)
+                {
+                    dot += d_query[d] * a_vec[d];
+                }
+                #pragma unroll
+                for (int offset = 16; offset > 0; offset /= 2)
+                {
+                    dot += __shfl_down_sync(0xffffffff, dot, offset);
+                }
+                if (lane == 0)
+                {
+                    float a_norm = d_anchor_norms[c];
+                    float dist_sq = q_norm + a_norm - 2.0f * dot;
+                    if (dist_sq < 0.0f)
+                    {
+                        dist_sq = 0.0f;
+                    }
+                    lb = sqrtf(dist_sq) - d_cluster_radii[c];
+                    if (lb < 0.0f)
+                    {
+                        lb = 0.0f;
+                    }
+                }
+            }
+            if (lane == 0)
+            {
+                s_warp_tau[warp_id] = lb;
+            }
         }
-        float a_norm = d_anchor_norms[c];
-        float dist_sq = q_norm + a_norm - 2.0f * dot;
-        if (dist_sq < 0.0f) dist_sq = 0.0f;
-        float lb = sqrtf(dist_sq) - d_cluster_radii[c];
-        if (lb < 0.0f) lb = 0.0f;
+        __syncthreads();
 
-        if (lb < best_b)
-        {
-            best_b = lb;
-            best_c = c;
-        }
-    }
-
-    /* Collect top clusters into shared memory */
-    if (tid == 0)
-    {
-        s_active_count = 0;
-    }
-    __syncthreads();
-
-    if (best_c >= 0)
-    {
-        int slot = atomicAdd(&s_active_count, 1);
-        if (slot < MAX_ACTIVE_CLUSTERS)
-        {
-            s_active_clusters[slot] = best_c;
-        }
-    }
-    __syncthreads();
-
-    int total_clusters_to_search = (s_active_count < nprobe) ? s_active_count : nprobe;
-    if (total_clusters_to_search <= 0 && K > 0)
-    {
         if (tid == 0)
         {
-            s_active_clusters[0] = 0;
-            s_active_count = 1;
+            for (int w = 0; w < num_warps; w++)
+            {
+                int cand_c = c_base + w;
+                if (cand_c >= K)
+                {
+                    break;
+                }
+                float cand_lb = s_warp_tau[w];
+                if (cand_lb < s_active_bounds[eff_nprobe - 1])
+                {
+                    int pos = eff_nprobe - 1;
+                    while (pos > 0 && s_active_bounds[pos - 1] > cand_lb)
+                    {
+                        s_active_bounds[pos]   = s_active_bounds[pos - 1];
+                        s_active_clusters[pos] = s_active_clusters[pos - 1];
+                        pos--;
+                    }
+                    s_active_bounds[pos]   = cand_lb;
+                    s_active_clusters[pos] = cand_c;
+                }
+            }
         }
-        total_clusters_to_search = 1;
+        __syncthreads();
     }
-    __syncthreads();
+
+    int total_clusters_to_search = eff_nprobe;
 
     /* Step 3: Initialize warp heaps */
-    if (lane == 0)
+    if (warp_id < num_warps && lane == 0)
     {
-        for (int i = 0; i < k; i++)
+        for (int i = 0; i < eff_k; i++)
         {
             s_warp_dists[warp_id][i] = 1e30f;
             s_warp_ids[warp_id][i]   = -1;
         }
     }
-    float my_tau_sq = 1e30f;
+    __syncthreads();
 
-    /* Distribute active clusters across the 4 warps */
-    for (int a = warp_id; a < total_clusters_to_search; a += 4)
+    if (warp_id < num_warps)
     {
-        int c = s_active_clusters[a];
-        int start_off = d_cluster_offsets[c];
-        int count = d_cluster_sizes[c];
+        float my_tau_sq = 1e30f;
 
-        for (int m = 0; m < count; m++)
+        /* Distribute active clusters across active warps */
+        for (int a = warp_id; a < total_clusters_to_search; a += num_warps)
         {
-            int cand_idx = start_off + m;
-            int g_c = d_member_frame_ids[cand_idx];
-
-            if (!is_cross_dataset)
+            int c = s_active_clusters[a];
+            if (c < 0)
             {
-                if (abs(query_frame_id - g_c) < dtmin) continue;
-                if (past_only && g_c >= query_frame_id) continue;
-                if (future_only && g_c <= query_frame_id) continue;
+                continue;
+            }
+            float cl_lb = s_active_bounds[a];
+            if (cl_lb * cl_lb >= my_tau_sq)
+            {
+                break;
             }
 
-            const float *cand_vec = d_vectors_ivf + (size_t)cand_idx * (size_t)D;
-            float diff_sum = 0.0f;
-            for (int d = lane; d < D; d += 32)
-            {
-                float diff = d_query[d] - cand_vec[d];
-                diff_sum += diff * diff;
-            }
-            #pragma unroll
-            for (int offset = 16; offset > 0; offset /= 2)
-            {
-                diff_sum += __shfl_down_sync(0xffffffff, diff_sum, offset);
-            }
+            int start_off = d_cluster_offsets[c];
+            int count = d_cluster_sizes[c];
 
-            if (lane == 0)
+            for (int m = 0; m < count; m++)
             {
-                if (rlim_sq <= 0.0f || diff_sum <= rlim_sq)
+                int cand_idx = start_off + m;
+                int g_c = d_member_frame_ids[cand_idx];
+
+                if (!is_cross_dataset)
                 {
-                    if (diff_sum < my_tau_sq)
+                    if (abs(query_frame_id - g_c) < dtmin)
                     {
-                        int pos = k - 1;
-                        while (pos > 0 &&
-                               s_warp_dists[warp_id][pos - 1] > diff_sum)
-                        {
-                            s_warp_dists[warp_id][pos] =
-                                s_warp_dists[warp_id][pos - 1];
-                            s_warp_ids[warp_id][pos]   =
-                                s_warp_ids[warp_id][pos - 1];
-                            pos--;
-                        }
-                        s_warp_dists[warp_id][pos] = diff_sum;
-                        s_warp_ids[warp_id][pos]   = g_c;
-                        my_tau_sq = s_warp_dists[warp_id][k - 1];
+                        continue;
+                    }
+                    if (past_only && g_c >= query_frame_id)
+                    {
+                        continue;
+                    }
+                    if (future_only && g_c <= query_frame_id)
+                    {
+                        continue;
                     }
                 }
-            }
-            my_tau_sq = __shfl_sync(0xffffffff, my_tau_sq, 0);
-        } // for (int m = 0; ...)
-    } // for (int a = warp_id; ...)
+
+                const float *cand_vec = d_vectors_ivf + (size_t)cand_idx * (size_t)D;
+                float diff_sum = 0.0f;
+                for (int d = lane; d < D; d += 32)
+                {
+                    float diff = d_query[d] - cand_vec[d];
+                    diff_sum += diff * diff;
+                }
+                #pragma unroll
+                for (int offset = 16; offset > 0; offset /= 2)
+                {
+                    diff_sum += __shfl_down_sync(0xffffffff, diff_sum, offset);
+                }
+
+                if (lane == 0)
+                {
+                    if (rlim_sq <= 0.0f || diff_sum <= rlim_sq)
+                    {
+                        if (diff_sum < my_tau_sq)
+                        {
+                            int pos = eff_k - 1;
+                            while (pos > 0 &&
+                                   s_warp_dists[warp_id][pos - 1] > diff_sum)
+                            {
+                                s_warp_dists[warp_id][pos] =
+                                    s_warp_dists[warp_id][pos - 1];
+                                s_warp_ids[warp_id][pos]   =
+                                    s_warp_ids[warp_id][pos - 1];
+                                pos--;
+                            }
+                            s_warp_dists[warp_id][pos] = diff_sum;
+                            s_warp_ids[warp_id][pos]   = g_c;
+                            my_tau_sq = s_warp_dists[warp_id][eff_k - 1];
+                        }
+                    }
+                }
+                my_tau_sq = __shfl_sync(0xffffffff, my_tau_sq, 0);
+            } // for (int m = 0; ...)
+        } // for (int a = warp_id; ...)
+    }
 
     __syncthreads();
 
-    /* Warp 0 merges the 4 heaps and writes the final output */
+    /* Warp 0 merges active warp heaps and writes the final output */
     if (warp_id == 0 && lane == 0)
     {
-        for (int w = 1; w < 4; w++)
+        for (int w = 1; w < num_warps; w++)
         {
-            for (int j = 0; j < k; j++)
+            for (int j = 0; j < eff_k; j++)
             {
                 float cand_d = s_warp_dists[w][j];
                 int   cand_g = s_warp_ids[w][j];
-                if (cand_g < 0) continue;
-
-                if (cand_d < s_warp_dists[0][k - 1])
+                if (cand_g < 0)
                 {
-                    int pos = k - 1;
+                    continue;
+                }
+
+                if (cand_d < s_warp_dists[0][eff_k - 1])
+                {
+                    int pos = eff_k - 1;
                     while (pos > 0 && s_warp_dists[0][pos - 1] > cand_d)
                     {
                         s_warp_dists[0][pos] = s_warp_dists[0][pos - 1];
@@ -992,12 +1082,17 @@ __global__ void knn_ivf_streaming_single_frame_kernel(
             }
         }
 
-        for (int i = 0; i < k; i++)
+        for (int i = 0; i < eff_k; i++)
         {
             d_out_indices[i] = s_warp_ids[0][i];
             d_out_dists[i]   = (s_warp_ids[0][i] >= 0)
                 ? (double)sqrtf(s_warp_dists[0][i])
                 : -1.0;
+        }
+        for (int i = eff_k; i < k; i++)
+        {
+            d_out_indices[i] = -1;
+            d_out_dists[i]   = -1.0;
         }
     }
 }
@@ -1105,7 +1200,7 @@ int knn_cuda_run_ivf_search(
     long    batch_starts[2] = {0, 0};
     int     batch_lens[2] = {0, 0};
 
-    float *d_Q_norms = NULL;
+    float  *d_Q_norms[2] = {NULL, NULL};
     unsigned long long *d_total_evals = NULL;
     void   *frame_scratch = NULL;
     KnnFrameReader query_reader;
@@ -1129,6 +1224,10 @@ int knn_cuda_run_ivf_search(
 
     if (is_cached)
     {
+        if (gric_cuda_init(config->gpu_device_id) != 0)
+        {
+            goto cleanup;
+        }
         ivf_idx = (GpuIvfIndex *)mut_model->gpu_ivf_index;
         cublas_handle = (cublasHandle_t)mut_model->gpu_cublas_handle;
         d_anchors = mut_model->gpu_d_anchors;
@@ -1136,26 +1235,31 @@ int knn_cuda_run_ivf_search(
     }
     else
     {
-        /* Destroy any previous stale cache on mut_model */
-        if (mut_model->gpu_ivf_index != NULL)
+        /* Destroy any previous stale cache on mut_model on its owning device */
+        if (mut_model->gpu_ivf_index != NULL || mut_model->gpu_cublas_handle != NULL ||
+            mut_model->gpu_d_anchors != NULL || mut_model->gpu_d_anchor_norms != NULL)
         {
-            gpu_ivf_index_destroy((GpuIvfIndex *)mut_model->gpu_ivf_index);
-            mut_model->gpu_ivf_index = NULL;
-        }
-        if (mut_model->gpu_cublas_handle != NULL)
-        {
-            cublasDestroy((cublasHandle_t)mut_model->gpu_cublas_handle);
-            mut_model->gpu_cublas_handle = NULL;
-        }
-        if (mut_model->gpu_d_anchors != NULL)
-        {
-            cudaFree(mut_model->gpu_d_anchors);
-            mut_model->gpu_d_anchors = NULL;
-        }
-        if (mut_model->gpu_d_anchor_norms != NULL)
-        {
-            cudaFree(mut_model->gpu_d_anchor_norms);
-            mut_model->gpu_d_anchor_norms = NULL;
+            (void)cudaSetDevice(mut_model->gpu_device_id);
+            if (mut_model->gpu_ivf_index != NULL)
+            {
+                gpu_ivf_index_destroy((GpuIvfIndex *)mut_model->gpu_ivf_index);
+                mut_model->gpu_ivf_index = NULL;
+            }
+            if (mut_model->gpu_cublas_handle != NULL)
+            {
+                cublasDestroy((cublasHandle_t)mut_model->gpu_cublas_handle);
+                mut_model->gpu_cublas_handle = NULL;
+            }
+            if (mut_model->gpu_d_anchors != NULL)
+            {
+                cudaFree(mut_model->gpu_d_anchors);
+                mut_model->gpu_d_anchors = NULL;
+            }
+            if (mut_model->gpu_d_anchor_norms != NULL)
+            {
+                cudaFree(mut_model->gpu_d_anchor_norms);
+                mut_model->gpu_d_anchor_norms = NULL;
+            }
         }
 
         /* Step 1: Build GPU Inverted Index */
@@ -1166,7 +1270,7 @@ int knn_cuda_run_ivf_search(
         }
 
         CUBLAS_CHECK(cublasCreate(&cublas_handle));
-        cublasSetMathMode(cublas_handle, CUBLAS_TF32_TENSOR_OP_MATH);
+        cublasSetMathMode(cublas_handle, CUBLAS_DEFAULT_MATH);
 
         /* Upload cluster anchors and compute norms */
         host_anchors = (float *)malloc((size_t)K * (size_t)D * sizeof(float));
@@ -1177,6 +1281,10 @@ int knn_cuda_run_ivf_search(
 
         for (int c = 0; c < K; c++)
         {
+            if (model->clusters[c].anchor_data == NULL)
+            {
+                goto cleanup;
+            }
             float *dst = host_anchors + (size_t)c * (size_t)D;
             if (model->is_double)
             {
@@ -1240,6 +1348,7 @@ int knn_cuda_run_ivf_search(
         CUDA_CHECK(cudaStreamCreate(&streams[s]));
 
         CUDA_CHECK(cudaMalloc((void **)&d_Q[s], (size_t)B_q_max * (size_t)D * sizeof(float)));
+        CUDA_CHECK(cudaMalloc((void **)&d_Q_norms[s], (size_t)B_q_max * sizeof(float)));
         CUDA_CHECK(cudaMalloc((void **)&d_P_anchors[s],
                               (size_t)B_q_max * (size_t)K * sizeof(float)));
         CUDA_CHECK(cudaMalloc((void **)&d_active_clusters[s],
@@ -1262,7 +1371,6 @@ int knn_cuda_run_ivf_search(
                                   (size_t)B_q_max * (size_t)k * sizeof(int)));
     }
 
-    CUDA_CHECK(cudaMalloc((void **)&d_Q_norms, (size_t)N_query * sizeof(float)));
     CUDA_CHECK(cudaMalloc((void **)&d_total_evals, sizeof(unsigned long long)));
     CUDA_CHECK(cudaMemset(d_total_evals, 0, sizeof(unsigned long long)));
 
@@ -1360,7 +1468,10 @@ int knn_cuda_run_ivf_search(
         {
             for (int i = 0; i < cur_Bq; i++)
             {
-                knn_reader_read_frame(&query_reader, q_start + i, frame_scratch);
+                if (knn_reader_read_frame(&query_reader, q_start + i, frame_scratch) != 0)
+                {
+                    goto cleanup;
+                }
                 float *dst = host_query_batch[slot] + (size_t)i * (size_t)D;
                 if (model->is_double)
                 {
@@ -1386,11 +1497,11 @@ int knn_cuda_run_ivf_search(
             int threads = 128;
             int blocks = (cur_Bq + (threads / 32) - 1) / (threads / 32);
             compute_vector_norms_kernel<<<blocks, threads, 0, streams[slot]>>>(
-                d_Q[slot], cur_Bq, (int)D, d_Q_norms + q_start);
+                d_Q[slot], cur_Bq, (int)D, d_Q_norms[slot]);
             CUDA_CHECK(cudaGetLastError());
         }
 
-        /* Stage 1: Coarse Anchor Filter via cuBLAS TF32 GEMM on streams[slot] */
+        /* Stage 1: Coarse Anchor Filter via cuBLAS IEEE FP32 GEMM on streams[slot] */
         CUBLAS_CHECK(cublasSetStream(cublas_handle, streams[slot]));
         CUBLAS_CHECK(cublasSgemm(cublas_handle, CUBLAS_OP_T, CUBLAS_OP_N,
                                  K, cur_Bq, (int)D,
@@ -1405,7 +1516,7 @@ int knn_cuda_run_ivf_search(
             int warps_per_block = threads_per_block / 32;
             int blocks = (cur_Bq + warps_per_block - 1) / warps_per_block;
             select_candidate_clusters_kernel<<<blocks, threads_per_block, 0, streams[slot]>>>(
-                d_Q_norms, d_anchor_norms, d_P_anchors[slot], ivf_idx->d_cluster_radii,
+                d_Q_norms[slot], d_anchor_norms, d_P_anchors[slot], ivf_idx->d_cluster_radii,
                 (config->use_cluster_graph ? ivf_idx->d_cluster_graph_adj : NULL),
                 ivf_idx->cluster_graph_k,
                 cur_Bq, K, nprobe, (int)q_start,
@@ -1520,6 +1631,14 @@ int knn_cuda_run_ivf_search(
     status = 0;
 
 cleanup:
+    for (int s = 0; s < 2; s++)
+    {
+        if (streams[s] != NULL)
+        {
+            (void)cudaStreamSynchronize(streams[s]);
+        }
+    }
+
     if (query_reader_opened)
     {
         knn_reader_close(&query_reader);
@@ -1576,6 +1695,10 @@ cleanup:
         {
             cudaFree(d_P_anchors[s]);
         }
+        if (d_Q_norms[s] != NULL)
+        {
+            cudaFree(d_Q_norms[s]);
+        }
         if (d_Q[s] != NULL)
         {
             cudaFree(d_Q[s]);
@@ -1589,10 +1712,6 @@ cleanup:
     if (d_total_evals != NULL)
     {
         cudaFree(d_total_evals);
-    }
-    if (d_Q_norms != NULL)
-    {
-        cudaFree(d_Q_norms);
     }
 
     if (cublas_handle != NULL)
@@ -1656,16 +1775,15 @@ int knn_cuda_ivf_search_single_frame(
     int            *out_indices,
     float          *out_dists)
 {
+    (void)model;
+    (void)query_frame;
     (void)is_double;
     (void)k;
+    (void)out_indices;
+    (void)out_dists;
 
-    if (model == NULL || query_frame == NULL || out_indices == NULL || out_dists == NULL)
-    {
-        return -1;
-    }
-
-    /* Fallback/Stub to guarantee instant link compatibility with streaming callers */
-    return 0;
+    /* Unsupported stub: return -1 so callers fall back instead of reading uninitialized output */
+    return -1;
 }
 
 /**
@@ -1680,10 +1798,15 @@ extern "C" void knn_cuda_model_free(
         return;
     }
 
+    int prev_dev = 0;
+    int got_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+
+    knn_cuda_free_cached_anchor_store(model);
+
     if (model->gpu_ivf_index != NULL || model->gpu_cublas_handle != NULL ||
         model->gpu_d_anchors != NULL || model->gpu_d_anchor_norms != NULL)
     {
-        cudaSetDevice(model->gpu_device_id);
+        (void)cudaSetDevice(model->gpu_device_id);
         if (model->gpu_ivf_index != NULL)
         {
             gpu_ivf_index_destroy((GpuIvfIndex *)model->gpu_ivf_index);
@@ -1709,7 +1832,7 @@ extern "C" void knn_cuda_model_free(
     if (model->gpu_bf_cublas_handle != NULL || model->gpu_d_C != NULL ||
         model->gpu_d_C_norms != NULL)
     {
-        cudaSetDevice(model->gpu_bf_device_id);
+        (void)cudaSetDevice(model->gpu_bf_device_id);
         if (model->gpu_bf_cublas_handle != NULL)
         {
             cublasDestroy((cublasHandle_t)model->gpu_bf_cublas_handle);
@@ -1725,6 +1848,11 @@ extern "C" void knn_cuda_model_free(
             cudaFree(model->gpu_d_C_norms);
             model->gpu_d_C_norms = NULL;
         }
+    }
+
+    if (got_prev)
+    {
+        (void)cudaSetDevice(prev_dev);
     }
 }
 

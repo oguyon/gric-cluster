@@ -206,7 +206,7 @@ static __global__ void gpu_pass2_triangle_prune_warp_kernel(
     {
         best_c = init_c;
         best_d = d_init_dist[i];
-        if (best_d <= 0.0f)
+        if (best_d < 0.0f)
         {
             const float *a_vec = d_A + (size_t)init_c * (size_t)D;
             float sum_sq = 0.0f;
@@ -341,6 +341,47 @@ int cluster_cuda_is_available(void)
     return gric_cuda_is_available();
 }
 
+static void record_pass2_frame_result(
+    ClusterState *state,
+    long          t,
+    int           best_cl,
+    float         best_d,
+    long         *frames_reassigned)
+{
+    if (best_cl >= 0 && best_cl != state->assignments[t])
+    {
+        (*frames_reassigned)++;
+        state->assignments[t] = best_cl;
+    }
+
+    if (state->assignment_dists != NULL)
+    {
+        state->assignment_dists[t] = (double)best_d;
+    }
+
+    if (state->frame_infos != NULL)
+    {
+        state->frame_infos[t].assignment = best_cl;
+        state->frame_infos[t].assigned_dist = (double)best_d;
+        if (state->frame_infos[t].cluster_indices == NULL ||
+            state->frame_infos[t].distances == NULL)
+        {
+            (void)frame_info_arena_alloc_records(
+                &state->frame_info_arena,
+                1,
+                &state->frame_infos[t].cluster_indices,
+                &state->frame_infos[t].distances);
+        }
+        if (state->frame_infos[t].cluster_indices != NULL &&
+            state->frame_infos[t].distances != NULL)
+        {
+            state->frame_infos[t].cluster_indices[0] = best_cl;
+            state->frame_infos[t].distances[0] = (double)best_d;
+            state->frame_infos[t].num_dists = 1;
+        }
+    }
+}
+
 long cluster_cuda_run_pass2(
     ClusterConfig *config,
     ClusterState  *state)
@@ -432,7 +473,7 @@ long cluster_cuda_run_pass2(
     }
 
     CUBLAS_CHECK(cublasCreate(&cublas_handle));
-    cublasSetMathMode(cublas_handle, CUBLAS_TF32_TENSOR_OP_MATH);
+    cublasSetMathMode(cublas_handle, CUBLAS_DEFAULT_MATH);
 
     host_anchors = (float *)malloc((size_t)K * (size_t)D * sizeof(float));
     if (host_anchors == NULL)
@@ -542,27 +583,10 @@ long cluster_cuda_run_pass2(
             int prev_B = batch_lens[slot];
             for (int i = 0; i < prev_B; i++)
             {
-                long t = prev_t + i;
-                int best_cl = host_best_cl[slot][i];
-                float best_d = host_best_dist[slot][i];
-
-                if (best_cl >= 0 && best_cl != state->assignments[t])
-                {
-                    frames_reassigned++;
-                    state->assignments[t] = best_cl;
-                }
-
-                if (state->frame_infos != NULL)
-                {
-                    state->frame_infos[t].assignment = best_cl;
-                    state->frame_infos[t].assigned_dist = (double)best_d;
-                    if (state->frame_infos[t].cluster_indices != NULL &&
-                        state->frame_infos[t].distances != NULL)
-                    {
-                        state->frame_infos[t].cluster_indices[0] = best_cl;
-                        state->frame_infos[t].distances[0] = (double)best_d;
-                    }
-                }
+                record_pass2_frame_result(
+                    state, prev_t + i,
+                    host_best_cl[slot][i], host_best_dist[slot][i],
+                    &frames_reassigned);
             }
             batch_lens[slot] = 0;
         }
@@ -593,9 +617,16 @@ long cluster_cuda_run_pass2(
             free_frame(fr);
 
             host_init_cl[slot][i] = state->assignments[t];
-            if (state->frame_infos != NULL)
+            if (state->assignments[t] >= 0 && state->assignment_dists != NULL &&
+                state->assignment_dists[t] >= 0.0)
             {
-                if (state->frame_infos[t].assigned_dist > 0.0)
+                host_init_dist[slot][i] = (float)state->assignment_dists[t];
+            }
+            else if (state->frame_infos != NULL)
+            {
+                if (state->frame_infos[t].assigned_dist > 0.0 ||
+                    (state->frame_infos[t].num_dists > 0 &&
+                     state->frame_infos[t].assigned_dist >= 0.0))
                 {
                     host_init_dist[slot][i] = (float)state->frame_infos[t].assigned_dist;
                 }
@@ -720,27 +751,10 @@ long cluster_cuda_run_pass2(
         int prev_B = batch_lens[s];
         for (int i = 0; i < prev_B; i++)
         {
-            long t = prev_t + i;
-            int best_cl = host_best_cl[s][i];
-            float best_d = host_best_dist[s][i];
-
-            if (best_cl >= 0 && best_cl != state->assignments[t])
-            {
-                frames_reassigned++;
-                state->assignments[t] = best_cl;
-            }
-
-            if (state->frame_infos != NULL)
-            {
-                state->frame_infos[t].assignment = best_cl;
-                state->frame_infos[t].assigned_dist = (double)best_d;
-                if (state->frame_infos[t].cluster_indices != NULL &&
-                    state->frame_infos[t].distances != NULL)
-                {
-                    state->frame_infos[t].cluster_indices[0] = best_cl;
-                    state->frame_infos[t].distances[0] = (double)best_d;
-                }
-            }
+            record_pass2_frame_result(
+                state, prev_t + i,
+                host_best_cl[s][i], host_best_dist[s][i],
+                &frames_reassigned);
         }
         batch_lens[s] = 0;
     }
@@ -784,11 +798,19 @@ long cluster_cuda_run_pass2(
             for (long t = 0; t < N; t++)
             {
                 double best_d = 0.0;
-                if (state->frame_infos != NULL &&
-                    state->frame_infos[t].distances != NULL &&
-                    state->frame_infos[t].num_dists > 0)
+                if (state->assignment_dists != NULL)
+                {
+                    best_d = state->assignment_dists[t];
+                }
+                else if (state->frame_infos != NULL &&
+                         state->frame_infos[t].distances != NULL &&
+                         state->frame_infos[t].num_dists > 0)
                 {
                     best_d = state->frame_infos[t].distances[0];
+                }
+                else if (state->frame_infos != NULL)
+                {
+                    best_d = state->frame_infos[t].assigned_dist;
                 }
                 fprintf(ascii_out, "%ld %d %.6f\n", t, state->assignments[t], best_d);
             }
@@ -813,7 +835,7 @@ long cluster_cuda_run_pass2(
     state->telemetry.pass2_dist_evals = (uint64_t)N * (uint64_t)K - (uint64_t)h_pruned;
 
     printf("\nSecond Pass (Nearest Anchor Reallocation - GPU [%s]):\n",
-           use_prune ? "Triangle Pruning" : "Tensor Core GEMM");
+           use_prune ? "Triangle Pruning" : "Dense GEMM");
     printf("  Frames reassigned  : %ld / %ld (%.2f%%)\n",
            frames_reassigned, N,
            (N > 0) ? (100.0 * (double)frames_reassigned / (double)N) : 0.0);
@@ -829,12 +851,19 @@ long cluster_cuda_run_pass2(
     }
     else
     {
-        printf("  Distance evals     : %lu (dense Tensor Core GEMM)\n",
+        printf("  Distance evals     : %lu (dense GEMM)\n",
                (unsigned long)((uint64_t)N * (uint64_t)K));
     }
     printf("  GPU Pass 2 Time    : %.2f ms\n", p2_ms);
 
 cleanup:
+    for (int b = 0; b < 2; b++)
+    {
+        if (streams[b] != NULL)
+        {
+            (void)cudaStreamSynchronize(streams[b]);
+        }
+    }
     for (int b = 0; b < 2; b++)
     {
         if (d_init_dist[b] != NULL)
@@ -1032,15 +1061,28 @@ int cluster_cuda_run_pass1_bruteforce(
         state->clusters[0].prob = 1.0;
         state->num_clusters = 1;
 
-        gpu_anchor_store_append_anchor(store, state->clusters[0].anchor.data, is_double0);
+        if (gpu_anchor_store_append_anchor(store, state->clusters[0].anchor.data, is_double0) < 0)
+        {
+            free_frame(fr0);
+            goto cleanup;
+        }
 
         state->assignments[0] = 0;
+        if (state->assignment_dists != NULL)
+        {
+            state->assignment_dists[0] = 0.0;
+        }
+        state->telemetry.last_assignment_dist = 0.0;
         if (state->frame_infos != NULL)
         {
             state->frame_infos[0].assignment = 0;
+            state->frame_infos[0].assigned_dist = 0.0;
             state->frame_infos[0].num_dists = 1;
-            state->frame_infos[0].cluster_indices = (int *)malloc(sizeof(int));
-            state->frame_infos[0].distances = (double *)malloc(sizeof(double));
+            (void)frame_info_arena_alloc_records(
+                &state->frame_info_arena,
+                1,
+                &state->frame_infos[0].cluster_indices,
+                &state->frame_infos[0].distances);
             if (state->frame_infos[0].cluster_indices != NULL)
             {
                 state->frame_infos[0].cluster_indices[0] = 0;
@@ -1127,9 +1169,18 @@ int cluster_cuda_run_pass1_bruteforce(
                         state->clusters[new_k].prob = 1.0;
                         state->num_clusters = new_k + 1;
 
-                        gpu_anchor_store_append_anchor(store,
-                                                       state->clusters[new_k].anchor.data,
-                                                       fr->is_double);
+                        if (gpu_anchor_store_append_anchor(
+                                store,
+                                state->clusters[new_k].anchor.data,
+                                fr->is_double) < 0)
+                        {
+                            for (int j = i; j < cur_b; j++)
+                            {
+                                free_frame(batch_frames[active_slot][j]);
+                            }
+                            batch_lens[active_slot] = 0;
+                            goto cleanup;
+                        }
 
                         assigned = new_k;
                         assigned_dist = 0.0;
@@ -1153,6 +1204,11 @@ int cluster_cuda_run_pass1_bruteforce(
                     }
 
                     state->assignments[t] = assigned;
+                    if (state->assignment_dists != NULL)
+                    {
+                        state->assignment_dists[t] = assigned_dist;
+                    }
+                    state->telemetry.last_assignment_dist = assigned_dist;
                     if (prev_cl >= 0 && assigned >= 0 && state->transition_matrix != NULL)
                     {
                         size_t maxcl = (size_t)config->algo.maxnbclust;
@@ -1165,8 +1221,11 @@ int cluster_cuda_run_pass1_bruteforce(
                         state->frame_infos[t].assignment = assigned;
                         state->frame_infos[t].assigned_dist = assigned_dist;
                         state->frame_infos[t].num_dists = 1;
-                        state->frame_infos[t].cluster_indices = (int *)malloc(sizeof(int));
-                        state->frame_infos[t].distances = (double *)malloc(sizeof(double));
+                        (void)frame_info_arena_alloc_records(
+                            &state->frame_info_arena,
+                            1,
+                            &state->frame_infos[t].cluster_indices,
+                            &state->frame_infos[t].distances);
                         if (state->frame_infos[t].cluster_indices != NULL)
                         {
                             state->frame_infos[t].cluster_indices[0] = assigned;
