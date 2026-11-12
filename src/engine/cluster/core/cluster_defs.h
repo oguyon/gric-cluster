@@ -233,8 +233,9 @@ typedef struct
 // Candidate structure for sorting
 typedef struct
 {
-    int id;
-    double p;
+    int      id;
+    uint64_t pair_id;
+    double   p;
 } Candidate;
 
 /** Cluster target with associated score for entropy-guided ranking. */
@@ -297,6 +298,7 @@ typedef struct
     int              *assignments;
     double           *assignment_dists;
     FrameInfo        *frame_infos;
+    long              frame_capacity;    /**< Allocated capacity of frame arrays */
     FrameInfoArena    frame_info_arena;  /**< Chunk arena for frame distance logging */
     int               num_clusters;
     FILE             *distall_out;

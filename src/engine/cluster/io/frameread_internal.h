@@ -65,7 +65,7 @@ extern int stream_can_borrow;
 extern long num_frames;
 extern long frame_width;
 extern long frame_height;
-extern int current_frame_idx;
+extern long current_frame_idx;
 
 #define FRAME_DATA_POOL_SIZE 64
 extern void *frame_data_pool[FRAME_DATA_POOL_SIZE];

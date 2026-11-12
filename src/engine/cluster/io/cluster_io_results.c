@@ -23,6 +23,18 @@
 #include "frameread.h"
 #include "gric_bin_io.h"
 
+static inline long get_tracked_frames(
+    const ClusterConfig *cfg,
+    const ClusterState  *st)
+{
+    long n = st->telemetry.total_frames_processed;
+    if (n > cfg->input.maxnbfr)
+    {
+        n = cfg->input.maxnbfr;
+    }
+    return (n < 0 || st->assignments == NULL) ? 0 : n;
+}
+
 /**
  * write_dcc_results() - Export pairwise inter-cluster distance matrix (DCC).
  * @out_dir: Output directory path.
@@ -318,7 +330,8 @@ static void write_anchors_results(
         for (int i = 0; i < state->num_clusters; i++)
         {
             snprintf(out_path, sizeof(out_path), "%s/anchor_%04d.png", out_dir, i);
-            write_png_frame(out_path, state->clusters[i].anchor.data, width, height);
+            write_png_frame_typed(out_path, state->clusters[i].anchor.data,
+                                  state->clusters[i].anchor.is_double, width, height);
         }
 #else
         fprintf(stderr, "Warning: PNG output requested but not compiled in.\n");
@@ -336,11 +349,12 @@ static void write_anchors_results(
             setvbuf(afptr, buf, _IOFBF, sizeof(buf));
             for (int i = 0; i < state->num_clusters; i++)
             {
+                const Frame *anc = &state->clusters[i].anchor;
                 for (long k = 0; k < nelements; k++)
                 {
-                    double v = config->algo.use_double ?
-                        ((double *)state->clusters[i].anchor.data)[k] :
-                        (double)((float *)state->clusters[i].anchor.data)[k];
+                    double v = anc->is_double
+                                   ? ((const double *)anc->data)[k]
+                                   : (double)((const float *)anc->data)[k];
                     fprintf(afptr, "%f ", v);
                 }
                 fprintf(afptr, "\n");
@@ -357,12 +371,12 @@ static void write_anchors_results(
         fits_create_file(&afptr, out_path, &status);
         long naxes[3] = {width, height, state->num_clusters};
         int bitpix = config->algo.use_double ? DOUBLE_IMG : FLOAT_IMG;
-        int dtype = config->algo.use_double ? TDOUBLE : TFLOAT;
         fits_create_img(afptr, bitpix, 3, naxes, &status);
 
         for (int i = 0; i < state->num_clusters; i++)
         {
             long fpixel[3] = {1, 1, i + 1};
+            int dtype = state->clusters[i].anchor.is_double ? TDOUBLE : TFLOAT;
             fits_write_pix(afptr, dtype, fpixel, nelements,
                            state->clusters[i].anchor.data, &status);
         }
@@ -483,6 +497,7 @@ static void write_membership_results(
         return;
     }
 
+    long max_tracked = get_tracked_frames(config, state);
     char out_path[4096];
     printf("Writing frame_membership.bin\n");
     snprintf(out_path, sizeof(out_path), "%s/frame_membership.bin", out_dir);
@@ -495,21 +510,25 @@ static void write_membership_results(
         mem_hdr.data_type = GRIC_BIN_DTYPE_UINT32;
         mem_hdr.flags = GRIC_BIN_FLAG_ROW_MAJOR;
         mem_hdr.ndim = 1;
-        mem_hdr.dims[0] = state->telemetry.total_frames_processed;
-        mem_hdr.num_elements = state->telemetry.total_frames_processed;
+        mem_hdr.dims[0] = (uint64_t)max_tracked;
+        mem_hdr.num_elements = (uint64_t)max_tracked;
         mem_hdr.data_bytes = mem_hdr.num_elements * sizeof(uint32_t);
 
         if (gric_bin_write_header(mem_bin_fp, &mem_hdr, "Frame membership") == 0)
         {
-            uint32_t *mem_buf = malloc(mem_hdr.num_elements * sizeof(uint32_t));
+            uint32_t *mem_buf = malloc((mem_hdr.num_elements > 0 ? mem_hdr.num_elements : 1) *
+                                       sizeof(uint32_t));
             if (mem_buf != NULL)
             {
-                for (long f = 0; f < state->telemetry.total_frames_processed; f++)
+                for (long f = 0; f < max_tracked; f++)
                 {
                     mem_buf[f] = (state->assignments[f] >= 0) ?
                                  (uint32_t)state->assignments[f] : 0;
                 }
-                fwrite(mem_buf, sizeof(uint32_t), mem_hdr.num_elements, mem_bin_fp);
+                if (mem_hdr.num_elements > 0)
+                {
+                    fwrite(mem_buf, sizeof(uint32_t), mem_hdr.num_elements, mem_bin_fp);
+                }
                 free(mem_buf);
             }
         }
@@ -540,7 +559,8 @@ static void write_radii_results(
         return;
     }
 
-    for (long f = 0; f < state->telemetry.total_frames_processed; f++)
+    long max_tracked = get_tracked_frames(config, state);
+    for (long f = 0; f < max_tracked; f++)
     {
         int c = state->assignments[f];
         if (c >= 0 && c < state->num_clusters && state->frame_infos &&
@@ -632,8 +652,9 @@ typedef struct
  * Return: Allocated ClusterFrameBuckets, or NULL on allocation error or empty state.
  */
 static ClusterFrameBuckets *create_cluster_frame_buckets(
-    const ClusterState *state,
-    const int          *cluster_counts)
+    const ClusterConfig *config,
+    const ClusterState  *state,
+    const int           *cluster_counts)
 {
     if (state == NULL || cluster_counts == NULL || state->num_clusters <= 0)
     {
@@ -646,7 +667,7 @@ static ClusterFrameBuckets *create_cluster_frame_buckets(
         return NULL;
     }
 
-    long total_frames = state->telemetry.total_frames_processed;
+    long total_frames = get_tracked_frames(config, state);
     buckets->offsets = malloc((size_t)(state->num_clusters + 1) * sizeof(long));
     buckets->frame_indices = (total_frames > 0) ?
         malloc((size_t)total_frames * sizeof(long)) : NULL;
@@ -745,14 +766,11 @@ static void write_clusters_and_averages_png(
 
         if (config->output.average_mode && avg_buffer != NULL)
         {
-            for (long k = 0; k < nelements; k++)
-            {
-                avg_buffer[k] = 0.0;
-            }
+            memset(avg_buffer, 0, (size_t)nelements * sizeof(double));
         }
 
         long num_members = (buckets != NULL) ? (long)cluster_counts[c] :
-                           state->telemetry.total_frames_processed;
+                           get_tracked_frames(config, state);
         long offset = (buckets != NULL) ? buckets->offsets[c] : 0;
 
         for (long j = 0; j < num_members; j++)
@@ -771,7 +789,7 @@ static void write_clusters_and_averages_png(
                     char cluster_dir[1024];
                     snprintf(cluster_dir, sizeof(cluster_dir), "%s/cluster_%04d", out_dir, c);
                     snprintf(out_path, sizeof(out_path), "%s/frame%05ld.png", cluster_dir, f);
-                    write_png_frame(out_path, fr->data, width, height);
+                    write_png_frame_typed(out_path, fr->data, fr->is_double, width, height);
                 }
                 if (config->output.average_mode && avg_buffer != NULL)
                 {
@@ -862,14 +880,11 @@ static void write_clusters_and_averages_ascii(
 
         if (config->output.average_mode && avg_buffer != NULL)
         {
-            for (long k = 0; k < nelements; k++)
-            {
-                avg_buffer[k] = 0.0;
-            }
+            memset(avg_buffer, 0, (size_t)nelements * sizeof(double));
         }
 
         long num_members = (buckets != NULL) ? (long)cluster_counts[c] :
-                           state->telemetry.total_frames_processed;
+                           get_tracked_frames(config, state);
         long offset = (buckets != NULL) ? buckets->offsets[c] : 0;
 
         for (long j = 0; j < num_members; j++)
@@ -981,15 +996,12 @@ static void write_clusters_and_averages_fits(
 
         if (config->output.average_mode && avg_buffer != NULL)
         {
-            for (long k = 0; k < nelements; k++)
-            {
-                avg_buffer[k] = 0.0;
-            }
+            memset(avg_buffer, 0, (size_t)nelements * sizeof(double));
         }
 
         int fr_count = 0;
         long num_members = (buckets != NULL) ? (long)cluster_counts[c] :
-                           state->telemetry.total_frames_processed;
+                           get_tracked_frames(config, state);
         long offset = (buckets != NULL) ? buckets->offsets[c] : 0;
 
         for (long j = 0; j < num_members; j++)
@@ -1065,12 +1077,9 @@ static void write_clusters_and_averages(
     long                 height,
     long                 nelements)
 {
-    ClusterFrameBuckets *buckets = create_cluster_frame_buckets(state, cluster_counts);
-    double *avg_buffer = NULL;
-    if (config->output.average_mode)
-    {
-        avg_buffer = calloc((size_t)nelements, sizeof(double));
-    }
+    ClusterFrameBuckets *buckets = create_cluster_frame_buckets(config, state, cluster_counts);
+    double *avg_buffer = config->output.average_mode ?
+        calloc((size_t)nelements, sizeof(double)) : NULL;
 
     int active_cluster_count = 0;
     for (int c = 0; c < state->num_clusters; c++)
@@ -1117,10 +1126,7 @@ static void write_clusters_and_averages(
 #endif
     }
 
-    if (avg_buffer != NULL)
-    {
-        free(avg_buffer);
-    }
+    free(avg_buffer);
     free_cluster_frame_buckets(buckets);
 } // write_clusters_and_averages
 
@@ -1130,10 +1136,6 @@ static void write_clusters_and_averages(
  * @config:    Active clustering configuration.
  * @state:     Active clustering state holding assignment records.
  * @nelements: Total scalar elements per frame vector.
- *
- * Purpose & Context ("What is this used for?"):
- * Invoked when -clustered is specified to write frames ordered by cluster ID or
- * reconstructed from cluster anchor prototypes.
  */
 static void write_clustered_output_file(
     const char          *out_dir,
@@ -1147,15 +1149,8 @@ static void write_clustered_output_file(
     }
 
     printf("Writing clustered output file\n");
-    const char *base_name_only = strrchr(config->input.fits_filename, '/');
-    if (base_name_only != NULL)
-    {
-        base_name_only++;
-    }
-    else
-    {
-        base_name_only = config->input.fits_filename;
-    }
+    const char *slash = strrchr(config->input.fits_filename, '/');
+    const char *base_name_only = slash ? (slash + 1) : config->input.fits_filename;
 
     char *temp_base = strdup(base_name_only);
     char *ext = strrchr(temp_base, '.');
@@ -1219,17 +1214,19 @@ static void write_clustered_output_file(
             }
 
             int next_new_cluster = 0;
-            for (long i = 0; i < state->telemetry.total_frames_processed; i++)
+            long max_tracked = get_tracked_frames(config, state);
+            for (long i = 0; i < max_tracked; i++)
             {
                 int assigned = state->assignments[i];
-                if (assigned == next_new_cluster)
+                if (assigned == next_new_cluster && assigned < state->num_clusters)
                 {
+                    const Frame *anc = &state->clusters[assigned].anchor;
                     fprintf(clustered_out, "# NEWCLUSTER %d %ld ", assigned, i);
                     for (long k = 0; k < nelements; k++)
                     {
-                        double v = config->algo.use_double ?
-                            ((double *)state->clusters[assigned].anchor.data)[k] :
-                            (double)((float *)state->clusters[assigned].anchor.data)[k];
+                        double v = anc->is_double ?
+                            ((const double *)anc->data)[k] :
+                            (double)((const float *)anc->data)[k];
                         fprintf(clustered_out, "%f ", v);
                     }
                     fprintf(clustered_out, "\n");
@@ -1273,16 +1270,9 @@ void write_results(
     ClusterConfig *config,
     ClusterState  *state)
 {
-    char *out_dir = NULL;
-    if (config->output.user_outdir)
-    {
-        out_dir = strdup(config->output.user_outdir);
-    }
-    else
-    {
-        out_dir = create_output_dir_name(config->input.fits_filename);
-    }
-
+    char *out_dir = config->output.user_outdir ?
+        strdup(config->output.user_outdir) :
+        create_output_dir_name(config->input.fits_filename);
     if (!out_dir)
     {
         return;
@@ -1291,11 +1281,12 @@ void write_results(
     long width = get_frame_width();
     long height = get_frame_height();
     long nelements = width * height;
+    long max_tracked = get_tracked_frames(config, state);
 
     int *cluster_counts = calloc((size_t)state->num_clusters, sizeof(int));
     if (cluster_counts != NULL)
     {
-        for (long i = 0; i < state->telemetry.total_frames_processed; i++)
+        for (long i = 0; i < max_tracked; i++)
         {
             if (state->assignments[i] >= 0 && state->assignments[i] < state->num_clusters)
             {

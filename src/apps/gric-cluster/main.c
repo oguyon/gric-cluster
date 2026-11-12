@@ -153,83 +153,96 @@ static int cluster_setup_output_dir(
  * @state:        Clustering runtime state.
  * @config:       Clustering configuration.
  * @max_clusters: Maximum number of clusters.
+ *
+ * Return: 0 on success, -1 on allocation failure.
  */
-static void cluster_state_alloc_scratch(
+static int cluster_state_alloc_scratch(
     ClusterState        *state,
     const ClusterConfig *config,
     size_t               max_clusters)
 {
+    ClusterScratch *s = &state->scratch;
     size_t cluster_pairs = max_clusters * max_clusters;
     int words = (config->algo.maxnbclust + 63) / 64;
     size_t consistency_words = cluster_pairs * (size_t)words;
 
-    state->scratch.current_gprobs = (double *)malloc(max_clusters * sizeof(double));
-    state->scratch.probsortedclindex = (int *)malloc(max_clusters * sizeof(int));
+    s->current_gprobs = (double *)malloc(max_clusters * sizeof(double));
+    s->probsortedclindex = (int *)malloc(max_clusters * sizeof(int));
 
-    if (posix_memalign((void **)&state->scratch.cluster_probs, 64,
-                       max_clusters * sizeof(double)) != 0)
+    if (posix_memalign((void **)&s->cluster_probs, 64, max_clusters * sizeof(double)) != 0)
     {
-        state->scratch.cluster_probs = NULL;
+        s->cluster_probs = NULL;
     }
     else
     {
-        memset(state->scratch.cluster_probs, 0, max_clusters * sizeof(double));
+        memset(s->cluster_probs, 0, max_clusters * sizeof(double));
     }
 
     if (config->optim.pred_mode)
     {
-        if (posix_memalign((void **)&state->scratch.pred_probs, 64,
-                           max_clusters * sizeof(double)) != 0)
+        if (posix_memalign((void **)&s->pred_probs, 64, max_clusters * sizeof(double)) != 0)
         {
-            state->scratch.pred_probs = NULL;
+            s->pred_probs = NULL;
         }
         else
         {
-            memset(state->scratch.pred_probs, 0, max_clusters * sizeof(double));
+            memset(s->pred_probs, 0, max_clusters * sizeof(double));
         }
     }
     else
     {
-        state->scratch.pred_probs = NULL;
+        s->pred_probs = NULL;
     }
 
-    state->scratch.clmembflag = (int *)malloc(max_clusters * sizeof(int));
-    state->scratch.active_clusters = (int *)malloc(max_clusters * sizeof(int));
-    state->scratch.num_active_clusters = 0;
-    state->scratch.consistency_mask =
-        (config->optim.gprob_mode || config->optim.entropy_mode)
+    s->clmembflag = (int *)malloc(max_clusters * sizeof(int));
+    s->active_clusters = (int *)malloc(max_clusters * sizeof(int));
+    s->num_active_clusters = 0;
+    s->consistency_mask =
+        (config->optim.entropy_mode > 0 && consistency_words > 0)
             ? (uint64_t *)calloc(consistency_words, sizeof(uint64_t))
             : NULL;
 
-    state->scratch.entropy_p_current = (double *)malloc(max_clusters * sizeof(double));
-    state->scratch.entropy_candidates = (Candidate *)malloc(max_clusters * sizeof(Candidate));
-    state->scratch.entropy_prob_scores = (TargetScore *)malloc(max_clusters * sizeof(TargetScore));
-    state->scratch.entropy_prune_scores =
-        (TargetScore *)malloc(max_clusters * sizeof(TargetScore));
-    state->scratch.entropy_active_indices = (int *)malloc(max_clusters * sizeof(int));
-    state->scratch.entropy_plog2p = (double *)malloc(max_clusters * sizeof(double));
-    state->scratch.entropy_visited = (uint8_t *)malloc(max_clusters * sizeof(uint8_t));
+    s->entropy_p_current = (double *)malloc(max_clusters * sizeof(double));
+    s->entropy_candidates = (Candidate *)malloc(max_clusters * sizeof(Candidate));
+    s->entropy_prob_scores = (TargetScore *)malloc(max_clusters * sizeof(TargetScore));
+    s->entropy_prune_scores = (TargetScore *)malloc(max_clusters * sizeof(TargetScore));
+    s->entropy_active_indices = (int *)malloc(max_clusters * sizeof(int));
+    s->entropy_plog2p = (double *)malloc(max_clusters * sizeof(double));
+    s->entropy_visited = (uint8_t *)malloc(max_clusters * sizeof(uint8_t));
 
-    state->scratch.refine_queue = (Candidate *)malloc(1024 * sizeof(Candidate));
-    state->scratch.refine_queue_size = 0;
-    state->scratch.refine_queue_idx = 0;
-    state->scratch.refine_queue_capacity = 1024;
-    state->scratch.refine_queue_last_num_clusters = 0;
-    state->scratch.tuple_pred_candidates = (int *)malloc(max_clusters * sizeof(int));
-    state->scratch.tuple_pred_count = 0;
+    s->refine_queue = (Candidate *)malloc(1024 * sizeof(Candidate));
+    s->refine_queue_size = 0;
+    s->refine_queue_idx = 0;
+    s->refine_queue_capacity = 1024;
+    s->refine_queue_last_num_clusters = 0;
+    s->tuple_pred_candidates = (int *)malloc(max_clusters * sizeof(int));
+    s->tuple_pred_count = 0;
 
     size_t pred_cap = config->optim.pred_n > 0 ? (size_t)config->optim.pred_n : 16;
     if (pred_cap < max_clusters)
     {
         pred_cap = max_clusters;
     }
-    state->scratch.pred_candidates = (int *)malloc(pred_cap * sizeof(int));
-    state->scratch.local_candidates = (int *)malloc(pred_cap * sizeof(int));
-    state->scratch.sq16_cand_indices = (int *)malloc(max_clusters * sizeof(int));
-    state->scratch.sq16_anchor_ptrs =
-        (const int16_t **)malloc(max_clusters * sizeof(const int16_t *));
-    state->scratch.d_min_scratch = (double *)malloc(max_clusters * sizeof(double));
-    state->scratch.d_max_scratch = (double *)malloc(max_clusters * sizeof(double));
+    s->pred_candidates = (int *)malloc(pred_cap * sizeof(int));
+    s->local_candidates = (int *)malloc(pred_cap * sizeof(int));
+    s->sq16_cand_indices = (int *)malloc(max_clusters * sizeof(int));
+    s->sq16_anchor_ptrs = (const int16_t **)malloc(max_clusters * sizeof(const int16_t *));
+    s->d_min_scratch = (double *)malloc(max_clusters * sizeof(double));
+    s->d_max_scratch = (double *)malloc(max_clusters * sizeof(double));
+
+    if (!s->current_gprobs || !s->probsortedclindex || !s->cluster_probs ||
+        (config->optim.pred_mode && !s->pred_probs) || !s->clmembflag ||
+        !s->active_clusters ||
+        (config->optim.entropy_mode > 0 && consistency_words > 0 && !s->consistency_mask) ||
+        !s->entropy_p_current || !s->entropy_candidates || !s->entropy_prob_scores ||
+        !s->entropy_prune_scores || !s->entropy_active_indices || !s->entropy_plog2p ||
+        !s->entropy_visited || !s->refine_queue || !s->tuple_pred_candidates ||
+        !s->pred_candidates || !s->local_candidates || !s->sq16_cand_indices ||
+        !s->sq16_anchor_ptrs || !s->d_min_scratch || !s->d_max_scratch)
+    {
+        return -1;
+    }
+    return 0;
 }
 
 /**
@@ -277,13 +290,19 @@ static int cluster_state_alloc(
     }
 
     size_t max_clusters = (size_t)config->algo.maxnbclust;
-    state->clusters = (Cluster *)malloc(max_clusters * sizeof(Cluster));
+    state->clusters = (Cluster *)calloc(max_clusters, sizeof(Cluster));
     int use_sq16 = config->optim.use_sq16 || config->output.dcc_sq16_output;
     dcc_init_matrix(state, max_clusters, config->optim.sparse_dcc_mode, use_sq16);
     state->scratch.dcc_sq16_scale = 16384.0 / config->algo.rlim;
     state->cluster_visitors = (VisitorList *)calloc(max_clusters, sizeof(VisitorList));
 
-    cluster_state_alloc_scratch(state, config, max_clusters);
+    if (state->clusters == NULL || state->cluster_visitors == NULL ||
+        (max_clusters > 0 && state->scratch.dcc_min_rows == NULL) ||
+        cluster_state_alloc_scratch(state, config, max_clusters) != 0)
+    {
+        fprintf(stderr, "Error: Failed to allocate clustering state buffers.\n");
+        return -1;
+    }
     return 0;
 }
 
@@ -367,26 +386,31 @@ static void cluster_state_free(
     GricProfile   *dataset_prof,
     int            out_dir_alloc)
 {
-    for (int cl_idx = 0; cl_idx < state->num_clusters; cl_idx++)
+    if (state->distall_out != NULL)
     {
-        if (state->clusters[cl_idx].anchor.data != NULL)
+        fclose(state->distall_out);
+        state->distall_out = NULL;
+    }
+    if (state->clusters != NULL)
+    {
+        for (int cl_idx = 0; cl_idx < state->num_clusters; cl_idx++)
         {
             free(state->clusters[cl_idx].anchor.data);
         }
+        free(state->clusters);
     }
-    free(state->clusters);
 
     frame_info_arena_destroy(&state->frame_info_arena);
     free(state->frame_infos);
 
-    for (int cl_idx = 0; cl_idx < config->algo.maxnbclust; cl_idx++)
+    if (state->cluster_visitors != NULL)
     {
-        if (state->cluster_visitors[cl_idx].records != NULL)
+        for (int cl_idx = 0; cl_idx < config->algo.maxnbclust; cl_idx++)
         {
             free(state->cluster_visitors[cl_idx].records);
         }
+        free(state->cluster_visitors);
     }
-    free(state->cluster_visitors);
     free(state->scratch.current_gprobs);
 
     dcc_free_matrix(state);
@@ -562,6 +586,7 @@ static int cluster_run_session(
     ClusterState state;
     if (cluster_state_alloc(&state, config, dataset_prof) != 0)
     {
+        cluster_state_free(&state, config, dataset_prof, out_dir_alloc);
         return 1;
     }
 

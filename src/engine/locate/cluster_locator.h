@@ -236,6 +236,38 @@ void calc_min_dist_5pt_batch8_avx512(
 #endif
 
 /**
+ * calc_min_dist_4pt_batch() - Evaluate 4-point min distances with SIMD dispatch.
+ * @ref:       Initialized 4-point reference structure.
+ * @d13:       Array of @count distance values to point 1.
+ * @d23:       Array of @count distance values to point 2.
+ * @out_dists: Output array for @count computed min distances.
+ * @count:     Number of candidates in batch.
+ */
+void calc_min_dist_4pt_batch(
+    const TE4Ref          *ref,
+    const double *restrict d13,
+    const double *restrict d23,
+    double       *restrict out_dists,
+    int                    count);
+
+/**
+ * calc_min_dist_5pt_batch() - Evaluate 5-point min distances with SIMD dispatch.
+ * @ref:       Initialized 5-point reference structure.
+ * @d_t_c1:    Array of @count distance values to cluster 1.
+ * @d_t_c2:    Array of @count distance values to cluster 2.
+ * @d_t_c3:    Array of @count distance values to cluster 3.
+ * @out_dists: Output array for @count computed min distances.
+ * @count:     Number of candidates in batch.
+ */
+void calc_min_dist_5pt_batch(
+    const TE5Ref          *ref,
+    const double *restrict d_t_c1,
+    const double *restrict d_t_c2,
+    const double *restrict d_t_c3,
+    double       *restrict out_dists,
+    int                    count);
+
+/**
  * calc_min_dist_4pt() - Computes minimum distance using a 4-point configuration.
  * @d14: Distance between point 1 and 4.
  * @d24: Distance between point 2 and 4.

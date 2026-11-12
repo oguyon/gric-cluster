@@ -39,6 +39,7 @@ int init_fits(
             fits_get_img_size(fptr, 3, naxes, &status))
         {
             fits_report_error(stderr, status);
+            close_fits();
             return -1;
         }
 
@@ -57,6 +58,7 @@ int init_fits(
         else
         {
             fprintf(stderr, "Error: Input FITS must be 2D or 3D.\n");
+            close_fits();
             return -1;
         }
     }

@@ -290,8 +290,8 @@ static int cluster_core_allocate_state(
     state->assignments = (int *)malloc(actual_frames * sizeof(int));
     state->assignment_dists = (double *)malloc(actual_frames * sizeof(double));
     state->frame_infos = (FrameInfo *)calloc(actual_frames, sizeof(FrameInfo));
+    state->frame_capacity = actual_frames;
     frame_info_arena_init(&state->frame_info_arena, FRAME_INFO_ARENA_DEFAULT_CHUNK_SIZE);
-
     if (!state->assignments || !state->assignment_dists || !state->frame_infos)
     {
         return -1;
@@ -1063,7 +1063,11 @@ void print_clustering_metrics(
     }
 
     long total_frames = state->telemetry.total_frames_processed;
-    if (total_frames <= 0)
+    if (state->frame_capacity > 0 && total_frames > state->frame_capacity)
+    {
+        total_frames = state->frame_capacity;
+    }
+    if (total_frames <= 0 || state->frame_infos == NULL)
     {
         return;
     }
@@ -1075,10 +1079,10 @@ void print_clustering_metrics(
 
     if (!counts || !sum_sq_dist || !min_dist || !max_dist)
     {
-        if (counts) free(counts);
-        if (sum_sq_dist) free(sum_sq_dist);
-        if (min_dist) free(min_dist);
-        if (max_dist) free(max_dist);
+        free(counts);
+        free(sum_sq_dist);
+        free(min_dist);
+        free(max_dist);
         return;
     }
 
@@ -1138,6 +1142,7 @@ void print_clustering_metrics(
     double entropy = 0.0;
     int active_clusters = 0;
     double sum_rms = 0.0;
+    double global_max_dist = 0.0;
 
     for (int k = 0; k < K; k++)
     {
@@ -1153,27 +1158,20 @@ void print_clustering_metrics(
             {
                 max_size = counts[k];
             }
+            if (max_dist[k] > global_max_dist)
+            {
+                global_max_dist = max_dist[k];
+            }
 
             double p = (double)counts[k] / (double)assigned_count;
             entropy -= p * log2(p);
-
-            double rms = sqrt(sum_sq_dist[k] / (double)counts[k]);
-            sum_rms += rms;
+            sum_rms += sqrt(sum_sq_dist[k] / (double)counts[k]);
         }
     }
 
     double global_rms = sqrt(total_sum_sq / (double)assigned_count);
     double avg_cluster_rms = (active_clusters > 0) ? (sum_rms / (double)active_clusters) : 0.0;
     double avg_size = (double)assigned_count / (double)active_clusters;
-
-    double global_max_dist = 0.0;
-    for (int k = 0; k < K; k++)
-    {
-        if (counts[k] > 0 && max_dist[k] > global_max_dist)
-        {
-            global_max_dist = max_dist[k];
-        }
-    }
 
     if (tile_id >= 0)
     {

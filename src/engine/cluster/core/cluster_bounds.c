@@ -7,6 +7,7 @@
 #include "cluster_math.h"
 #include "cluster_core.h"
 #include <math.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -113,7 +114,7 @@ void update_dcc_bounds(
  * @queue:    Array of candidate items.
  * @size:     Pointer to current number of items in queue.
  * @capacity: Maximum capacity of the queue.
- * @id:       Encoded pair identifier ((c << 16) | r).
+ * @pair_id:  Encoded 64-bit pair identifier (((uint64_t)(uint32_t)c << 32) | (uint32_t)r).
  * @score:    Candidate priority score (-dcc_val).
  *
  * Maintains the candidate queue sorted descending by score (ascending by bound distance).
@@ -123,7 +124,7 @@ static inline void refine_queue_insert(
     Candidate *queue,
     int       *size,
     int        capacity,
-    int        id,
+    uint64_t   pair_id,
     double     score)
 {
     int count = *size;
@@ -154,7 +155,8 @@ static inline void refine_queue_insert(
         {
             memmove(&queue[pos + 1], &queue[pos], (size_t)(count - pos) * sizeof(Candidate));
         }
-        queue[pos].id = id;
+        queue[pos].id = 0;
+        queue[pos].pair_id = pair_id;
         queue[pos].p = score;
         (*size)++;
     }
@@ -165,7 +167,8 @@ static inline void refine_queue_insert(
             memmove(&queue[pos + 1], &queue[pos],
                     (size_t)(capacity - 1 - pos) * sizeof(Candidate));
         }
-        queue[pos].id = id;
+        queue[pos].id = 0;
+        queue[pos].pair_id = pair_id;
         queue[pos].p = score;
     }
 }
@@ -232,10 +235,11 @@ void refine_sparse_bounds(
                 if (!is_meas)
                 {
                     double dcc_val = dcc_min_row[c];
+                    uint64_t pair_id = ((uint64_t)(uint32_t)c << 32) | (uint32_t)r;
                     refine_queue_insert(state->scratch.refine_queue,
                                         &state->scratch.refine_queue_size,
                                         Q,
-                                        (c << 16) | r,
+                                        pair_id,
                                         -dcc_val);
                 }
             }
@@ -259,10 +263,11 @@ void refine_sparse_bounds(
                 if (!is_meas)
                 {
                     double dcc_val = dcc_min_row[c];
+                    uint64_t pair_id = ((uint64_t)(uint32_t)c << 32) | (uint32_t)r;
                     refine_queue_insert(state->scratch.refine_queue,
                                         &state->scratch.refine_queue_size,
                                         Q,
-                                        (c << 16) | r,
+                                        pair_id,
                                         -dcc_val);
                 }
             }
@@ -275,8 +280,9 @@ void refine_sparse_bounds(
     while (state->scratch.refine_queue_idx < state->scratch.refine_queue_size && found < E)
     {
         int q_idx = state->scratch.refine_queue_idx++;
-        int i = state->scratch.refine_queue[q_idx].id >> 16;
-        int j = state->scratch.refine_queue[q_idx].id & 0xFFFF;
+        uint64_t pair_id = state->scratch.refine_queue[q_idx].pair_id;
+        int i = (int)(pair_id >> 32);
+        int j = (int)(pair_id & 0xFFFFFFFFU);
 
         if (dcc_is_measured(state, i, j))
         {

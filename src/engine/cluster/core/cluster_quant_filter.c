@@ -18,6 +18,29 @@
 #include <string.h>
 #include <time.h>
 
+static inline void qf_now(
+    int              do_timing,
+    struct timespec *ts)
+{
+    if (do_timing)
+    {
+        clock_gettime(CLOCK_MONOTONIC, ts);
+    }
+}
+
+static inline double qf_elapsed_ms(
+    int             do_timing,
+    struct timespec start,
+    struct timespec end)
+{
+    if (!do_timing)
+    {
+        return 0.0;
+    }
+    return (double)(end.tv_sec - start.tv_sec) * 1000.0 +
+           (double)(end.tv_nsec - start.tv_nsec) / 1000000.0;
+}
+
 /**
  * cluster_compute_quant_thresholds() - Computes effective cutoff thresholds for quantization.
  * @config:              Pointer to clustering configuration.
@@ -241,7 +264,8 @@ void cluster_quant_filter_initial(
     uint64_t        sq8_ssd_thresh,
     struct timespec step_start)
 {
-    struct timespec t_mid1, t_mid2;
+    const int do_timing = (config->output.verbose_level >= 1 || state->shm_ptr != NULL);
+    struct timespec t_mid1 = {0, 0}, t_mid2 = {0, 0};
 
     if (fast_eq16)
     {
@@ -253,10 +277,8 @@ void cluster_quant_filter_initial(
         {
             compute_priors_and_mixing(config, state, prev_assigned_cluster, sorting_candidates);
         }
-        clock_gettime(CLOCK_MONOTONIC, &t_mid1);
-        state->telemetry.time_step_3a_priors +=
-            (t_mid1.tv_sec - step_start.tv_sec) * 1000.0 +
-            (t_mid1.tv_nsec - step_start.tv_nsec) / 1000000.0;
+        qf_now(do_timing, &t_mid1);
+        state->telemetry.time_step_3a_priors += qf_elapsed_ms(do_timing, step_start, t_mid1);
 
         int num_active = 0;
         long pruned_count = 0;
@@ -266,8 +288,8 @@ void cluster_quant_filter_initial(
             state->current_frame_eq16 != NULL)
         {
             /* Tier 1: Integer SIMD coarse screening with SDC (2.0 slack) */
-            struct timespec t_t1_s, t_t1_e;
-            clock_gettime(CLOCK_MONOTONIC, &t_t1_s);
+            struct timespec t_t1_s = {0, 0}, t_t1_e = {0, 0};
+            qf_now(do_timing, &t_t1_s);
             eq16_filter_anchor_matrix(
                 state->current_frame_eq16,
                 state->anchor_matrix_eq16,
@@ -280,14 +302,12 @@ void cluster_quant_filter_initial(
                 &num_active,
                 &pruned_count
             );
-            clock_gettime(CLOCK_MONOTONIC, &t_t1_e);
-            state->telemetry.time_step_3a_sq_tier1 +=
-                (t_t1_e.tv_sec - t_t1_s.tv_sec) * 1000.0 +
-                (t_t1_e.tv_nsec - t_t1_s.tv_nsec) / 1000000.0;
+            qf_now(do_timing, &t_t1_e);
+            state->telemetry.time_step_3a_sq_tier1 += qf_elapsed_ms(do_timing, t_t1_s, t_t1_e);
 
             /* Tier 2: Exact ADC float refinement on surviving candidates (1.0 slack) */
-            struct timespec t_t2_s, t_t2_e;
-            clock_gettime(CLOCK_MONOTONIC, &t_t2_s);
+            struct timespec t_t2_s = {0, 0}, t_t2_e = {0, 0};
+            qf_now(do_timing, &t_t2_s);
             const float *cur_adc = state->current_frame_eq16_adc;
             const int16_t *mat_eq16 = state->anchor_matrix_eq16;
             eq16_refine_candidates_adc(
@@ -301,10 +321,8 @@ void cluster_quant_filter_initial(
                 &num_active,
                 &pruned_count
             );
-            clock_gettime(CLOCK_MONOTONIC, &t_t2_e);
-            state->telemetry.time_step_3a_sq_tier2 +=
-                (t_t2_e.tv_sec - t_t2_s.tv_sec) * 1000.0 +
-                (t_t2_e.tv_nsec - t_t2_s.tv_nsec) / 1000000.0;
+            qf_now(do_timing, &t_t2_e);
+            state->telemetry.time_step_3a_sq_tier2 += qf_elapsed_ms(do_timing, t_t2_s, t_t2_e);
         }
         else if (config->optim.use_eq16_adc && state->current_frame_eq16_adc != NULL)
         {
@@ -341,10 +359,8 @@ void cluster_quant_filter_initial(
         state->telemetry.eq16_pruned += (uint64_t)pruned_count;
         state->telemetry.clusters_pruned += (uint64_t)pruned_count;
 
-        clock_gettime(CLOCK_MONOTONIC, &t_mid2);
-        state->telemetry.time_step_3a_sq_filter +=
-            (t_mid2.tv_sec - t_mid1.tv_sec) * 1000.0 +
-            (t_mid2.tv_nsec - t_mid1.tv_nsec) / 1000000.0;
+        qf_now(do_timing, &t_mid2);
+        state->telemetry.time_step_3a_sq_filter += qf_elapsed_ms(do_timing, t_mid1, t_mid2);
 
         const double *probs = state->scratch.cluster_probs;
         for (int idx = 0; idx < num_active; idx++)
@@ -366,10 +382,8 @@ void cluster_quant_filter_initial(
         {
             compute_priors_and_mixing(config, state, prev_assigned_cluster, sorting_candidates);
         }
-        clock_gettime(CLOCK_MONOTONIC, &t_mid1);
-        state->telemetry.time_step_3a_priors +=
-            (t_mid1.tv_sec - step_start.tv_sec) * 1000.0 +
-            (t_mid1.tv_nsec - step_start.tv_nsec) / 1000000.0;
+        qf_now(do_timing, &t_mid1);
+        state->telemetry.time_step_3a_priors += qf_elapsed_ms(do_timing, step_start, t_mid1);
 
         int num_active = 0;
         int pruned_count = 0;
@@ -391,10 +405,8 @@ void cluster_quant_filter_initial(
         state->telemetry.sq16_pruned += pruned_count;
         state->telemetry.clusters_pruned += pruned_count;
 
-        clock_gettime(CLOCK_MONOTONIC, &t_mid2);
-        state->telemetry.time_step_3a_sq_filter +=
-            (t_mid2.tv_sec - t_mid1.tv_sec) * 1000.0 +
-            (t_mid2.tv_nsec - t_mid1.tv_nsec) / 1000000.0;
+        qf_now(do_timing, &t_mid2);
+        state->telemetry.time_step_3a_sq_filter += qf_elapsed_ms(do_timing, t_mid1, t_mid2);
 
         const double *probs = state->scratch.cluster_probs;
         for (int idx = 0; idx < num_active; idx++)
@@ -409,10 +421,8 @@ void cluster_quant_filter_initial(
     else
     {
         compute_priors_and_mixing(config, state, prev_assigned_cluster, sorting_candidates);
-        clock_gettime(CLOCK_MONOTONIC, &t_mid1);
-        state->telemetry.time_step_3a_priors +=
-            (t_mid1.tv_sec - step_start.tv_sec) * 1000.0 +
-            (t_mid1.tv_nsec - step_start.tv_nsec) / 1000000.0;
+        qf_now(do_timing, &t_mid1);
+        state->telemetry.time_step_3a_priors += qf_elapsed_ms(do_timing, step_start, t_mid1);
 
         if (config->optim.use_eq16 &&
             ((config->optim.use_eq16_adc && state->current_frame_eq16_adc != NULL) ||
@@ -672,10 +682,8 @@ void cluster_quant_filter_initial(
             }
         }
 
-        clock_gettime(CLOCK_MONOTONIC, &t_mid2);
-        state->telemetry.time_step_3a_sq_filter +=
-            (t_mid2.tv_sec - t_mid1.tv_sec) * 1000.0 +
-            (t_mid2.tv_nsec - t_mid1.tv_nsec) / 1000000.0;
+        qf_now(do_timing, &t_mid2);
+        state->telemetry.time_step_3a_sq_filter += qf_elapsed_ms(do_timing, t_mid1, t_mid2);
     }
 }
 
@@ -699,8 +707,9 @@ void cluster_quant_filter_subsequent(
     uint64_t       sq16_ssd_thresh,
     uint64_t       sq8_ssd_thresh)
 {
-    struct timespec t_sq_s, t_sq_e;
-    clock_gettime(CLOCK_MONOTONIC, &t_sq_s);
+    const int do_timing = (config->output.verbose_level >= 1 || state->shm_ptr != NULL);
+    struct timespec t_sq_s = {0, 0}, t_sq_e = {0, 0};
+    qf_now(do_timing, &t_sq_s);
 
     if (config->optim.use_eq16 &&
         ((config->optim.use_eq16_adc && state->current_frame_eq16_adc != NULL) ||
@@ -882,8 +891,6 @@ void cluster_quant_filter_subsequent(
         }
     }
 
-    clock_gettime(CLOCK_MONOTONIC, &t_sq_e);
-    state->telemetry.time_step_3a_sq_filter +=
-        (t_sq_e.tv_sec - t_sq_s.tv_sec) * 1000.0 +
-        (t_sq_e.tv_nsec - t_sq_s.tv_nsec) / 1000000.0;
+    qf_now(do_timing, &t_sq_e);
+    state->telemetry.time_step_3a_sq_filter += qf_elapsed_ms(do_timing, t_sq_s, t_sq_e);
 }

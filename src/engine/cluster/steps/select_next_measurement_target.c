@@ -16,6 +16,29 @@
 #include <time.h>
 #include "../trace/cluster_trace.h"
 
+static inline void ent_now(
+    int              do_timing,
+    struct timespec *ts)
+{
+    if (do_timing)
+    {
+        clock_gettime(CLOCK_MONOTONIC, ts);
+    }
+}
+
+static inline double ent_elapsed_ms(
+    int             do_timing,
+    struct timespec start,
+    struct timespec end)
+{
+    if (!do_timing)
+    {
+        return 0.0;
+    }
+    return (double)(end.tv_sec - start.tv_sec) * 1000.0 +
+           (double)(end.tv_nsec - start.tv_nsec) / 1000000.0;
+}
+
 /*
  * Max hypotheses sampled per candidate during
  * popcount scoring (limits inner loop cost).
@@ -458,8 +481,9 @@ static int select_next_measurement_target_entropy(
     ClusterState  *state,
     int            meas_idx)
 {
-    struct timespec start_score;
-    clock_gettime(CLOCK_MONOTONIC, &start_score);
+    const int do_timing = (config->output.verbose_level >= 1 || state->shm_ptr != NULL);
+    struct timespec start_score = {0, 0};
+    ent_now(do_timing, &start_score);
 
     /* Count active candidates and find the most probable one. Only active clusters may be
      * returned: the caller loops until a target is measured or -1 is returned, so returning an
@@ -585,11 +609,9 @@ static int select_next_measurement_target_entropy(
         p_current, &M
     );
 
-    struct timespec end_score, start_filter;
-    clock_gettime(CLOCK_MONOTONIC, &end_score);
-    state->telemetry.time_step_3b_score +=
-        (end_score.tv_sec - start_score.tv_sec) * 1000.0 +
-        (end_score.tv_nsec - start_score.tv_nsec) / 1000000.0;
+    struct timespec end_score = {0, 0}, start_filter = {0, 0};
+    ent_now(do_timing, &end_score);
+    state->telemetry.time_step_3b_score += ent_elapsed_ms(do_timing, start_score, end_score);
 
     if (config->optim.entropy_fast_mode)
     {
@@ -615,7 +637,7 @@ static int select_next_measurement_target_entropy(
         return ret;
     }
 
-    clock_gettime(CLOCK_MONOTONIC, &start_filter);
+    ent_now(do_timing, &start_filter);
 
     int nc = state->num_clusters;
     uint8_t *visited = state->scratch.entropy_visited;
@@ -654,13 +676,11 @@ static int select_next_measurement_target_entropy(
         prune_idx++;
     }
 
-    struct timespec end_filter, start_eval;
-    clock_gettime(CLOCK_MONOTONIC, &end_filter);
-    state->telemetry.time_step_3b_filter +=
-        (end_filter.tv_sec - start_filter.tv_sec) * 1000.0 +
-        (end_filter.tv_nsec - start_filter.tv_nsec) / 1000000.0;
+    struct timespec end_filter = {0, 0}, start_eval = {0, 0};
+    ent_now(do_timing, &end_filter);
+    state->telemetry.time_step_3b_filter += ent_elapsed_ms(do_timing, start_filter, end_filter);
 
-    clock_gettime(CLOCK_MONOTONIC, &start_eval);
+    ent_now(do_timing, &start_eval);
 
     int eval_hypo_count = 0;
     for (int idx = 0; idx < prob_count; idx++)
@@ -696,11 +716,9 @@ static int select_next_measurement_target_entropy(
         candidates, num_targets, p_current, plog2p, H_current, expected_h_arr
     );
 
-    struct timespec end_eval;
-    clock_gettime(CLOCK_MONOTONIC, &end_eval);
-    state->telemetry.time_step_3b_eval +=
-        (end_eval.tv_sec - start_eval.tv_sec) * 1000.0 +
-        (end_eval.tv_nsec - start_eval.tv_nsec) / 1000000.0;
+    struct timespec end_eval = {0, 0};
+    ent_now(do_timing, &end_eval);
+    state->telemetry.time_step_3b_eval += ent_elapsed_ms(do_timing, start_eval, end_eval);
 
     if (state->trace)
     {

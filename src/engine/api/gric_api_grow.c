@@ -6,10 +6,63 @@
 #include "gric_api_internal.h"
 #include "cluster_dcc.h"
 #include "cluster_steps.h"
+#include "eq16_quant.h"
+#include "frame_info_arena.h"
+#include "quant_memo.h"
+#include "scalar_quant.h"
 
+#include <float.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+/**
+ * safe_realloc_buf() - Reallocate a heap buffer without clobbering on failure.
+ * @ptr:       Address of pointer to resize.
+ * @new_bytes: Requested byte capacity.
+ *
+ * Return: 0 on success, or -1 on out-of-memory.
+ */
+static int safe_realloc_buf(
+    void  **ptr,
+    size_t  new_bytes)
+{
+    void *tmp = realloc(*ptr, new_bytes);
+    if (tmp == NULL && new_bytes > 0)
+    {
+        return -1;
+    }
+    *ptr = tmp;
+    return 0;
+}
+
+/**
+ * grow_aligned_doubles() - Expand a 64-byte aligned double array preserving prefix.
+ * @ptr:   Address of aligned pointer to resize.
+ * @old_N: Previous element count.
+ * @new_N: New element count.
+ *
+ * Return: 0 on success, or -1 on allocation failure.
+ */
+static int grow_aligned_doubles(
+    double **ptr,
+    size_t   old_N,
+    size_t   new_N)
+{
+    double *new_buf = NULL;
+    if (posix_memalign((void **)&new_buf, 64, new_N * sizeof(double)) != 0)
+    {
+        return -1;
+    }
+    memset(new_buf, 0, new_N * sizeof(double));
+    if (*ptr != NULL)
+    {
+        memcpy(new_buf, *ptr, old_N * sizeof(double));
+        free(*ptr);
+    }
+    *ptr = new_buf;
+    return 0;
+}
 
 /**
  * grow_matrix() - Expand an N x N matrix to new dimensions preserving submatrix.
@@ -65,48 +118,38 @@ static int grow_scratch_buffers(
     size_t          old_N,
     size_t          new_N)
 {
-    s->mixed_probs = (double *)realloc(s->mixed_probs, new_N * sizeof(double));
-    s->clmembflag = (int *)realloc(s->clmembflag, new_N * sizeof(int));
-    s->active_clusters = (int *)realloc(s->active_clusters, new_N * sizeof(int));
-    s->probsortedclindex = (int *)realloc(s->probsortedclindex, new_N * sizeof(int));
-
-    double *new_cp = NULL;
-    if (posix_memalign((void **)&new_cp, 64, new_N * sizeof(double)) == 0)
+    if (safe_realloc_buf((void **)&s->mixed_probs, new_N * sizeof(double)) != 0 ||
+        safe_realloc_buf((void **)&s->clmembflag, new_N * sizeof(int)) != 0 ||
+        safe_realloc_buf((void **)&s->active_clusters, new_N * sizeof(int)) != 0 ||
+        safe_realloc_buf((void **)&s->probsortedclindex, new_N * sizeof(int)) != 0 ||
+        grow_aligned_doubles(&s->cluster_probs, old_N, new_N) != 0 ||
+        (s->pred_probs != NULL && grow_aligned_doubles(&s->pred_probs, old_N, new_N) != 0) ||
+        safe_realloc_buf((void **)&s->current_gprobs, new_N * sizeof(double)) != 0 ||
+        safe_realloc_buf((void **)&s->entropy_p_current, new_N * sizeof(double)) != 0 ||
+        safe_realloc_buf((void **)&s->entropy_candidates, new_N * sizeof(Candidate)) != 0 ||
+        safe_realloc_buf((void **)&s->entropy_prob_scores, new_N * sizeof(TargetScore)) != 0 ||
+        safe_realloc_buf((void **)&s->entropy_prune_scores, new_N * sizeof(TargetScore)) != 0 ||
+        safe_realloc_buf((void **)&s->entropy_active_indices, new_N * sizeof(int)) != 0 ||
+        safe_realloc_buf((void **)&s->entropy_plog2p, new_N * sizeof(double)) != 0 ||
+        safe_realloc_buf((void **)&s->entropy_visited, new_N * sizeof(uint8_t)) != 0 ||
+        safe_realloc_buf((void **)&s->refine_queue, new_N * sizeof(Candidate)) != 0 ||
+        safe_realloc_buf((void **)&s->tuple_pred_candidates, new_N * sizeof(int)) != 0 ||
+        safe_realloc_buf((void **)&s->pred_candidates, new_N * sizeof(int)) != 0 ||
+        safe_realloc_buf((void **)&s->local_candidates, new_N * sizeof(int)) != 0 ||
+        safe_realloc_buf((void **)&s->sq16_cand_indices, new_N * sizeof(int)) != 0 ||
+        safe_realloc_buf((void **)&s->sq16_anchor_ptrs, new_N * sizeof(const int16_t *)) != 0 ||
+        safe_realloc_buf((void **)&s->d_min_scratch, new_N * sizeof(double)) != 0 ||
+        safe_realloc_buf((void **)&s->d_max_scratch, new_N * sizeof(double)) != 0)
     {
-        memset(new_cp, 0, new_N * sizeof(double));
-        if (s->cluster_probs)
-        {
-            memcpy(new_cp, s->cluster_probs, old_N * sizeof(double));
-            free(s->cluster_probs);
-        }
-        s->cluster_probs = new_cp;
+        return -1;
     }
-    s->current_gprobs = (double *)realloc(s->current_gprobs, new_N * sizeof(double));
 
-    s->entropy_p_current = (double *)realloc(s->entropy_p_current, new_N * sizeof(double));
-    s->entropy_candidates = (Candidate *)realloc(
-        s->entropy_candidates, new_N * sizeof(Candidate));
-    s->entropy_prob_scores = (TargetScore *)realloc(
-        s->entropy_prob_scores, new_N * sizeof(TargetScore));
-    s->entropy_prune_scores = (TargetScore *)realloc(
-        s->entropy_prune_scores, new_N * sizeof(TargetScore));
-    s->entropy_active_indices = (int *)realloc(s->entropy_active_indices, new_N * sizeof(int));
-    s->entropy_plog2p = (double *)realloc(s->entropy_plog2p, new_N * sizeof(double));
-    s->entropy_visited = (uint8_t *)realloc(s->entropy_visited, new_N * sizeof(uint8_t));
-    s->refine_queue = (Candidate *)realloc(s->refine_queue, new_N * sizeof(Candidate));
     s->refine_queue_capacity = (int)new_N;
-    s->tuple_pred_candidates = (int *)realloc(s->tuple_pred_candidates, new_N * sizeof(int));
-    s->pred_candidates = (int *)realloc(s->pred_candidates, new_N * sizeof(int));
-    s->local_candidates = (int *)realloc(s->local_candidates, new_N * sizeof(int));
-
     memset(&s->clmembflag[old_N], 0, (new_N - old_N) * sizeof(int));
     memset(&s->mixed_probs[old_N], 0, (new_N - old_N) * sizeof(double));
     memset(&s->current_gprobs[old_N], 0, (new_N - old_N) * sizeof(double));
     memset(&s->probsortedclindex[old_N], 0, (new_N - old_N) * sizeof(int));
-    if (s->entropy_visited)
-    {
-        memset(&s->entropy_visited[old_N], 0, (new_N - old_N) * sizeof(uint8_t));
-    }
+    memset(&s->entropy_visited[old_N], 0, (new_N - old_N) * sizeof(uint8_t));
     return 0;
 }
 
@@ -115,40 +158,30 @@ static int grow_scratch_buffers(
  * @t:     Cluster telemetry workspace.
  * @old_N: Previous cluster capacity.
  * @new_N: New cluster capacity.
+ *
+ * Return: 0 on success, or -1 on allocation failure.
  */
-static void grow_telemetry_buffers(
+static int grow_telemetry_buffers(
     ClusterTelemetry *t,
     size_t            old_N,
     size_t            new_N)
 {
-    t->pruned_fraction_sum = (double *)realloc(t->pruned_fraction_sum, new_N * sizeof(double));
-    t->step_counts = (long *)realloc(t->step_counts, new_N * sizeof(long));
-    t->dist_counts = (long *)realloc(t->dist_counts, (new_N + 1) * sizeof(long));
-    t->pruned_counts_by_dist = (long *)realloc(
-        t->pruned_counts_by_dist, (new_N + 1) * sizeof(long));
-    t->cluster_query_counts = (long *)realloc(t->cluster_query_counts, new_N * sizeof(long));
+    if (safe_realloc_buf((void **)&t->pruned_fraction_sum, new_N * sizeof(double)) != 0 ||
+        safe_realloc_buf((void **)&t->step_counts, new_N * sizeof(long)) != 0 ||
+        safe_realloc_buf((void **)&t->dist_counts, (new_N + 1) * sizeof(long)) != 0 ||
+        safe_realloc_buf((void **)&t->pruned_counts_by_dist, (new_N + 1) * sizeof(long)) != 0 ||
+        safe_realloc_buf((void **)&t->cluster_query_counts, new_N * sizeof(long)) != 0)
+    {
+        return -1;
+    }
 
-    if (t->pruned_fraction_sum)
-    {
-        memset(&t->pruned_fraction_sum[old_N], 0, (new_N - old_N) * sizeof(double));
-    }
-    if (t->step_counts)
-    {
-        memset(&t->step_counts[old_N], 0, (new_N - old_N) * sizeof(long));
-    }
-    if (t->dist_counts)
-    {
-        memset(&t->dist_counts[old_N + 1], 0, (new_N - old_N) * sizeof(long));
-    }
-    if (t->pruned_counts_by_dist)
-    {
-        memset(&t->pruned_counts_by_dist[old_N + 1], 0, (new_N - old_N) * sizeof(long));
-    }
-    if (t->cluster_query_counts)
-    {
-        memset(&t->cluster_query_counts[old_N], 0, (new_N - old_N) * sizeof(long));
-    }
+    memset(&t->pruned_fraction_sum[old_N], 0, (new_N - old_N) * sizeof(double));
+    memset(&t->step_counts[old_N], 0, (new_N - old_N) * sizeof(long));
+    memset(&t->dist_counts[old_N + 1], 0, (new_N - old_N) * sizeof(long));
+    memset(&t->pruned_counts_by_dist[old_N + 1], 0, (new_N - old_N) * sizeof(long));
+    memset(&t->cluster_query_counts[old_N], 0, (new_N - old_N) * sizeof(long));
     t->max_steps_recorded = (int)new_N;
+    return 0;
 }
 
 /**
@@ -162,7 +195,7 @@ static int grow_consistency_mask(
     gric_cluster_t *ctx,
     size_t          new_N)
 {
-    if (!ctx->config.optim.entropy_mode && !ctx->config.optim.gprob_mode)
+    if (ctx->config.optim.entropy_mode <= 0)
     {
         return 0;
     }
@@ -491,14 +524,454 @@ int grow_context_capacity(
         return -1;
     }
 
-    ctx->temp_indices = (int *)realloc(ctx->temp_indices, new_N * sizeof(int));
-    ctx->temp_dists = (double *)realloc(ctx->temp_dists, new_N * sizeof(double));
-    ctx->sorting_candidates = (Candidate *)realloc(
-        ctx->sorting_candidates, new_N * sizeof(Candidate)
-    );
-
-    grow_telemetry_buffers(&ctx->state.telemetry, old_N, new_N);
+    if (safe_realloc_buf((void **)&ctx->temp_indices, new_N * sizeof(int)) != 0 ||
+        safe_realloc_buf((void **)&ctx->temp_dists, new_N * sizeof(double)) != 0 ||
+        safe_realloc_buf((void **)&ctx->sorting_candidates, new_N * sizeof(Candidate)) != 0 ||
+        grow_telemetry_buffers(&ctx->state.telemetry, old_N, new_N) != 0)
+    {
+        return -1;
+    }
 
     ctx->config.algo.maxnbclust = (int)new_N;
+    return 0;
+}
+
+int grow_frame_capacity(
+    gric_cluster_t *ctx)
+{
+    size_t old_fr = ctx->maxnbfr;
+    size_t new_fr = (old_fr < 16) ? 16 : old_fr * 2;
+    ClusterState *st = &ctx->state;
+
+    if (safe_realloc_buf((void **)&st->assignments, new_fr * sizeof(int)) != 0 ||
+        safe_realloc_buf((void **)&st->assignment_dists, new_fr * sizeof(double)) != 0 ||
+        safe_realloc_buf((void **)&st->frame_infos, new_fr * sizeof(FrameInfo)) != 0)
+    {
+        return -1;
+    }
+
+    for (size_t i = old_fr; i < new_fr; i++)
+    {
+        st->assignments[i] = -1;
+    }
+    memset(&st->assignment_dists[old_fr], 0, (new_fr - old_fr) * sizeof(double));
+    memset(&st->frame_infos[old_fr], 0, (new_fr - old_fr) * sizeof(FrameInfo));
+    st->frame_capacity = (long)new_fr;
+    ctx->maxnbfr = new_fr;
+    ctx->config.input.maxnbfr = (long)new_fr;
+    return 0;
+}
+
+/**
+ * reset_telemetry_counters() - Zero scalar telemetry metrics while preserving arrays.
+ * @t:    Telemetry structure to reset.
+ * @sz_N: Cluster capacity dimension.
+ */
+static void reset_telemetry_counters(
+    ClusterTelemetry *t,
+    size_t            sz_N)
+{
+    double  *p_sum   = t->pruned_fraction_sum;
+    long    *s_cnt   = t->step_counts;
+    long    *d_cnt   = t->dist_counts;
+    long    *p_cnt   = t->pruned_counts_by_dist;
+    long    *q_cnt   = t->cluster_query_counts;
+    int      max_s   = t->max_steps_recorded;
+    uint64_t memo_cap = t->memo_cache_capacity;
+
+    memset(t, 0, sizeof(ClusterTelemetry));
+    t->pruned_fraction_sum   = p_sum;
+    t->step_counts           = s_cnt;
+    t->dist_counts           = d_cnt;
+    t->pruned_counts_by_dist = p_cnt;
+    t->cluster_query_counts  = q_cnt;
+    t->max_steps_recorded    = max_s;
+    t->memo_cache_capacity   = memo_cap;
+
+    if (p_sum != NULL)
+    {
+        memset(p_sum, 0, sz_N * sizeof(double));
+    }
+    if (s_cnt != NULL)
+    {
+        memset(s_cnt, 0, sz_N * sizeof(long));
+    }
+    if (d_cnt != NULL)
+    {
+        memset(d_cnt, 0, (sz_N + 1) * sizeof(long));
+    }
+    if (p_cnt != NULL)
+    {
+        memset(p_cnt, 0, (sz_N + 1) * sizeof(long));
+    }
+    if (q_cnt != NULL)
+    {
+        memset(q_cnt, 0, sz_N * sizeof(long));
+    }
+}
+
+void gric_reset_session_state(
+    gric_cluster_t *ctx)
+{
+    ClusterState   *st   = &ctx->state;
+    ClusterScratch *s    = &st->scratch;
+    size_t          sz_N = (size_t)ctx->config.algo.maxnbclust;
+
+    for (size_t i = 0; i < sz_N; i++)
+    {
+        free(st->clusters[i].anchor.data);
+        if (st->anchor_matrix_sq8 == NULL)
+        {
+            free(st->clusters[i].anchor_sq8);
+        }
+        if (st->anchor_matrix_sq16 == NULL)
+        {
+            free(st->clusters[i].anchor_sq16);
+        }
+        if (st->anchor_matrix_eq16 == NULL)
+        {
+            free(st->clusters[i].anchor_eq16);
+        }
+        if (st->cluster_visitors != NULL)
+        {
+            free(st->cluster_visitors[i].records);
+        }
+    }
+    memset(st->clusters, 0, sz_N * sizeof(Cluster));
+    if (st->cluster_visitors != NULL)
+    {
+        memset(st->cluster_visitors, 0, sz_N * sizeof(VisitorList));
+    }
+
+    frame_info_arena_destroy(&st->frame_info_arena);
+    frame_info_arena_init(&st->frame_info_arena, FRAME_INFO_ARENA_DEFAULT_CHUNK_SIZE);
+
+    for (size_t i = 0; i < ctx->maxnbfr; i++)
+    {
+        st->assignments[i] = -1;
+    }
+    if (st->assignment_dists != NULL)
+    {
+        memset(st->assignment_dists, 0, ctx->maxnbfr * sizeof(double));
+    }
+    if (st->frame_infos != NULL)
+    {
+        memset(st->frame_infos, 0, ctx->maxnbfr * sizeof(FrameInfo));
+    }
+    if (st->transition_matrix != NULL)
+    {
+        memset(st->transition_matrix, 0, sz_N * sz_N * sizeof(long));
+    }
+    if (s->consistency_mask != NULL)
+    {
+        memset(s->consistency_mask, 0, sz_N * sz_N * ((sz_N + 63) / 64) * sizeof(uint64_t));
+    }
+    if (s->cluster_probs != NULL)
+    {
+        memset(s->cluster_probs, 0, sz_N * sizeof(double));
+    }
+    if (s->pred_probs != NULL)
+    {
+        memset(s->pred_probs, 0, sz_N * sizeof(double));
+    }
+    if (s->mixed_probs != NULL)
+    {
+        memset(s->mixed_probs, 0, sz_N * sizeof(double));
+    }
+    if (s->clmembflag != NULL)
+    {
+        memset(s->clmembflag, 0, sz_N * sizeof(int));
+    }
+    if (s->current_gprobs != NULL)
+    {
+        memset(s->current_gprobs, 0, sz_N * sizeof(double));
+    }
+
+    s->probsorted_count               = 0;
+    s->num_active_clusters            = 0;
+    s->tuple_pred_count               = 0;
+    s->refine_queue_size              = 0;
+    s->refine_queue_idx               = 0;
+    s->refine_queue_last_num_clusters = 0;
+    if (s->memo_table.entries != NULL)
+    {
+        quant_memo_clear(&s->memo_table);
+    }
+
+    st->num_clusters    = 0;
+    st->sq8_calibrated  = 0;
+    st->sq16_calibrated = 0;
+    st->eq16_calibrated = 0;
+    ctx->current_frame_id = 0;
+    ctx->prev_assigned    = -1;
+
+    dcc_reset_matrix(st, ctx->config.optim.sparse_dcc_mode);
+    reset_telemetry_counters(&st->telemetry, sz_N);
+}
+
+/**
+ * scan_loaded_anchors_minmax() - Compute dynamic range across all K loaded anchors.
+ * @ctx:     Active clustering session.
+ * @K:       Number of loaded clusters.
+ * @out_min: Output minimum coordinate value.
+ * @out_max: Output maximum coordinate value.
+ */
+static void scan_loaded_anchors_minmax(
+    const gric_cluster_t *ctx,
+    int                   K,
+    float                *out_min,
+    float                *out_max)
+{
+    float min_v = FLT_MAX;
+    float max_v = -FLT_MAX;
+    size_t ndim = ctx->ndim;
+
+    for (int c = 0; c < K; c++)
+    {
+        const Frame *a = &ctx->state.clusters[c].anchor;
+        if (a->is_double)
+        {
+            const double *dptr = (const double *)a->data;
+            for (size_t d = 0; d < ndim; d++)
+            {
+                float v = (float)dptr[d];
+                if (v < min_v)
+                {
+                    min_v = v;
+                }
+                if (v > max_v)
+                {
+                    max_v = v;
+                }
+            }
+        }
+        else
+        {
+            const float *fptr = (const float *)a->data;
+            for (size_t d = 0; d < ndim; d++)
+            {
+                float v = fptr[d];
+                if (v < min_v)
+                {
+                    min_v = v;
+                }
+                if (v > max_v)
+                {
+                    max_v = v;
+                }
+            }
+        }
+    }
+    *out_min = min_v;
+    *out_max = max_v;
+}
+
+/**
+ * populate_loaded_float_matrix() - Populate contiguous float anchors and L2 norms.
+ * @ctx: Active clustering session.
+ * @K:   Number of loaded clusters.
+ *
+ * Return: 0 on success, or -1 on allocation failure.
+ */
+static int populate_loaded_float_matrix(
+    gric_cluster_t *ctx,
+    int             K)
+{
+    ClusterState *st   = &ctx->state;
+    size_t        ndim = ctx->ndim;
+    size_t        cap  = (size_t)ctx->config.algo.maxnbclust;
+
+    if (st->anchor_matrix_float == NULL &&
+        posix_memalign((void **)&st->anchor_matrix_float, 64, cap * ndim * sizeof(float)) != 0)
+    {
+        return -1;
+    }
+    if (st->anchor_norms_float == NULL &&
+        posix_memalign((void **)&st->anchor_norms_float, 64, cap * sizeof(float)) != 0)
+    {
+        return -1;
+    }
+
+    for (int c = 0; c < K; c++)
+    {
+        const float *src = (const float *)st->clusters[c].anchor.data;
+        memcpy(st->anchor_matrix_float + (size_t)c * ndim, src, ndim * sizeof(float));
+        float norm_sq = 0.0f;
+        for (size_t d = 0; d < ndim; d++)
+        {
+            norm_sq += src[d] * src[d];
+        }
+        st->anchor_norms_float[c] = norm_sq;
+    }
+    return 0;
+}
+
+/**
+ * calibrate_loaded_sq16() - Calibrate and quantize loaded anchors for SQ16 mode.
+ * @ctx:   Active clustering session.
+ * @K:     Number of loaded clusters.
+ * @min_v: Minimum anchor coordinate.
+ * @max_v: Maximum anchor coordinate.
+ *
+ * Return: 0 on success, or -1 on allocation failure.
+ */
+static int calibrate_loaded_sq16(
+    gric_cluster_t *ctx,
+    int             K,
+    float           min_v,
+    float           max_v)
+{
+    ClusterState *st   = &ctx->state;
+    size_t        ndim = ctx->ndim;
+    size_t        cap  = (size_t)ctx->config.algo.maxnbclust;
+    size_t        intl = ((cap + 7) / 8) * ((ndim + 1) / 2) * 8;
+
+    sq16_init_params(&ctx->config.optim.sq16_params, min_v, max_v, (long)ndim);
+    if (st->anchor_matrix_sq16 == NULL &&
+        posix_memalign((void **)&st->anchor_matrix_sq16, 64, cap * ndim * sizeof(int16_t)) != 0)
+    {
+        return -1;
+    }
+    if (st->anchor_matrix_sq16_interleaved == NULL)
+    {
+        if (posix_memalign((void **)&st->anchor_matrix_sq16_interleaved, 64,
+                           intl * sizeof(int32_t)) != 0)
+        {
+            return -1;
+        }
+    }
+    memset(st->anchor_matrix_sq16_interleaved, 0, intl * sizeof(int32_t));
+
+    for (int c = 0; c < K; c++)
+    {
+        int16_t *dst = st->anchor_matrix_sq16 + (size_t)c * ndim;
+        if (st->clusters[c].anchor.is_double)
+        {
+            sq16_quantize_double((const double *)st->clusters[c].anchor.data, dst,
+                                 &ctx->config.optim.sq16_params);
+        }
+        else
+        {
+            sq16_quantize_float((const float *)st->clusters[c].anchor.data, dst,
+                                &ctx->config.optim.sq16_params);
+        }
+        st->clusters[c].anchor_sq16 = dst;
+        sq16_set_anchor_interleaved(st->anchor_matrix_sq16_interleaved, c, dst, (long)ndim);
+    }
+    st->sq16_calibrated = 1;
+    return 0;
+}
+
+/**
+ * calibrate_loaded_eq16() - Calibrate and quantize loaded anchors for EQ16 mode.
+ * @ctx:   Active clustering session.
+ * @K:     Number of loaded clusters.
+ * @min_v: Minimum anchor coordinate.
+ * @max_v: Maximum anchor coordinate.
+ *
+ * Return: 0 on success, or -1 on allocation failure.
+ */
+static int calibrate_loaded_eq16(
+    gric_cluster_t *ctx,
+    int             K,
+    float           min_v,
+    float           max_v)
+{
+    ClusterState *st   = &ctx->state;
+    size_t        ndim = ctx->ndim;
+    size_t        cap  = (size_t)ctx->config.algo.maxnbclust;
+    size_t        intl = ((cap + 7) / 8) * ((ndim + 1) / 2) * 8;
+
+    eq16_init_params(&ctx->config.optim.eq16_params, min_v, max_v, (long)ndim);
+    if (st->anchor_matrix_eq16 == NULL &&
+        posix_memalign((void **)&st->anchor_matrix_eq16, 64, cap * ndim * sizeof(int16_t)) != 0)
+    {
+        return -1;
+    }
+    if (st->anchor_matrix_eq16_interleaved == NULL)
+    {
+        if (posix_memalign((void **)&st->anchor_matrix_eq16_interleaved, 64,
+                           intl * sizeof(int32_t)) != 0)
+        {
+            return -1;
+        }
+    }
+    memset(st->anchor_matrix_eq16_interleaved, 0, intl * sizeof(int32_t));
+
+    for (int c = 0; c < K; c++)
+    {
+        int16_t *dst = st->anchor_matrix_eq16 + (size_t)c * ndim;
+        if (st->clusters[c].anchor.is_double)
+        {
+            eq16_quantize_double((const double *)st->clusters[c].anchor.data, dst,
+                                 &ctx->config.optim.eq16_params);
+        }
+        else
+        {
+            eq16_quantize_float((const float *)st->clusters[c].anchor.data, dst,
+                                &ctx->config.optim.eq16_params);
+        }
+        st->clusters[c].anchor_eq16 = dst;
+        eq16_set_anchor_interleaved(st->anchor_matrix_eq16_interleaved, c, dst, (long)ndim);
+    }
+    st->eq16_calibrated = 1;
+    return 0;
+}
+
+int gric_finalize_loaded_anchors(
+    gric_cluster_t *ctx,
+    int             K)
+{
+    if (K <= 0)
+    {
+        return 0;
+    }
+    if (!ctx->config.algo.use_double && populate_loaded_float_matrix(ctx, K) != 0)
+    {
+        return -1;
+    }
+
+    float min_v = 0.0f;
+    float max_v = 1.0f;
+    if (ctx->config.optim.use_sq16 || ctx->config.optim.use_eq16 || ctx->config.optim.use_sq8)
+    {
+        scan_loaded_anchors_minmax(ctx, K, &min_v, &max_v);
+    }
+    if (ctx->config.optim.use_sq16 && calibrate_loaded_sq16(ctx, K, min_v, max_v) != 0)
+    {
+        return -1;
+    }
+    if (ctx->config.optim.use_eq16 && calibrate_loaded_eq16(ctx, K, min_v, max_v) != 0)
+    {
+        return -1;
+    }
+    if (ctx->config.optim.use_sq8)
+    {
+        ClusterState *st   = &ctx->state;
+        size_t        ndim = ctx->ndim;
+        size_t        cap  = (size_t)ctx->config.algo.maxnbclust;
+        sq8_init_params(&ctx->config.optim.sq8_params, min_v, max_v, (long)ndim);
+        if (st->anchor_matrix_sq8 == NULL &&
+            posix_memalign((void **)&st->anchor_matrix_sq8, 64, cap * ndim * sizeof(uint8_t)) != 0)
+        {
+            return -1;
+        }
+        for (int c = 0; c < K; c++)
+        {
+            uint8_t *dst = st->anchor_matrix_sq8 + (size_t)c * ndim;
+            if (st->clusters[c].anchor.is_double)
+            {
+                sq8_quantize_double((const double *)st->clusters[c].anchor.data, dst,
+                                    &ctx->config.optim.sq8_params);
+            }
+            else
+            {
+                sq8_quantize_float((const float *)st->clusters[c].anchor.data, dst,
+                                   &ctx->config.optim.sq8_params);
+            }
+            st->clusters[c].anchor_sq8 = dst;
+        }
+        st->sq8_calibrated = 1;
+    }
     return 0;
 }

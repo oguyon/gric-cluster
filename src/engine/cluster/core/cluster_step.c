@@ -31,6 +31,29 @@
 #include <time.h>
 #include <stdint.h>
 
+static inline void step_now(
+    int              do_timing,
+    struct timespec *ts)
+{
+    if (do_timing)
+    {
+        clock_gettime(CLOCK_MONOTONIC, ts);
+    }
+}
+
+static inline double step_elapsed_ms(
+    int             do_timing,
+    struct timespec start,
+    struct timespec end)
+{
+    if (!do_timing)
+    {
+        return 0.0;
+    }
+    return (double)(end.tv_sec - start.tv_sec) * 1000.0 +
+           (double)(end.tv_nsec - start.tv_nsec) / 1000000.0;
+}
+
 
 /**
  * cluster_step_check_memo_cache() - Check quantized memoization cache for direct match.
@@ -185,6 +208,7 @@ static int cluster_step_check_predictions(
     int           *need_prune_update,
     int           *assigned_cluster)
 {
+    const int do_timing = (config->output.verbose_level >= 1 || state->shm_ptr != NULL);
     while (*current_pred_idx < num_preds)
     {
         int cj = pred_candidates[(*current_pred_idx)++];
@@ -202,15 +226,13 @@ static int cluster_step_check_predictions(
             continue;
         }
 
-        struct timespec s3c_start, s3c_end;
-        clock_gettime(CLOCK_MONOTONIC, &s3c_start);
+        struct timespec s3c_start = {0, 0}, s3c_end = {0, 0};
+        step_now(do_timing, &s3c_start);
         *dfc = measure_distance_to_cluster(cj, current_frame, config, state,
-                                          temp_indices, temp_dists, temp_count, 1);
+                                           temp_indices, temp_dists, temp_count, 1);
         (*meas_idx)++;
-        clock_gettime(CLOCK_MONOTONIC, &s3c_end);
-        state->telemetry.time_step_3c +=
-            (s3c_end.tv_sec - s3c_start.tv_sec) * 1000.0 +
-            (s3c_end.tv_nsec - s3c_start.tv_nsec) / 1000000.0;
+        step_now(do_timing, &s3c_end);
+        state->telemetry.time_step_3c += step_elapsed_ms(do_timing, s3c_start, s3c_end);
 
         if (*dfc < config->algo.rlim)
         {
@@ -284,6 +306,7 @@ static int cluster_step_search_loop(
     int            need_prune_update,
     int           *assigned_cluster)
 {
+    const int do_timing = (config->output.verbose_level >= 1 || state->shm_ptr != NULL);
     int first_iter = 1;
     int k_search = 0;
 
@@ -291,8 +314,8 @@ static int cluster_step_search_loop(
     {
         if (first_iter)
         {
-            struct timespec step_start, step_end;
-            clock_gettime(CLOCK_MONOTONIC, &step_start);
+            struct timespec step_start = {0, 0}, step_end = {0, 0};
+            step_now(do_timing, &step_start);
 
             int tm_active = (config->algo.tm_mixing_coeff > 0.0 && prev_assigned_cluster != -1);
             int fast_eq16 = (config->optim.use_eq16 &&
@@ -336,8 +359,8 @@ static int cluster_step_search_loop(
                         num_cl);
                 }
 
-                struct timespec t_pr_s, t_pr_e;
-                clock_gettime(CLOCK_MONOTONIC, &t_pr_s);
+                struct timespec t_pr_s = {0, 0}, t_pr_e = {0, 0};
+                step_now(do_timing, &t_pr_s);
                 if (last_cj < num_cl)
                 {
                     state->scratch.clmembflag[last_cj] = 0;
@@ -345,10 +368,9 @@ static int cluster_step_search_loop(
                 update_probabilities_and_pruning(
                     last_cj, dfc, config, state, temp_indices,
                     temp_dists, *temp_count);
-                clock_gettime(CLOCK_MONOTONIC, &t_pr_e);
-                double el_pr = (t_pr_e.tv_sec - t_pr_s.tv_sec) * 1000.0 +
-                               (t_pr_e.tv_nsec - t_pr_s.tv_nsec) / 1000000.0;
-                state->telemetry.time_step_3a_subsequent += el_pr;
+                step_now(do_timing, &t_pr_e);
+                state->telemetry.time_step_3a_subsequent +=
+                    step_elapsed_ms(do_timing, t_pr_s, t_pr_e);
                 need_prune_update = 0;
 
                 cluster_quant_filter_subsequent(config, state, eq16_adc_cutoff,
@@ -364,10 +386,8 @@ static int cluster_step_search_loop(
                                              step_start);
             }
 
-            clock_gettime(CLOCK_MONOTONIC, &step_end);
-            state->telemetry.time_step_3a +=
-                (step_end.tv_sec - step_start.tv_sec) * 1000.0 +
-                (step_end.tv_nsec - step_start.tv_nsec) / 1000000.0;
+            step_now(do_timing, &step_end);
+            state->telemetry.time_step_3a += step_elapsed_ms(do_timing, step_start, step_end);
             first_iter = 0;
 
             if (need_prune_update && last_cj >= 0)
@@ -383,13 +403,12 @@ static int cluster_step_search_loop(
         }
         else if (need_prune_update && last_cj >= 0)
         {
-            struct timespec step_start, step_end;
-            clock_gettime(CLOCK_MONOTONIC, &step_start);
+            struct timespec step_start = {0, 0}, step_end = {0, 0};
+            step_now(do_timing, &step_start);
             update_probabilities_and_pruning(last_cj, dfc, config, state, temp_indices,
                                              temp_dists, *temp_count);
-            clock_gettime(CLOCK_MONOTONIC, &step_end);
-            double elapsed = (step_end.tv_sec - step_start.tv_sec) * 1000.0 +
-                             (step_end.tv_nsec - step_start.tv_nsec) / 1000000.0;
+            step_now(do_timing, &step_end);
+            double elapsed = step_elapsed_ms(do_timing, step_start, step_end);
             state->telemetry.time_step_3a += elapsed;
             state->telemetry.time_step_3a_subsequent += elapsed;
             need_prune_update = 0;
@@ -435,16 +454,15 @@ static int cluster_step_search_loop(
             }
         }
 
-        struct timespec s3b_start, s3b_end;
-        clock_gettime(CLOCK_MONOTONIC, &s3b_start);
+        struct timespec s3b_start = {0, 0}, s3b_end = {0, 0};
+        step_now(do_timing, &s3b_start);
         int cj = select_next_measurement_target(config, state, &k_search,
                                                 pred_candidates, num_preds,
                                                 current_pred_idx,
                                                 meas_idx);
         meas_idx++;
-        clock_gettime(CLOCK_MONOTONIC, &s3b_end);
-        state->telemetry.time_step_3b += (s3b_end.tv_sec - s3b_start.tv_sec) * 1000.0 +
-                                         (s3b_end.tv_nsec - s3b_start.tv_nsec) / 1000000.0;
+        step_now(do_timing, &s3b_end);
+        state->telemetry.time_step_3b += step_elapsed_ms(do_timing, s3b_start, s3b_end);
         if (cj == -1)
         {
             break;
@@ -472,14 +490,13 @@ static int cluster_step_search_loop(
             }
         }
 
-        struct timespec s3c_start, s3c_end;
-        clock_gettime(CLOCK_MONOTONIC, &s3c_start);
+        struct timespec s3c_start = {0, 0}, s3c_end = {0, 0};
+        step_now(do_timing, &s3c_start);
         dfc = measure_distance_to_cluster(cj, current_frame, config, state,
                                           temp_indices, temp_dists, temp_count,
                                           is_prediction);
-        clock_gettime(CLOCK_MONOTONIC, &s3c_end);
-        state->telemetry.time_step_3c += (s3c_end.tv_sec - s3c_start.tv_sec) * 1000.0 +
-                                         (s3c_end.tv_nsec - s3c_start.tv_nsec) / 1000000.0;
+        step_now(do_timing, &s3c_end);
+        state->telemetry.time_step_3c += step_elapsed_ms(do_timing, s3c_start, s3c_end);
 
         if (dfc < config->algo.rlim)
         {
@@ -542,16 +559,16 @@ static void cluster_step_finalize_frame(
     long           start_dfc_calls,
     long           start_dcc_calls)
 {
+    const int do_timing = (config->output.verbose_level >= 1 || state->shm_ptr != NULL);
     if (assigned_cluster >= 0)
     {
-        struct timespec s5_start, s5_end;
-        clock_gettime(CLOCK_MONOTONIC, &s5_start);
+        struct timespec s5_start = {0, 0}, s5_end = {0, 0};
+        step_now(do_timing, &s5_start);
         record_step_assignment(config, state, current_frame, assigned_cluster,
                                prev_assigned_cluster, ascii_out, temp_indices,
                                temp_dists, temp_count, start_pruned_val);
-        clock_gettime(CLOCK_MONOTONIC, &s5_end);
-        state->telemetry.time_step_5 += (s5_end.tv_sec - s5_start.tv_sec) * 1000.0 +
-                                        (s5_end.tv_nsec - s5_start.tv_nsec) / 1000000.0;
+        step_now(do_timing, &s5_end);
+        state->telemetry.time_step_5 += step_elapsed_ms(do_timing, s5_start, s5_end);
 
         if (memo_lookup_done)
         {
@@ -566,12 +583,11 @@ static void cluster_step_finalize_frame(
 
     if (config->optim.sparse_dcc_mode && config->optim.sparse_dcc_extra_evals > 0)
     {
-        struct timespec sr_start, sr_end;
-        clock_gettime(CLOCK_MONOTONIC, &sr_start);
+        struct timespec sr_start = {0, 0}, sr_end = {0, 0};
+        step_now(do_timing, &sr_start);
         refine_sparse_bounds(config, state);
-        clock_gettime(CLOCK_MONOTONIC, &sr_end);
-        state->telemetry.time_step_refine += (sr_end.tv_sec - sr_start.tv_sec) * 1000.0 +
-                                             (sr_end.tv_nsec - sr_start.tv_nsec) / 1000000.0;
+        step_now(do_timing, &sr_end);
+        state->telemetry.time_step_refine += step_elapsed_ms(do_timing, sr_start, sr_end);
     }
 
     state->telemetry.last_frame_dists = state->telemetry.framedist_calls - start_dist_calls;
@@ -623,6 +639,7 @@ int cluster_frame(
     uint64_t memo_h_aux = 0;
     int      memo_lookup_done = 0;
 
+    const int do_timing = (config->output.verbose_level >= 1 || state->shm_ptr != NULL);
     prepare_frame_quantization(config, state, current_frame);
 
     if (state->num_clusters == 0)
@@ -632,12 +649,11 @@ int cluster_frame(
             return -1;
         }
 
-        struct timespec step_start, step_end;
-        clock_gettime(CLOCK_MONOTONIC, &step_start);
+        struct timespec step_start = {0, 0}, step_end = {0, 0};
+        step_now(do_timing, &step_start);
         initialize_initial_cluster(config, state, current_frame, &assigned_cluster);
-        clock_gettime(CLOCK_MONOTONIC, &step_end);
-        state->telemetry.time_step_1 += (step_end.tv_sec - step_start.tv_sec) * 1000.0 +
-                                        (step_end.tv_nsec - step_start.tv_nsec) / 1000000.0;
+        step_now(do_timing, &step_end);
+        state->telemetry.time_step_1 += step_elapsed_ms(do_timing, step_start, step_end);
         state->telemetry.last_assignment_dist = 0.0;
         temp_indices[0] = 0;
         temp_dists[0] = 0.0;
@@ -655,12 +671,11 @@ int cluster_frame(
         int  current_pred_idx = 0;
         int  first_pred = -1;
 
-        struct timespec s2_start, s2_end;
-        clock_gettime(CLOCK_MONOTONIC, &s2_start);
+        struct timespec s2_start = {0, 0}, s2_end = {0, 0};
+        step_now(do_timing, &s2_start);
         int num_preds = retrieve_prediction_candidates(config, state, pred_candidates);
-        clock_gettime(CLOCK_MONOTONIC, &s2_end);
-        state->telemetry.time_step_2 += (s2_end.tv_sec - s2_start.tv_sec) * 1000.0 +
-                                        (s2_end.tv_nsec - s2_start.tv_nsec) / 1000000.0;
+        step_now(do_timing, &s2_end);
+        state->telemetry.time_step_2 += step_elapsed_ms(do_timing, s2_start, s2_end);
 
         if (num_preds > 0 && pred_candidates != NULL)
         {
@@ -747,14 +762,13 @@ int cluster_frame(
             }
             else
             {
-                struct timespec s4_start, s4_end;
-                clock_gettime(CLOCK_MONOTONIC, &s4_start);
+                struct timespec s4_start = {0, 0}, s4_end = {0, 0};
+                step_now(do_timing, &s4_start);
                 assigned_cluster = handle_new_cluster_creation(config, state, current_frame,
                                                                prev_assigned_cluster, temp_indices,
                                                                temp_dists, &temp_count);
-                clock_gettime(CLOCK_MONOTONIC, &s4_end);
-                state->telemetry.time_step_4 += (s4_end.tv_sec - s4_start.tv_sec) * 1000.0 +
-                                                (s4_end.tv_nsec - s4_start.tv_nsec) / 1000000.0;
+                step_now(do_timing, &s4_end);
+                state->telemetry.time_step_4 += step_elapsed_ms(do_timing, s4_start, s4_end);
                 if (assigned_cluster == -2)
                 {
                     return -2;

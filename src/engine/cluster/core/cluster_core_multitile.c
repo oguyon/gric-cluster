@@ -32,11 +32,10 @@
 
 typedef struct
 {
-    long frame_idx;
+    long       frame_idx;
     const int *tuple;
+    int        num_tiles;
 } TupleSortItem;
-
-static int compare_num_tiles = 0;
 
 static int compare_tuples(
     const void *a,
@@ -44,7 +43,8 @@ static int compare_tuples(
 {
     const TupleSortItem *itemA = (const TupleSortItem *)a;
     const TupleSortItem *itemB = (const TupleSortItem *)b;
-    for (int m = 0; m < compare_num_tiles; m++)
+    int nt = itemA->num_tiles;
+    for (int m = 0; m < nt; m++)
     {
         if (itemA->tuple[m] < itemB->tuple[m])
         {
@@ -60,55 +60,46 @@ static int compare_tuples(
 
 
 /**
- * make_task_frame() - Create a heap-allocated Frame for one tile task.
+ * make_task_frame() - Populate reusable borrowed Frame for one tile task.
+ * @ts:         Per-tile state owning tile_frame and tile_frame_buf.
  * @tile_frame: Pre-allocated tile sub-frame (scatter buffer).
  *
- * Allocates a new Frame struct on the heap, copies metadata from
- * @tile_frame, malloc's a fresh data buffer, and memcpy's the
- * tile pixel data into it. The resulting Frame is safe to pass
- * to cluster_frame(), which will call free_frame() on it.
- *
- * Return: Pointer to newly allocated Frame, or NULL on failure.
+ * Return: Pointer to borrowed Frame on @ts, or NULL on allocation failure.
  */
-static Frame *make_task_frame(const Frame *tile_frame)
+static Frame *make_task_frame(
+    TileState   *ts,
+    const Frame *tile_frame)
 {
-    Frame *tf = calloc(1, sizeof(*tf));
-    if (tf == NULL)
-    {
-        return NULL;
-    }
-
-    tf->id    = tile_frame->id;
-    tf->cnt0  = tile_frame->cnt0;
-    tf->atime = tile_frame->atime;
-    tf->width  = tile_frame->width;
-    tf->height = tile_frame->height;
-
-    /*
-     * Allocate at the full-image buffer size so that
-     * free_frame()'s pool returns correctly-sized
-     * buffers to getframe().
-     */
-    long full_w = get_frame_width();
-    long full_h = get_frame_height();
     size_t elem_size = tile_frame->is_double ? sizeof(double) : sizeof(float);
-    size_t pool_bytes = (size_t)(full_w * full_h) * elem_size;
     size_t tile_bytes = (size_t)(tile_frame->width * tile_frame->height) * elem_size;
+    size_t alloc_bytes = (tile_bytes < 64) ? 64 : ((tile_bytes + 63) & ~(size_t)63);
 
-    if (pool_bytes < tile_bytes)
+    if (ts->tile_frame_buf == NULL || ts->tile_frame_buf_cap < alloc_bytes)
     {
-        pool_bytes = tile_bytes;
+        void *new_buf = NULL;
+        if (posix_memalign(&new_buf, 64, alloc_bytes) != 0)
+        {
+            return NULL;
+        }
+        free(ts->tile_frame_buf);
+        ts->tile_frame_buf = new_buf;
+        ts->tile_frame_buf_cap = alloc_bytes;
     }
 
+    Frame *tf = &ts->tile_frame;
+    tf->id = tile_frame->id;
+    tf->cnt0 = tile_frame->cnt0;
+    tf->atime = tile_frame->atime;
+    tf->width = tile_frame->width;
+    tf->height = tile_frame->height;
     tf->is_double = tile_frame->is_double;
-    tf->data = calloc(1, pool_bytes);
-    if (tf->data == NULL)
+    tf->is_mmap = 0;
+    tf->is_borrowed = 1;
+    tf->data = ts->tile_frame_buf;
+    if (tile_bytes > 0 && tile_frame->data != NULL)
     {
-        free(tf);
-        return NULL;
+        memcpy(tf->data, tile_frame->data, tile_bytes);
     }
-
-    memcpy(tf->data, tile_frame->data, tile_bytes);
     return tf;
 }
 
@@ -267,8 +258,7 @@ void run_clustering_multitile(
         for (int m = 0; m < num_tiles; m++)
         {
             TileState *ts = &mts->tile_states[m];
-            Frame *task_frame =
-                make_task_frame(&scatter_buf[m]);
+            Frame *task_frame = make_task_frame(ts, &scatter_buf[m]);
             if (task_frame == NULL)
             {
                 fprintf(stderr,
@@ -438,7 +428,9 @@ void run_clustering_multitile(
         {
             long base = mts->tuple_count * (long) num_tiles;
             long t = mts->tuple_count;
-            int maxcl = mts->tile_states[0].config.algo.maxnbclust;
+            int maxcl = (mts->max_clusters > 0)
+                            ? mts->max_clusters
+                            : mts->tile_states[0].config.algo.maxnbclust;
 
             for (int m = 0; m < num_tiles; m++)
             {
@@ -659,9 +651,9 @@ void run_clustering_multitile(
                 {
                     items[t].frame_idx = t;
                     items[t].tuple = &mts->tuple_history[t * num_tiles];
+                    items[t].num_tiles = num_tiles;
                 }
 
-                compare_num_tiles = num_tiles;
                 qsort(items, (size_t)mts->tuple_count, sizeof(TupleSortItem),
                       compare_tuples);
 
@@ -757,13 +749,6 @@ void run_clustering_multitile(
                 free(items);
             }
         }
-    }
-
-    /* ---- Close membership file ---- */
-    if (membership_out)
-    {
-        fclose(membership_out);
-        printf("Multi-tile membership written\n");
     }
 
     /* ---- Write per-tile results ---- */

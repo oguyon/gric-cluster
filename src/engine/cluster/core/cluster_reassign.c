@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <float.h>
 #include <math.h>
 #include <stdbool.h>
 #include <time.h>
@@ -74,8 +75,12 @@ long run_second_pass_clustering(
 
     int K = state->num_clusters;
     long N = state->telemetry.total_frames_processed;
+    if (N > config->input.maxnbfr)
+    {
+        N = config->input.maxnbfr;
+    }
 
-    if (K <= 1 || N <= 0)
+    if (K <= 1 || N <= 0 || state->assignments == NULL)
     {
         return 0;
     }
@@ -225,7 +230,11 @@ long run_second_pass_clustering(
                         fr_loaded = true;
                     }
 
-                    double cutoff_sq = (d_best < INFINITY) ? (d_best * d_best) : 0.0;
+                    double cutoff_sq = (d_best < 1e29) ? (d_best * d_best) : 0.0;
+                    if (!local_fr.is_double && cutoff_sq > (double)FLT_MAX)
+                    {
+                        cutoff_sq = (double)FLT_MAX;
+                    }
                     double d = get_dist_cutoff(
                         &local_fr,
                         &state->clusters[u].anchor,
@@ -306,26 +315,10 @@ long run_second_pass_clustering(
                     }
                 } // if (state->frame_infos != NULL)
             } // for (long t = 0; t < N; t++)
-
-            free(frame_dists);
-            free(measured);
-            free(measured_indices);
         }
-        else
-        {
-            if (frame_dists != NULL)
-            {
-                free(frame_dists);
-            }
-            if (measured != NULL)
-            {
-                free(measured);
-            }
-            if (measured_indices != NULL)
-            {
-                free(measured_indices);
-            }
-        }
+        free(frame_dists);
+        free(measured);
+        free(measured_indices);
     } // OpenMP parallel region
 
     /* 6. Rebuild Transition Matrix to match the updated assignment sequence */

@@ -14,6 +14,9 @@
 #include "cluster_core.h"
 #include "cluster_dcc.h"
 #include "cluster_steps.h"
+#include "eq16_quant.h"
+#include "quant_memo.h"
+#include "scalar_quant.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -163,6 +166,193 @@ static void transition_matrix_shift(
  * @index_to_remove: The index of the cluster being deleted.
  * @index_target:    The merge target index, or -1 to discard completely.
  */
+/**
+ * clamp_tracked_frames() - Compute valid bound for per-frame metadata arrays.
+ * @state:  Active ClusterState.
+ * @config: Active ClusterConfig.
+ *
+ * Return: Number of frames safely stored within maxnbfr bounds.
+ */
+static long clamp_tracked_frames(
+    const ClusterState  *state,
+    const ClusterConfig *config)
+{
+    long n = state->telemetry.total_frames_processed;
+    if (n > config->input.maxnbfr)
+    {
+        n = config->input.maxnbfr;
+    }
+    return (n > 0) ? n : 0;
+}
+
+/**
+ * reset_eviction_caches() - Invalidate cached queues and memoization after eviction.
+ * @state: Active ClusterState.
+ */
+static void reset_eviction_caches(
+    ClusterState *state)
+{
+    state->scratch.refine_queue_size = 0;
+    state->scratch.refine_queue_idx = 0;
+    state->scratch.refine_queue_last_num_clusters = 0;
+    state->scratch.probsorted_count = 0;
+    if (state->scratch.memo_table.entries != NULL)
+    {
+        quant_memo_clear(&state->scratch.memo_table);
+    }
+}
+
+/**
+ * remap_swap_frame_and_visitors() - Remap assignments, frame_infos, and visitors on swap.
+ * @state:      Active ClusterState (before decrementing num_clusters).
+ * @config:     Active ClusterConfig.
+ * @u:          Evicted cluster index.
+ * @last:       Last cluster index swapped into @u.
+ * @target_adj: Remapped merge target index (or -1 if discarded).
+ */
+static void remap_swap_frame_and_visitors(
+    ClusterState        *state,
+    const ClusterConfig *config,
+    int                  u,
+    int                  last,
+    int                  target_adj)
+{
+    long max_tracked = clamp_tracked_frames(state, config);
+    if (state->assignments != NULL)
+    {
+        for (long f = 0; f < max_tracked; f++)
+        {
+            int a = state->assignments[f];
+            if (a == u)
+            {
+                state->assignments[f] = target_adj;
+            }
+            else if (a == last)
+            {
+                state->assignments[f] = u;
+            }
+        }
+    }
+
+    if (state->frame_infos != NULL)
+    {
+        for (long f = 0; f < max_tracked; f++)
+        {
+            FrameInfo *fi = &state->frame_infos[f];
+            if (fi->assignment == u)
+            {
+                fi->assignment = target_adj;
+            }
+            else if (fi->assignment == last)
+            {
+                fi->assignment = u;
+            }
+            if (fi->cluster_indices == NULL)
+            {
+                continue;
+            }
+            int m = 0;
+            while (m < fi->num_dists)
+            {
+                int ci = fi->cluster_indices[m];
+                if (ci == u)
+                {
+                    fi->num_dists--;
+                    fi->cluster_indices[m] = fi->cluster_indices[fi->num_dists];
+                    if (fi->distances != NULL)
+                    {
+                        fi->distances[m] = fi->distances[fi->num_dists];
+                    }
+                }
+                else
+                {
+                    if (ci == last)
+                    {
+                        fi->cluster_indices[m] = u;
+                    }
+                    m++;
+                }
+            }
+        }
+    }
+
+    if (state->cluster_visitors != NULL)
+    {
+        for (int cl = 0; cl < last; cl++)
+        {
+            for (int ii = 0; ii < state->cluster_visitors[cl].count; ii++)
+            {
+                int a = state->cluster_visitors[cl].records[ii].assignment;
+                if (a == u)
+                {
+                    state->cluster_visitors[cl].records[ii].assignment = target_adj;
+                }
+                else if (a == last)
+                {
+                    state->cluster_visitors[cl].records[ii].assignment = u;
+                }
+            }
+        }
+    }
+}
+
+/**
+ * remap_shift_frame_infos() - Remap frame_infos assignments and measured indices on shift.
+ * @state:      Active ClusterState.
+ * @max_frames: Clamped number of tracked frames.
+ * @u:          Removed cluster index.
+ * @target_adj: Remapped merge target index (or -1 if discarded).
+ */
+static void remap_shift_frame_infos(
+    ClusterState *state,
+    long          max_frames,
+    int           u,
+    int           target_adj)
+{
+    if (state->frame_infos == NULL)
+    {
+        return;
+    }
+    for (long f = 0; f < max_frames; f++)
+    {
+        FrameInfo *fi = &state->frame_infos[f];
+        if (fi->assignment == u)
+        {
+            fi->assignment = target_adj;
+        }
+        else if (fi->assignment > u)
+        {
+            fi->assignment--;
+        }
+        if (fi->cluster_indices == NULL)
+        {
+            continue;
+        }
+        int m = 0;
+        while (m < fi->num_dists)
+        {
+            int ci = fi->cluster_indices[m];
+            if (ci == u)
+            {
+                fi->num_dists--;
+                fi->cluster_indices[m] = fi->cluster_indices[fi->num_dists];
+                if (fi->distances != NULL)
+                {
+                    fi->distances[m] = fi->distances[fi->num_dists];
+                }
+            }
+            else
+            {
+                if (ci > u)
+                {
+                    fi->cluster_indices[m] = ci - 1;
+                }
+                m++;
+            }
+        }
+    }
+}
+
 static void remove_cluster_swap(
     ClusterState  *state,
     ClusterConfig *config,
@@ -261,6 +451,10 @@ static void remove_cluster_swap(
         {
             state->scratch.cluster_probs[u] = state->scratch.cluster_probs[last];
         }
+        if (state->scratch.pred_probs != NULL)
+        {
+            state->scratch.pred_probs[u] = state->scratch.pred_probs[last];
+        }
 
         /* Move cluster struct */
         state->clusters[u] = state->clusters[last];
@@ -278,27 +472,30 @@ static void remove_cluster_swap(
             state->clusters[u].anchor_sq16 = state->anchor_matrix_sq16 + (size_t)u * dim;
         }
 
-        /* Rebuild interleaved matrices */
-        if (state->anchor_matrix_sq16_interleaved != NULL && state->anchor_matrix_sq16 != NULL)
+        /* Update only swapped slot u in interleaved matrices */
+        if (state->anchor_matrix_sq16_interleaved != NULL &&
+            state->clusters[u].anchor_sq16 != NULL)
         {
-            sq16_rebuild_anchor_interleaved(state->anchor_matrix_sq16_interleaved,
-                                            state->anchor_matrix_sq16,
-                                            state->num_clusters - 1,
-                                            (long)dim);
+            sq16_set_anchor_interleaved(state->anchor_matrix_sq16_interleaved,
+                                        u,
+                                        state->clusters[u].anchor_sq16,
+                                        (long)dim);
         }
-        if (state->anchor_matrix_eq16_interleaved != NULL && state->anchor_matrix_eq16 != NULL)
+        if (state->anchor_matrix_eq16_interleaved != NULL &&
+            state->clusters[u].anchor_eq16 != NULL)
         {
-            eq16_rebuild_anchor_interleaved(state->anchor_matrix_eq16_interleaved,
-                                            state->anchor_matrix_eq16,
-                                            state->num_clusters - 1,
-                                            (long)dim);
+            eq16_set_anchor_interleaved(state->anchor_matrix_eq16_interleaved,
+                                        u,
+                                        state->clusters[u].anchor_eq16,
+                                        (long)dim);
         }
-        if (state->anchor_matrix_adc_interleaved != NULL && state->anchor_matrix_eq16 != NULL)
+        if (state->anchor_matrix_adc_interleaved != NULL &&
+            state->clusters[u].anchor_eq16 != NULL)
         {
-            eq16_rebuild_anchor_adc_interleaved(state->anchor_matrix_adc_interleaved,
-                                                state->anchor_matrix_eq16,
-                                                state->num_clusters - 1,
-                                                (long)dim);
+            eq16_set_anchor_adc_interleaved(state->anchor_matrix_adc_interleaved,
+                                            u,
+                                            state->clusters[u].anchor_eq16,
+                                            (long)dim);
         }
 
         /* 3. Move Visitor Lists */
@@ -316,20 +513,9 @@ static void remove_cluster_swap(
         transition_matrix_swap(state->transition_matrix, config->algo.maxnbclust,
                                u, last, state->num_clusters);
 
-        /* 6. Correct Assignments: only frames with a == u or a == last need updating */
+        /* 6. Remap assignments, frame_infos, and visitor records */
         int target_adj = (index_target == last) ? u : index_target;
-        for (long f = 0; f < state->telemetry.total_frames_processed; f++)
-        {
-            int a = state->assignments[f];
-            if (a == u)
-            {
-                state->assignments[f] = target_adj;
-            }
-            else if (a == last)
-            {
-                state->assignments[f] = u;
-            }
-        }
+        remap_swap_frame_and_visitors(state, config, u, last, target_adj);
     }
     else
     {
@@ -360,13 +546,7 @@ static void remove_cluster_swap(
         transition_matrix_swap(state->transition_matrix, config->algo.maxnbclust,
                                last, last, state->num_clusters);
 
-        for (long f = 0; f < state->telemetry.total_frames_processed; f++)
-        {
-            if (state->assignments[f] == last)
-            {
-                state->assignments[f] = index_target;
-            }
-        }
+        remap_swap_frame_and_visitors(state, config, last, last, index_target);
     }
 
     memset(&state->clusters[last], 0, sizeof(Cluster));
@@ -378,7 +558,7 @@ static void remove_cluster_swap(
     recompute_consistency_mask(config, state);
 
     state->telemetry.dcc_entries_populated = dcc_count_populated_pairs(state);
-    state->scratch.probsorted_count = 0;
+    reset_eviction_caches(state);
 }
 
 /**
@@ -619,29 +799,29 @@ void remove_cluster(
                             index_to_remove, state->num_clusters);
     memset(&state->clusters[last], 0, sizeof(Cluster));
 
-    // 6. Correct Assignments Update Loop
-    for (long f = 0; f < state->telemetry.total_frames_processed; f++)
+    // 6. Correct Assignments and FrameInfo Update Loop
+    int target_adj = -1;
+    if (index_target != -1)
     {
-        int a = state->assignments[f];
-        if (a == index_to_remove)
+        target_adj = (index_target > index_to_remove) ? (index_target - 1) : index_target;
+    }
+    long max_tracked = clamp_tracked_frames(state, config);
+    if (state->assignments != NULL)
+    {
+        for (long f = 0; f < max_tracked; f++)
         {
-            if (index_target == -1)
+            int a = state->assignments[f];
+            if (a == index_to_remove)
             {
-                state->assignments[f] = -1;
+                state->assignments[f] = target_adj;
             }
-            else
+            else if (a > index_to_remove)
             {
-                if (index_target > index_to_remove)
-                    state->assignments[f] = index_target - 1;
-                else
-                    state->assignments[f] = index_target;
+                state->assignments[f] = a - 1;
             }
         }
-        else if (a > index_to_remove)
-        {
-            state->assignments[f] = a - 1;
-        }
-    } // for (long f = 0; f < state->telemetry.total_frames_processed; f++)
+    }
+    remap_shift_frame_infos(state, max_tracked, index_to_remove, target_adj);
 
     if (state->cluster_visitors != NULL)
     {
@@ -652,17 +832,7 @@ void remove_cluster(
                 int a = state->cluster_visitors[cl].records[ii].assignment;
                 if (a == index_to_remove)
                 {
-                    if (index_target == -1)
-                    {
-                        state->cluster_visitors[cl].records[ii].assignment = -1;
-                    }
-                    else
-                    {
-                        state->cluster_visitors[cl].records[ii].assignment =
-                            (index_target > index_to_remove)
-                                ? index_target - 1
-                                : index_target;
-                    }
+                    state->cluster_visitors[cl].records[ii].assignment = target_adj;
                 }
                 else if (a > index_to_remove)
                 {
@@ -679,7 +849,7 @@ void remove_cluster(
     recompute_consistency_mask(config, state);
 
     state->telemetry.dcc_entries_populated = dcc_count_populated_pairs(state);
-    state->scratch.probsorted_count = 0;
+    reset_eviction_caches(state);
 }
 
 /**

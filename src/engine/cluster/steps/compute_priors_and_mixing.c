@@ -314,6 +314,53 @@ void candidate_sort_descending(
  * Normalizes prior probabilities so they sum to 1. If sequence prediction or transition matrix
  * mixing is enabled, blends normalized priors with temporal transition statistics.
  */
+/**
+ * extract_seq_window() - Safely populate preceding sequence window of length np.
+ * @state:   Active ClusterState.
+ * @maxnbfr: Allocated capacity of frame metadata arrays.
+ * @end_idx: Exclusive end frame index of window (reads end_idx - 1 - j).
+ * @np:      Sequence window length.
+ * @out_cl:  Output array of cluster assignments [np].
+ * @out_d:   Output array of assigned distances [np].
+ *
+ * Return: 1 if all indices are within [0, maxnbfr), 0 otherwise.
+ */
+static int extract_seq_window(
+    const ClusterState *state,
+    long                maxnbfr,
+    long                end_idx,
+    int                 np,
+    int                *out_cl,
+    double             *out_d)
+{
+    if (state->assignments == NULL || end_idx < np || end_idx > maxnbfr)
+    {
+        return 0;
+    }
+    for (int j = 0; j < np; j++)
+    {
+        long idx = end_idx - 1 - j;
+        if (idx < 0 || idx >= maxnbfr)
+        {
+            return 0;
+        }
+        out_cl[j] = state->assignments[idx];
+        if (state->assignment_dists != NULL)
+        {
+            out_d[j] = state->assignment_dists[idx];
+        }
+        else if (state->frame_infos != NULL)
+        {
+            out_d[j] = state->frame_infos[idx].assigned_dist;
+        }
+        else
+        {
+            out_d[j] = 0.0;
+        }
+    }
+    return 1;
+}
+
 void compute_priors_and_mixing(
     ClusterConfig *config,
     ClusterState  *state,
@@ -422,6 +469,7 @@ void compute_priors_and_mixing(
                     {
                         memset(match_scores, 0, K * sizeof(double));
                     }
+                    long max_t = (t > config->input.maxnbfr) ? config->input.maxnbfr : t;
                     int seq_A_cl_stack[MAX_STACK_NP];
                     double seq_A_d_stack[MAX_STACK_NP];
                     int *seq_A_cl = (np <= MAX_STACK_NP)
@@ -430,18 +478,11 @@ void compute_priors_and_mixing(
                     double *seq_A_d = (np <= MAX_STACK_NP)
                         ? seq_A_d_stack
                         : (double *)malloc(np * sizeof(double));
-                    if (seq_A_cl && seq_A_d)
+                    if (seq_A_cl && seq_A_d &&
+                        extract_seq_window(state, config->input.maxnbfr, max_t, np,
+                                           seq_A_cl, seq_A_d))
                     {
-                        for (int j = 0; j < np; j++)
-                        {
-                            long idxA = t - 1 - j;
-                            seq_A_cl[j] = state->assignments[idxA];
-                            seq_A_d[j] = (state->assignment_dists != NULL)
-                                ? state->assignment_dists[idxA]
-                                : state->frame_infos[idxA].assigned_dist;
-                        }
-
-                        long start_s = t - nl;
+                        long start_s = max_t - nl;
                         if (start_s < np)
                         {
                             start_s = np;
@@ -455,23 +496,19 @@ void compute_priors_and_mixing(
                         double *seq_B_d = (np <= MAX_STACK_NP)
                             ? seq_B_d_stack
                             : (double *)malloc(np * sizeof(double));
-                        if (seq_B_cl && seq_B_d)
+                        if (seq_B_cl && seq_B_d && state->assignments != NULL)
                         {
-                            for (long s = start_s; s < t; s++)
+                            for (long s = start_s; s < max_t; s++)
                             {
                                 int target_cl = state->assignments[s];
                                 if (target_cl < 0 || target_cl >= K)
                                 {
                                     continue;
                                 }
-
-                                for (int j = 0; j < np; j++)
+                                if (!extract_seq_window(state, config->input.maxnbfr, s, np,
+                                                        seq_B_cl, seq_B_d))
                                 {
-                                    long idxB = s - 1 - j;
-                                    seq_B_cl[j] = state->assignments[idxB];
-                                    seq_B_d[j] = (state->assignment_dists != NULL)
-                                        ? state->assignment_dists[idxB]
-                                        : state->frame_infos[idxB].assigned_dist;
+                                    continue;
                                 }
 
                                 double mAB = calculate_sequence_match_metric(

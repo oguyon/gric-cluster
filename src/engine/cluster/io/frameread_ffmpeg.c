@@ -9,8 +9,12 @@
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libswscale/swscale.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+static uint8_t *mp4_rgb_buf = NULL;
+static size_t mp4_rgb_buf_cap = 0;
 
 /**
  * init_mp4() - Initialize the FFmpeg MP4 format frame reader.
@@ -228,15 +232,22 @@ int getframe_mp4(
     }
 
     {
-        /* Scale frame and copy to destination */
+        /* Scale frame and copy to destination using persistent RGB scratch */
         uint8_t *rgb_data[4] = {NULL};
         int rgb_linesize[4] = {0};
+        size_t needed = (size_t)dec_ctx->width * (size_t)dec_ctx->height * 3U;
 
-        rgb_data[0] = (uint8_t *)malloc(dec_ctx->width * dec_ctx->height * 3);
-        if (rgb_data[0] == NULL)
+        if (needed > mp4_rgb_buf_cap)
         {
-            return -1;
+            uint8_t *nbuf = (uint8_t *)realloc(mp4_rgb_buf, needed);
+            if (nbuf == NULL)
+            {
+                return -1;
+            }
+            mp4_rgb_buf = nbuf;
+            mp4_rgb_buf_cap = needed;
         }
+        rgb_data[0] = mp4_rgb_buf;
         rgb_linesize[0] = dec_ctx->width * 3;
 
         sws_scale(sws_ctx, (const uint8_t *const *)frame->data, frame->linesize, 0,
@@ -259,8 +270,6 @@ int getframe_mp4(
                 fptr[ii] = (float)src[ii];
             }
         }
-
-        free(rgb_data[0]);
     }
 
     return 0;
@@ -296,6 +305,9 @@ void close_mp4(void)
         sws_freeContext(sws_ctx);
         sws_ctx = NULL;
     }
+    free(mp4_rgb_buf);
+    mp4_rgb_buf = NULL;
+    mp4_rgb_buf_cap = 0;
     is_mp4_mode = 0;
 }
 

@@ -38,4 +38,31 @@ struct gric_cluster_ctx
 int grow_context_capacity(
     gric_cluster_t *ctx);
 
+/**
+ * grow_frame_capacity() - Double frame tracking capacity when maxnbfr is reached.
+ * @ctx: Active clustering session.
+ *
+ * Return: 0 on success, or -1 on allocation failure.
+ */
+int grow_frame_capacity(
+    gric_cluster_t *ctx);
+
+/**
+ * gric_reset_session_state() - Reset all clustering buffers and counters for reuse.
+ * @ctx: Active clustering session.
+ */
+void gric_reset_session_state(
+    gric_cluster_t *ctx);
+
+/**
+ * gric_finalize_loaded_anchors() - Populate contiguous and quantized anchor matrices.
+ * @ctx: Active clustering session.
+ * @K:   Number of loaded cluster anchors.
+ *
+ * Return: 0 on success, or -1 on allocation failure.
+ */
+int gric_finalize_loaded_anchors(
+    gric_cluster_t *ctx,
+    int             K);
+
 #endif // GRIC_API_INTERNAL_H

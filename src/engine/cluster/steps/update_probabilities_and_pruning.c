@@ -11,6 +11,7 @@
 #include "cluster_math.h"
 #include "cluster_locator.h"
 #include <math.h>
+#include <stdlib.h>
 #include "cluster_trace.h"
 
 /* OMP_MIN_CLUSTERS — defined in cluster_defs.h */
@@ -26,20 +27,26 @@
  * @num_hist:     Number of historical anchors (temp_count - 1).
  * @max_anchors:  Maximum number of anchors to select.
  * @selected:     Output array to store selected historical indices.
+ * @out_cap:      Maximum capacity of @selected buffer.
  *
  * Return: Number of selected anchors written to @selected.
  */
 static int select_te4_historical_anchors(
-    int           cj,
-    double        dfc,
+    int            cj,
+    double         dfc,
     ClusterConfig *config,
     ClusterState  *state,
     const int     *temp_indices,
     const double  *temp_dists,
-    int           num_hist,
-    int           max_anchors,
-    int          *selected)
+    int            num_hist,
+    int            max_anchors,
+    int           *selected,
+    int            out_cap)
 {
+    if (max_anchors > out_cap)
+    {
+        max_anchors = out_cap;
+    }
     if (num_hist <= 0 || max_anchors <= 0)
     {
         return 0;
@@ -181,6 +188,120 @@ static int select_te4_historical_anchors(
     }
 
     return num_sel;
+}
+
+/**
+ * prune_te4_with_anchor() - Apply batched 4-point pruning against one historical anchor.
+ * @cj:         Most recently measured cluster index.
+ * @cprev:      Historical anchor cluster index.
+ * @te4_ref:    Precomputed 4-point reference geometry.
+ * @config:     Active ClusterConfig.
+ * @state:      Active ClusterState.
+ * @act:        Active candidate array (compacted in place).
+ * @active_cnt: In/out pointer to active candidate count.
+ *
+ * Return: Number of candidates pruned in this pass.
+ */
+static long prune_te4_with_anchor(
+    int            cj,
+    int            cprev,
+    const TE4Ref  *te4_ref,
+    ClusterConfig *config,
+    ClusterState  *state,
+    int           *act,
+    int           *active_cnt)
+{
+    long   local_pruned = 0;
+    int    n = *active_cnt;
+    int    write_idx = 0;
+    int    cand_kk[8];
+    double d_ci_ck[8], d_cprev_ck[8], min_d_batch[8];
+    int    b_cnt = 0;
+
+    for (int idx = 0; idx < n; idx++)
+    {
+        int kk = act[idx];
+        if (kk == cj || kk == cprev)
+        {
+            act[write_idx++] = kk;
+            continue;
+        }
+
+        double d1 = 0.0;
+        double d2 = 0.0;
+        if (config->optim.sparse_dcc_mode)
+        {
+            if (!dcc_is_measured(state, cj, kk) || !dcc_is_measured(state, cprev, kk))
+            {
+                act[write_idx++] = kk;
+                continue;
+            }
+            d1 = dcc_get_dist(state, cj, kk);
+            d2 = dcc_get_dist(state, cprev, kk);
+        }
+        else
+        {
+            d1 = dcc_get_dist(state, cj, kk);
+            if (d1 < 0.0)
+            {
+                d1 = get_dist(&state->clusters[cj].anchor, &state->clusters[kk].anchor,
+                              -1, -1.0, -1.0, config, state);
+                set_dcc_pair(state, config->algo.maxnbclust, cj, kk, d1);
+            }
+            d2 = dcc_get_dist(state, cprev, kk);
+            if (d2 < 0.0)
+            {
+                d2 = get_dist(&state->clusters[cprev].anchor, &state->clusters[kk].anchor,
+                              -1, -1.0, -1.0, config, state);
+                set_dcc_pair(state, config->algo.maxnbclust, cprev, kk, d2);
+            }
+        }
+
+        cand_kk[b_cnt] = kk;
+        d_ci_ck[b_cnt] = d1;
+        d_cprev_ck[b_cnt] = d2;
+        if (++b_cnt == 8)
+        {
+            calc_min_dist_4pt_batch(te4_ref, d_ci_ck, d_cprev_ck, min_d_batch, 8);
+            for (int b = 0; b < 8; b++)
+            {
+                int ck = cand_kk[b];
+                if (min_d_batch[b] > config->algo.rlim)
+                {
+                    state->scratch.clmembflag[ck] = 0;
+                    state->scratch.entropy_p_current[ck] = 0.0;
+                    local_pruned++;
+                }
+                else
+                {
+                    act[write_idx++] = ck;
+                }
+            }
+            b_cnt = 0;
+        }
+    }
+
+    if (b_cnt > 0)
+    {
+        calc_min_dist_4pt_batch(te4_ref, d_ci_ck, d_cprev_ck, min_d_batch, b_cnt);
+        for (int b = 0; b < b_cnt; b++)
+        {
+            int ck = cand_kk[b];
+            if (min_d_batch[b] > config->algo.rlim)
+            {
+                state->scratch.clmembflag[ck] = 0;
+                state->scratch.entropy_p_current[ck] = 0.0;
+                local_pruned++;
+            }
+            else
+            {
+                act[write_idx++] = ck;
+            }
+        }
+    }
+
+    *active_cnt = write_idx;
+    return local_pruned;
 }
 
 /**
@@ -350,10 +471,21 @@ void update_probabilities_and_pruning(
             max_te4_anchors = num_hist;
         }
 
-        int selected_anchors[16];
+        int selected_stack[64];
+        int *selected_anchors = selected_stack;
+        int selected_cap = 64;
+        if (max_te4_anchors > 64)
+        {
+            int *dyn = (int *)malloc((size_t)max_te4_anchors * sizeof(int));
+            if (dyn != NULL)
+            {
+                selected_anchors = dyn;
+                selected_cap = max_te4_anchors;
+            }
+        }
         int num_selected = select_te4_historical_anchors(
             cj, dfc, config, state, temp_indices, temp_dists,
-            num_hist, max_te4_anchors, selected_anchors);
+            num_hist, max_te4_anchors, selected_anchors, selected_cap);
 
         for (int s = 0; s < num_selected && active_cnt > 0; s++)
         {
@@ -385,69 +517,8 @@ void update_probabilities_and_pruning(
 
             TE4Ref te4_ref;
             calc_te4_ref_init(&te4_ref, dfc, d_m_cprev, d_ci_cprev);
-
-            int idx = 0;
-            long local_pruned_te4 = 0;
-
-            while (idx < active_cnt)
-            {
-                int kk = act[idx];
-                if (kk == cj || kk == cprev)
-                {
-                    idx++;
-                    continue;
-                }
-
-                double d_ci_ck = 0.0;
-                double d_cprev_ck = 0.0;
-
-                if (config->optim.sparse_dcc_mode)
-                {
-                    if (!dcc_is_measured(state, cj, kk) || !dcc_is_measured(state, cprev, kk))
-                    {
-                        idx++;
-                        continue;
-                    }
-                    d_ci_ck = dcc_get_dist(state, cj, kk);
-                    d_cprev_ck = dcc_get_dist(state, cprev, kk);
-                }
-                else
-                {
-                    d_ci_ck = dcc_get_dist(state, cj, kk);
-                    if (d_ci_ck < 0.0)
-                    {
-                        d_ci_ck = get_dist(
-                            &state->clusters[cj].anchor,
-                            &state->clusters[kk].anchor,
-                            -1, -1.0, -1.0, config, state);
-                        set_dcc_pair(state, config->algo.maxnbclust, cj, kk, d_ci_ck);
-                    }
-
-                    d_cprev_ck = dcc_get_dist(state, cprev, kk);
-                    if (d_cprev_ck < 0.0)
-                    {
-                        d_cprev_ck = get_dist(
-                            &state->clusters[cprev].anchor,
-                            &state->clusters[kk].anchor,
-                            -1, -1.0, -1.0, config, state);
-                        set_dcc_pair(state, config->algo.maxnbclust, cprev, kk, d_cprev_ck);
-                    }
-                }
-
-                double min_d = calc_min_dist_4pt_ref(&te4_ref, d_ci_ck, d_cprev_ck);
-                if (min_d > config->algo.rlim)
-                {
-                    state->scratch.clmembflag[kk] = 0;
-                    state->scratch.entropy_p_current[kk] = 0.0;
-                    local_pruned_te4++;
-                    active_cnt--;
-                    act[idx] = act[active_cnt];
-                }
-                else
-                {
-                    idx++;
-                }
-            } // while (idx < active_cnt)
+            long local_pruned_te4 = prune_te4_with_anchor(
+                cj, cprev, &te4_ref, config, state, act, &active_cnt);
 
             total_pruned_te4 += local_pruned_te4;
             if (state->trace)
@@ -462,6 +533,10 @@ void update_probabilities_and_pruning(
             }
         } // for (int s = 0; ...)
 
+        if (selected_anchors != selected_stack)
+        {
+            free(selected_anchors);
+        }
         state->scratch.num_active_clusters = active_cnt;
         state->telemetry.clusters_pruned += total_pruned_te4;
     }

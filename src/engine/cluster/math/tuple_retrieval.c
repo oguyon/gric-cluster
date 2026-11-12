@@ -202,18 +202,53 @@ void tuple_retrieve(
     } // normalise block
 }
 
+static int ensure_tile_st_scratch(
+    TileState *ts,
+    int        M,
+    int        max_clusters)
+{
+    if (!ts->st_spatial_key || !ts->st_spatial_mask ||
+        !ts->st_temporal_key || ts->st_tiles_cap < M)
+    {
+        int *sk = realloc(ts->st_spatial_key, (size_t)M * sizeof(int));
+        int *sm = realloc(ts->st_spatial_mask, (size_t)M * sizeof(int));
+        int *tk = realloc(ts->st_temporal_key, (size_t)M * sizeof(int));
+        if (sk)
+        {
+            ts->st_spatial_key = sk;
+        }
+        if (sm)
+        {
+            ts->st_spatial_mask = sm;
+        }
+        if (tk)
+        {
+            ts->st_temporal_key = tk;
+        }
+        if (!sk || !sm || !tk)
+        {
+            return -1;
+        }
+        ts->st_tiles_cap = M;
+    }
+    if (!ts->st_scores || ts->st_clust_cap < max_clusters)
+    {
+        double *sc = realloc(ts->st_scores, (size_t)max_clusters * sizeof(double));
+        if (!sc)
+        {
+            return -1;
+        }
+        ts->st_scores = sc;
+        ts->st_clust_cap = max_clusters;
+    }
+    return 0;
+}
+
 /**
- * pass2_fuse() - Run Pass 2 Bayesian fusion for a
- *     single tile.
- * @mts:       Multi-tile state.
- * @tile_idx:  Index of the tile to fuse.
- *
- * Builds spatial and temporal keys from the current
- * pass1 assignments and the most recent tuple, calls
- * tuple_retrieve() to get per-cluster match scores,
- * then multiplies each pass1_posterior element by the
- * corresponding match score.  The assignment is updated
- * to the argmax of the fused posterior.
+ * pass2_fuse() - Run Pass 2 Bayesian fusion for a single tile.
+ * @mts:        Multi-tile state.
+ * @tile_idx:   Index of the tile to fuse.
+ * @tile_frame: Tile frame buffer for on-demand distance checks.
  */
 void pass2_fuse(
     MultiTileState *mts,
@@ -224,56 +259,29 @@ void pass2_fuse(
     TileState *ts = &mts->tile_states[tile_idx];
     int maxcl = ts->config.algo.maxnbclust;
 
-    if (ts->pass1_assignment >= ts->pass1_old_ncl)
+    if (ts->pass1_assignment >= ts->pass1_old_ncl || ensure_tile_st_scratch(ts, M, maxcl) != 0)
     {
-        /* New cluster created in Pass 1 - do not override! */
         return;
     }
 
-    /* Allocate scratch arrays on stack for standard sizes, heap for large */
-    int spatial_key_stack[64];
-    int spatial_mask_stack[64];
-    int temporal_key_stack[64];
-    double scores_stack[4096];
-
-    int *spatial_key = (M <= 64)
-        ? spatial_key_stack
-        : (int *)malloc((size_t)M * sizeof(int));
-    int *spatial_mask = (M <= 64)
-        ? spatial_mask_stack
-        : (int *)malloc((size_t)M * sizeof(int));
-    int *temporal_key = (M <= 64)
-        ? temporal_key_stack
-        : (int *)malloc((size_t)M * sizeof(int));
-    double *scores = (maxcl <= 4096)
-        ? scores_stack
-        : (double *)malloc((size_t)maxcl * sizeof(double));
-
-    if (spatial_key == NULL || spatial_mask == NULL
-        || temporal_key == NULL || scores == NULL)
-    {
-        goto cleanup;
-    }
-
+    int *spatial_key = ts->st_spatial_key;
+    int *spatial_mask = ts->st_spatial_mask;
+    int *temporal_key = ts->st_temporal_key;
+    double *scores = ts->st_scores;
     memset(scores, 0, (size_t)maxcl * sizeof(double));
 
-    /* Build spatial key: all tiles' pass1 assignment */
     for (int m = 0; m < M; m++)
     {
-        spatial_key[m] =
-            mts->tile_states[m].pass1_assignment;
+        spatial_key[m] = mts->tile_states[m].pass1_assignment;
         spatial_mask[m] = 1;
     }
 
-    /* Build temporal key from previous tuple */
     if (mts->tuple_count > 0)
     {
-        long prev_idx =
-            (mts->tuple_count - 1) * M;
+        long prev_idx = (mts->tuple_count - 1) * M;
         for (int m = 0; m < M; m++)
         {
-            temporal_key[m] =
-                mts->tuple_history[prev_idx + m];
+            temporal_key[m] = mts->tuple_history[prev_idx + m];
         }
     }
     else
@@ -284,86 +292,47 @@ void pass2_fuse(
         }
     }
 
-    /* Retrieve matching tuple scores */
-    tuple_retrieve(
-        mts, tile_idx,
-        spatial_key, spatial_mask,
-        temporal_key, scores, maxcl);
+    tuple_retrieve(mts, tile_idx, spatial_key, spatial_mask, temporal_key, scores, maxcl);
 
-    /* Fuse: multiply pass1_posterior by match_scores */
+    double best_val = 0.0;
+    int    best_k   = ts->pass1_assignment;
+    int    orig_k   = ts->pass1_assignment;
+
+    for (int k = 0; k < maxcl; k++)
     {
-        double best_val = 0.0;
-        int    best_k   = ts->pass1_assignment;
-        int    orig_k   = ts->pass1_assignment;
-
-        for (int k = 0; k < maxcl; k++)
+        ts->pass1_posterior[k] *= scores[k];
+        if (ts->pass1_posterior[k] > best_val)
         {
-            ts->pass1_posterior[k] *= scores[k];
-            if (ts->pass1_posterior[k] > best_val)
+            best_val = ts->pass1_posterior[k];
+            best_k   = k;
+        }
+    }
+
+    if (best_k != orig_k && best_k >= 0 && best_k < ts->state.num_clusters)
+    {
+        double dist = -1.0;
+        int    found_dist = 0;
+
+        for (int ii = 0; ii < maxcl && ts->temp_indices[ii] != -1; ii++)
+        {
+            if (ts->temp_indices[ii] == best_k)
             {
-                best_val = ts->pass1_posterior[k];
-                best_k   = k;
+                dist = ts->temp_dists[ii];
+                found_dist = 1;
+                break;
             }
         }
 
-        if (best_k != orig_k && best_k >= 0 && best_k < ts->state.num_clusters)
+        if (!found_dist)
         {
-            double dist = -1.0;
-            int    found_dist = 0;
-
-            /* Scan cached Pass 1 measurements to find if best_k's distance is known */
-            for (int ii = 0; ii < maxcl; ii++)
-            {
-                if (ts->temp_indices[ii] == -1)
-                {
-                    break;
-                }
-                if (ts->temp_indices[ii] == best_k)
-                {
-                    dist = ts->temp_dists[ii];
-                    found_dist = 1;
-                    break;
-                }
-            }
-
-            /* If not measured, compute distance on-demand */
-            if (!found_dist)
-            {
-                dist = framedist(tile_frame, &ts->state.clusters[best_k].anchor);
-            }
-
-            /* Enforce rlim limit check */
-            if (dist <= ts->config.algo.rlim)
-            {
-                ts->pass1_assignment = best_k;
-            }
-            else
-            {
-                ts->pass1_assignment = orig_k;
-            }
+            dist = framedist(tile_frame, &ts->state.clusters[best_k].anchor);
         }
-        else
-        {
-            ts->pass1_assignment = best_k;
-        }
-    } // fuse block
 
-cleanup:
-    if (spatial_key != spatial_key_stack)
-    {
-        free(spatial_key);
+        ts->pass1_assignment = (dist <= ts->config.algo.rlim) ? best_k : orig_k;
     }
-    if (spatial_mask != spatial_mask_stack)
+    else
     {
-        free(spatial_mask);
-    }
-    if (temporal_key != temporal_key_stack)
-    {
-        free(temporal_key);
-    }
-    if (scores != scores_stack)
-    {
-        free(scores);
+        ts->pass1_assignment = best_k;
     }
 }
 
@@ -403,6 +372,73 @@ static inline double predict_calc_frame_dcc(
     return dcc;
 }
 
+static inline int mts_get_max_clusters(const MultiTileState *mts)
+{
+    return (mts->max_clusters > 0)
+               ? mts->max_clusters
+               : mts->tile_states[0].config.algo.maxnbclust;
+}
+
+static inline double calc_frame_seq_exp(
+    MultiTileState *mts,
+    const int      *recent_row,
+    const int      *hist_row,
+    int             M)
+{
+    double f_exp = 0.0;
+    for (int m = 0; m < M; m++)
+    {
+        int cA = recent_row[m];
+        int cB = hist_row[m];
+        TileState *ts = &mts->tile_states[m];
+        if (cA >= 0 && cA < ts->state.num_clusters &&
+            cB >= 0 && cB < ts->state.num_clusters)
+        {
+            f_exp += predict_calc_frame_dcc(ts, cA, cB) / ts->config.algo.rlim;
+        }
+    }
+    return f_exp;
+}
+
+static inline double calc_seq_sum_exponent(
+    MultiTileState *mts,
+    const int      *recent_seq,
+    long            s,
+    int             L,
+    int             M,
+    const double   *decay_w,
+    double          decay,
+    double          abort_thresh)
+{
+    double sum_exp = 0.0;
+    if (decay_w != NULL)
+    {
+        for (int j = 0; j < L; j++)
+        {
+            sum_exp += decay_w[j] * calc_frame_seq_exp(
+                mts, &recent_seq[j * M], &mts->tuple_history[(s - L + j) * M], M);
+            if (sum_exp > abort_thresh)
+            {
+                return sum_exp;
+            }
+        }
+        return sum_exp;
+    }
+
+    double dw = 1.0;
+    for (int j = L - 1; j >= 0; j--)
+    {
+        sum_exp += dw * calc_frame_seq_exp(
+            mts, &recent_seq[j * M], &mts->tuple_history[(s - L + j) * M], M);
+        dw *= decay;
+        if (sum_exp > abort_thresh)
+        {
+            return sum_exp;
+        }
+    }
+    return sum_exp;
+}
+
 /**
  * predict_scan_occurrence_index() - Scan LIFO occurrence chains to accumulate prediction scores.
  * @mts:          MultiTileState pointer.
@@ -433,13 +469,25 @@ static int predict_scan_occurrence_index(
         return 0;
     }
 
-    int max_clusters = mts->tile_states[0].config.algo.maxnbclust;
+    int max_clusters = mts_get_max_clusters(mts);
     TileState *ts_best = &mts->tile_states[m_best];
     int q_best = recent_seq[(L - 1) * M + m_best];
 
     if (q_best < 0 || q_best >= ts_best->state.num_clusters)
     {
         return 0;
+    }
+
+    double decay_w_stack[64];
+    const double *decay_w = NULL;
+    if (L > 0 && L <= 64)
+    {
+        decay_w_stack[L - 1] = 1.0;
+        for (int j = L - 2; j >= 0; j--)
+        {
+            decay_w_stack[j] = decay_w_stack[j + 1] * decay;
+        }
+        decay_w = decay_w_stack;
     }
 
     double rlim_best = ts_best->config.algo.rlim;
@@ -475,14 +523,8 @@ static int predict_scan_occurrence_index(
                     TileState *ts = &mts->tile_states[m];
 
                     if (cB < 0 || cB >= ts->state.num_clusters ||
-                        q_m < 0 || q_m >= ts->state.num_clusters)
-                    {
-                        match = 0;
-                        break;
-                    }
-
-                    double dcc = predict_calc_frame_dcc(ts, q_m, cB);
-                    if (dcc > 2.0 * ts->config.algo.rlim)
+                        q_m < 0 || q_m >= ts->state.num_clusters ||
+                        predict_calc_frame_dcc(ts, q_m, cB) > 2.0 * ts->config.algo.rlim)
                     {
                         match = 0;
                         break;
@@ -491,34 +533,9 @@ static int predict_scan_occurrence_index(
 
                 if (match)
                 {
-                    double sum_exponent = 0.0;
-                    int sum_exceeded = 0;
-                    for (int j = 0; j < L; j++)
-                    {
-                        long hist_frame_idx = s - L + j;
-                        double frame_exponent = 0.0;
-                        for (int m = 0; m < M; m++)
-                        {
-                            int cA = recent_seq[j * M + m];
-                            int cB = mts->tuple_history[hist_frame_idx * M + m];
-                            TileState *ts = &mts->tile_states[m];
-                            if (cA < 0 || cA >= ts->state.num_clusters ||
-                                cB < 0 || cB >= ts->state.num_clusters)
-                            {
-                                continue;
-                            }
-                            double dcc = predict_calc_frame_dcc(ts, cA, cB);
-                            frame_exponent += dcc / ts->config.algo.rlim;
-                        } // for m
-                        sum_exponent += pow(decay, (double)(L - 1 - j)) * frame_exponent;
-                        if (sum_exponent > 10.0)
-                        {
-                            sum_exceeded = 1;
-                            break;
-                        }
-                    } // for j
-
-                    if (!sum_exceeded)
+                    double sum_exponent = calc_seq_sum_exponent(
+                        mts, recent_seq, s, L, M, decay_w, decay, 10.0);
+                    if (sum_exponent <= 10.0)
                     {
                         double score = exp(-sum_exponent / ((double)L * 0.63212055882855767));
                         for (int m = 0; m < M; m++)
@@ -562,31 +579,23 @@ static void predict_scan_linear_history(
     double          decay,
     double         *accum_scores)
 {
-    int max_clusters = mts->tile_states[0].config.algo.maxnbclust;
+    int max_clusters = mts_get_max_clusters(mts);
+    double decay_w_stack[64];
+    const double *decay_w = NULL;
+    if (L > 0 && L <= 64)
+    {
+        decay_w_stack[L - 1] = 1.0;
+        for (int j = L - 2; j >= 0; j--)
+        {
+            decay_w_stack[j] = decay_w_stack[j + 1] * decay;
+        }
+        decay_w = decay_w_stack;
+    }
 
     for (long s = search_start; s < search_limit; s++)
     {
-        double sum_exponent = 0.0;
-        for (int j = 0; j < L; j++)
-        {
-            long hist_frame_idx = s - L + j;
-            double frame_exponent = 0.0;
-            for (int m = 0; m < M; m++)
-            {
-                int cA = recent_seq[j * M + m];
-                int cB = mts->tuple_history[hist_frame_idx * M + m];
-                TileState *ts = &mts->tile_states[m];
-                if (cA < 0 || cA >= ts->state.num_clusters ||
-                    cB < 0 || cB >= ts->state.num_clusters)
-                {
-                    continue;
-                }
-                double dcc = predict_calc_frame_dcc(ts, cA, cB);
-                frame_exponent += dcc / ts->config.algo.rlim;
-            } // for m
-            sum_exponent += pow(decay, (double)(L - 1 - j)) * frame_exponent;
-        } // for j
-
+        double sum_exponent = calc_seq_sum_exponent(
+            mts, recent_seq, s, L, M, decay_w, decay, 1e300);
         double score = exp(-sum_exponent / ((double)L * 0.63212055882855767));
         for (int m = 0; m < M; m++)
         {
@@ -611,15 +620,25 @@ static void predict_populate_tile_scratch(
     int             pred_n)
 {
     int M = mts->num_tiles;
-    int max_clusters = mts->tile_states[0].config.algo.maxnbclust;
+    int max_clusters = mts_get_max_clusters(mts);
 
     Candidate cand_stack[1024];
-    Candidate *heap_cand = NULL;
-    if (max_clusters > 1024)
+    Candidate *cand_list = cand_stack;
+    if (max_clusters > 1024 || mts->pred_cand_list != NULL)
     {
-        heap_cand = (Candidate *)malloc((size_t)max_clusters * sizeof(Candidate));
+        if (mts->pred_cand_cap < max_clusters)
+        {
+            Candidate *tmp = realloc(
+                mts->pred_cand_list, (size_t)max_clusters * sizeof(Candidate));
+            if (tmp == NULL)
+            {
+                return;
+            }
+            mts->pred_cand_list = tmp;
+            mts->pred_cand_cap = max_clusters;
+        }
+        cand_list = mts->pred_cand_list;
     }
-    Candidate *cand_list = (heap_cand != NULL) ? heap_cand : cand_stack;
 
     for (int m = 0; m < M; m++)
     {
@@ -654,11 +673,6 @@ static void predict_populate_tile_scratch(
         }
         ts->state.scratch.tuple_pred_count = n_out;
     }
-
-    if (heap_cand != NULL)
-    {
-        free(heap_cand);
-    }
 }
 
 /**
@@ -679,7 +693,7 @@ void predict_joint_tuples(
     int L = pred_len;
     int H = pred_h;
 
-    if (T < L)
+    if (L <= 0 || T < L)
     {
         for (int m = 0; m < M; m++)
         {
@@ -694,11 +708,18 @@ void predict_joint_tuples(
         return;
     }
 
-    int *recent_seq = malloc((size_t)(L * M) * sizeof(int));
-    if (recent_seq == NULL)
+    size_t seq_need = (size_t)L * (size_t)M;
+    if (mts->pred_recent_seq == NULL || mts->pred_recent_cap < seq_need)
     {
-        return;
+        int *tmp = realloc(mts->pred_recent_seq, seq_need * sizeof(int));
+        if (tmp == NULL)
+        {
+            return;
+        }
+        mts->pred_recent_seq = tmp;
+        mts->pred_recent_cap = seq_need;
     }
+    int *recent_seq = mts->pred_recent_seq;
 
     for (int j = 0; j < L; j++)
     {
@@ -743,13 +764,20 @@ void predict_joint_tuples(
         search_start = search_limit;
     }
 
-    int max_clusters = mts->tile_states[0].config.algo.maxnbclust;
-    double *accum_scores = calloc((size_t)(M * max_clusters), sizeof(double));
-    if (accum_scores == NULL)
+    int max_clusters = mts_get_max_clusters(mts);
+    size_t accum_need = (size_t)M * (size_t)max_clusters;
+    if (mts->pred_accum_scores == NULL || mts->pred_accum_cap < accum_need)
     {
-        free(recent_seq);
-        return;
+        double *tmp = realloc(mts->pred_accum_scores, accum_need * sizeof(double));
+        if (tmp == NULL)
+        {
+            return;
+        }
+        mts->pred_accum_scores = tmp;
+        mts->pred_accum_cap = accum_need;
     }
+    double *accum_scores = mts->pred_accum_scores;
+    memset(accum_scores, 0, accum_need * sizeof(double));
 
     double decay = 1.0 - 1.0 / (double)L;
     long n_frames_in_horizon = search_limit - search_start;
@@ -770,9 +798,6 @@ void predict_joint_tuples(
     }
 
     predict_populate_tile_scratch(mts, accum_scores, pred_n);
-
-    free(accum_scores);
-    free(recent_seq);
 }
 
 /**
@@ -850,14 +875,47 @@ void cpt_update_incremental(
     } // for ms
 }
 
+static void renormalize_entropy_posterior(
+    ClusterState *state,
+    int           num_clusters)
+{
+    double sum_p = 0.0;
+    for (int k = 0; k < num_clusters; k++)
+    {
+        sum_p += state->scratch.entropy_p_current[k];
+    }
+
+    if (sum_p > 0.0)
+    {
+        for (int k = 0; k < num_clusters; k++)
+        {
+            state->scratch.entropy_p_current[k] /= sum_p;
+        }
+        return;
+    }
+
+    int active_cnt = 0;
+    for (int k = 0; k < num_clusters; k++)
+    {
+        if (state->scratch.clmembflag[k])
+        {
+            active_cnt++;
+        }
+    }
+    if (active_cnt > 0)
+    {
+        for (int k = 0; k < num_clusters; k++)
+        {
+            state->scratch.entropy_p_current[k] =
+                state->scratch.clmembflag[k] ? (1.0 / active_cnt) : 0.0;
+        }
+    }
+}
+
 /**
  * inject_cross_tile_priors() - Callback hook to dynamically inject cross-tile priors.
- * @state: Running state of the clustering execution.
- * @ctx:   Opaque callback context (pointer to the current TileState).
- *
- * Reads neighbor tile assignments from the shared board. If a neighbor tile has resolved
- * to a cluster index (>= 0), extracts the conditional row from the CPT and multiplies it
- * into entropy_p_current. Renormalizes entropy_p_current.
+ * @state_ptr: Running state of the clustering execution.
+ * @ctx:       Opaque callback context (pointer to the current TileState).
  */
 void inject_cross_tile_priors(
     void *state_ptr,
@@ -875,11 +933,14 @@ void inject_cross_tile_priors(
     int *last_injected = ts->last_injected_assignment;
     int M = ts->num_tiles;
     int max_clusters = ts->config.algo.maxnbclust;
+    int cpt_stride = (ts->mts != NULL && ((MultiTileState *)ts->mts)->max_clusters > 0)
+                         ? ((MultiTileState *)ts->mts)->max_clusters
+                         : max_clusters;
     int tile_m = ts->tile_id;
     int num_clusters = state->num_clusters;
     int any_resolved = 0;
     double scale = *ts->cpt_scale;
-    double alpha = 0.01 / scale; /* Laplace smoothing adjusted for scaling */
+    double alpha = 0.01 / scale;
 
     for (int mp = 0; mp < M; mp++)
     {
@@ -889,81 +950,34 @@ void inject_cross_tile_priors(
         }
 
         int j = __atomic_load_n(&board[mp], __ATOMIC_ACQUIRE);
-        if (j < 0 || j >= max_clusters)
-        {
-            continue;
-        }
-
-        /* Check if we already injected this exact assignment from neighbor mp */
-        if (last_injected[mp] == j)
+        if (j < 0 || j >= cpt_stride || last_injected[mp] == j)
         {
             continue;
         }
 
         any_resolved = 1;
-
-        /* Pointer to conditional row: P(c_m = k | c_mp = j) */
-        size_t idx_base =
-            ((size_t)(mp * max_clusters + j) * M + tile_m)
-            * max_clusters;
+        size_t idx_base = ((size_t)(mp * cpt_stride + j) * M + tile_m) * cpt_stride;
         const double *cond_counts = &cpt[idx_base];
 
-        /* Compute row sum with Laplace smoothing for normalization */
         double sum = 0.0;
         for (int k = 0; k < num_clusters; k++)
         {
             sum += cond_counts[k];
         }
 
-        /* Modulate entropy_p_current */
         for (int k = 0; k < num_clusters; k++)
         {
             double cond_prob = (cond_counts[k] + alpha)
                              / (sum + (double) num_clusters * alpha);
             state->scratch.entropy_p_current[k] *= cond_prob;
         }
-
-        /* Record that we have injected this assignment */
         last_injected[mp] = j;
-    } // for mp
+    }
 
     if (any_resolved)
     {
-        /* Renormalize entropy_p_current */
-        double sum_p = 0.0;
-        for (int k = 0; k < num_clusters; k++)
-        {
-            sum_p += state->scratch.entropy_p_current[k];
-        }
-
-        if (sum_p > 0.0)
-        {
-            for (int k = 0; k < num_clusters; k++)
-            {
-                state->scratch.entropy_p_current[k] /= sum_p;
-            }
-        }
-        else
-        {
-            /* Fallback: flat distribution over active (unpruned) candidates */
-            int active_cnt = 0;
-            for (int k = 0; k < num_clusters; k++)
-            {
-                if (state->scratch.clmembflag[k])
-                {
-                    active_cnt++;
-                }
-            }
-            if (active_cnt > 0)
-            {
-                for (int k = 0; k < num_clusters; k++)
-                {
-                    state->scratch.entropy_p_current[k] =
-                        state->scratch.clmembflag[k] ? (1.0 / active_cnt) : 0.0;
-                }
-            }
-        } // else
-    } // if (any_resolved)
+        renormalize_entropy_posterior(state, num_clusters);
+    }
 }
 
 /**
@@ -985,10 +999,10 @@ void inject_cross_tile_priors_st(
     MultiTileState *mts = (MultiTileState *) ts->mts;
     int M = ts->num_tiles;
     int max_clusters = ts->config.algo.maxnbclust;
+    int board_max = mts_get_max_clusters(mts);
     int tile_m = ts->tile_id;
     int num_clusters = state->num_clusters;
 
-    /* Check if there are any new neighbor tile assignments on the board */
     int any_new = 0;
     for (int mp = 0; mp < M; mp++)
     {
@@ -997,38 +1011,23 @@ void inject_cross_tile_priors_st(
             continue;
         }
         int j = __atomic_load_n(&ts->xtile_board[mp], __ATOMIC_ACQUIRE);
-        if (j >= 0 && j < max_clusters)
+        if (j >= 0 && j < board_max && ts->last_injected_assignment[mp] != j)
         {
-            if (ts->last_injected_assignment[mp] != j)
-            {
-                any_new = 1;
-                break;
-            }
+            any_new = 1;
+            break;
         }
     }
 
-    if (!any_new)
+    if (!any_new || ensure_tile_st_scratch(ts, M, max_clusters) != 0)
     {
         return;
     }
 
-    /* Allocate scratch keys and score arrays */
-    int *spatial_key = malloc((size_t) M * sizeof(int));
-    int *spatial_mask = malloc((size_t) M * sizeof(int));
-    int *temporal_key = malloc((size_t) M * sizeof(int));
-    double *scores = malloc((size_t) max_clusters * sizeof(double));
+    int *spatial_key = ts->st_spatial_key;
+    int *spatial_mask = ts->st_spatial_mask;
+    int *temporal_key = ts->st_temporal_key;
+    double *scores = ts->st_scores;
 
-    if (spatial_key == NULL || spatial_mask == NULL ||
-        temporal_key == NULL || scores == NULL)
-    {
-        free(spatial_key);
-        free(spatial_mask);
-        free(temporal_key);
-        free(scores);
-        return;
-    }
-
-    /* Build spatial key: only resolved tiles on the board participate */
     for (int mp = 0; mp < M; mp++)
     {
         if (mp == tile_m)
@@ -1039,7 +1038,7 @@ void inject_cross_tile_priors_st(
         }
 
         int j = __atomic_load_n(&ts->xtile_board[mp], __ATOMIC_ACQUIRE);
-        if (j >= 0 && j < max_clusters)
+        if (j >= 0 && j < board_max)
         {
             spatial_key[mp] = j;
             spatial_mask[mp] = 1;
@@ -1051,7 +1050,6 @@ void inject_cross_tile_priors_st(
         }
     }
 
-    /* Build temporal key from previous tuple */
     if (mts->tuple_count > 0)
     {
         long prev_idx = (mts->tuple_count - 1) * M;
@@ -1068,65 +1066,21 @@ void inject_cross_tile_priors_st(
         }
     }
 
-    /* Query matching tuples from history */
-    tuple_retrieve(
-        mts, tile_m,
-        spatial_key, spatial_mask,
-        temporal_key, scores, max_clusters);
+    tuple_retrieve(mts, tile_m, spatial_key, spatial_mask, temporal_key, scores, max_clusters);
 
-    /* Modulate entropy_p_current: Naive Bayes combination */
     for (int k = 0; k < num_clusters; k++)
     {
         state->scratch.entropy_p_current[k] *= scores[k];
     }
 
-    /* Renormalize entropy_p_current */
-    double sum = 0.0;
-    for (int k = 0; k < num_clusters; k++)
-    {
-        sum += state->scratch.entropy_p_current[k];
-    }
+    renormalize_entropy_posterior(state, num_clusters);
 
-    if (sum > 0.0)
-    {
-        for (int k = 0; k < num_clusters; k++)
-        {
-            state->scratch.entropy_p_current[k] /= sum;
-        }
-    }
-    else
-    {
-        /* Fallback: flat distribution over active (unpruned) candidates */
-        int active_cnt = 0;
-        for (int k = 0; k < num_clusters; k++)
-        {
-            if (state->scratch.clmembflag[k])
-            {
-                active_cnt++;
-            }
-        }
-        if (active_cnt > 0)
-        {
-            for (int k = 0; k < num_clusters; k++)
-            {
-                state->scratch.entropy_p_current[k] =
-                    state->scratch.clmembflag[k] ? (1.0 / active_cnt) : 0.0;
-            }
-        }
-    }
-
-    /* Update the local injected assignment trackers */
     for (int mp = 0; mp < M; mp++)
     {
         if (mp != tile_m)
         {
-            int j = __atomic_load_n(&ts->xtile_board[mp], __ATOMIC_ACQUIRE);
-            ts->last_injected_assignment[mp] = j;
+            ts->last_injected_assignment[mp] =
+                __atomic_load_n(&ts->xtile_board[mp], __ATOMIC_ACQUIRE);
         }
     }
-
-    free(spatial_key);
-    free(spatial_mask);
-    free(temporal_key);
-    free(scores);
 }

@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <semaphore.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,7 +72,7 @@ int cnt2sync_enabled = 0;
 long num_frames = 0;
 long frame_width = 0;
 long frame_height = 0;
-int current_frame_idx = 0;
+long current_frame_idx = 0;
 void *frame_data_pool[FRAME_DATA_POOL_SIZE];
 int frame_data_pool_count = 0;
 Frame *frame_struct_pool[FRAME_DATA_POOL_SIZE];
@@ -82,8 +83,7 @@ int frameread_use_double = 0;
  * set_frameread_precision() - Configure reading precision (0=float, 1=double).
  * @use_double: 1 for double precision, 0 for float.
  */
-void set_frameread_precision(
-    int use_double)
+void set_frameread_precision(int use_double)
 {
     frameread_use_double = use_double;
 }
@@ -92,13 +92,9 @@ void set_frameread_precision(
  * init_filelist() - Initialize the frame reader in file list (PNG sequence) mode.
  * @filename: Path to the text file listing PNG paths (one per line).
  *
- * Reads filenames into memory, queries the first frame to discover width and height,
- * and sets up list-based frame ingestion.
- *
  * Return: 0 on success, or -1 on failure.
  */
-static int init_filelist(
-    char *filename)
+static int init_filelist(char *filename)
 {
     FILE *fp = fopen(filename, "r");
     if (fp == NULL)
@@ -187,8 +183,7 @@ static int init_filelist(
  *
  * Return: 0 on success, -1 on error.
  */
-static int init_bin(
-    char *filename)
+static int init_bin(char *filename)
 {
     FILE *fp = fopen(filename, "rb");
     if (fp == NULL)
@@ -205,10 +200,7 @@ static int init_bin(
         fclose(fp);
         return -1;
     }
-    if (comment != NULL)
-    {
-        free(comment);
-    }
+    free(comment);
 
     num_frames = (long)hdr.dims[0];
     frame_width = (hdr.ndim > 1) ? (long)hdr.dims[1] : 1;
@@ -218,9 +210,19 @@ static int init_bin(
     bin_input_ptr = fp;
     is_bin_mode = 1;
 
-    /* Setup zero-copy mmap if file size permits */
+    /* Setup zero-copy mmap if file size covers header + required payload */
+    size_t elem_sz = gric_bin_data_type_size(bin_input_dtype);
+    size_t row_bytes = (frame_width > 0) ? ((size_t)frame_width * elem_sz) : 0;
+    int size_ok = (num_frames >= 0 && frame_width >= 0 && elem_sz > 0 &&
+                   (uint64_t)(size_t)hdr.header_bytes == hdr.header_bytes &&
+                   (row_bytes == 0 ||
+                    (size_t)num_frames <= (SIZE_MAX - (size_t)hdr.header_bytes) / row_bytes));
+    size_t required_bytes = size_ok
+        ? ((size_t)hdr.header_bytes + (size_t)num_frames * row_bytes) : SIZE_MAX;
+
     struct stat st;
-    if (fstat(fileno(fp), &st) == 0 && st.st_size > (off_t)hdr.header_bytes)
+    if (size_ok && fstat(fileno(fp), &st) == 0 && st.st_size >= 0 &&
+        (size_t)st.st_size >= required_bytes && required_bytes > 0)
     {
         bin_mmap_size = (size_t)st.st_size;
         bin_mmap_addr = mmap(NULL, bin_mmap_size, PROT_READ, MAP_SHARED, fileno(fp), 0);
@@ -581,6 +583,53 @@ Frame *getframe(void)
 }
 
 /**
+ * getframe_png_list() - Read a PNG frame from the file list into @frame_struct.
+ * @frame_struct: Target frame structure.
+ * @index:        Zero-based frame index in file_list.
+ *
+ * Return: 0 on success, -1 on error or dimension mismatch.
+ */
+static int getframe_png_list(
+    Frame *frame_struct,
+    long   index)
+{
+    int w = 0;
+    int h = 0;
+    double *dbl = read_png_frame(file_list[index], &w, &h);
+    if (dbl == NULL)
+    {
+        return -1;
+    }
+    if ((long)w != frame_width || (long)h != frame_height)
+    {
+        fprintf(stderr, "Error: PNG %s dimensions (%dx%d) mismatch (%ldx%ld).\n",
+                file_list[index], w, h, frame_width, frame_height);
+        free(dbl);
+        return -1;
+    }
+    if (frame_struct->is_double)
+    {
+        frame_struct->data = dbl;
+        return 0;
+    }
+
+    size_t nelem = (size_t)frame_width * (size_t)frame_height;
+    float *fbuf = NULL;
+    if (posix_memalign((void **)&fbuf, 64, nelem * sizeof(float)) != 0 || fbuf == NULL)
+    {
+        free(dbl);
+        return -1;
+    }
+    for (size_t ii = 0; ii < nelem; ii++)
+    {
+        fbuf[ii] = (float)dbl[ii];
+    }
+    free(dbl);
+    frame_struct->data = fbuf;
+    return 0;
+}
+
+/**
  * getframe_at() - Retrieve the frame at the specified index.
  * @index: Zero-based index of the frame.
  *
@@ -734,20 +783,8 @@ Frame *getframe_at(
 
     if (is_filelist_mode)
     {
-        int w = 0;
-        int h = 0;
-        frame_struct->data = read_png_frame(file_list[index], &w, &h);
-        if (frame_struct->data == NULL)
+        if (getframe_png_list(frame_struct, index) != 0)
         {
-            fprintf(stderr, "Error reading frame %ld: %s\n", index, file_list[index]);
-            free_frame(frame_struct);
-            return NULL;
-        }
-        if (w != frame_width || h != frame_height)
-        {
-            fprintf(stderr,
-                    "Error: Frame dimension mismatch in file list. Expected %ldx%ld, got %dx%d\n",
-                    frame_width, frame_height, w, h);
             free_frame(frame_struct);
             return NULL;
         }
@@ -977,10 +1014,7 @@ void close_frameread(void)
         {
             for (long ii = 0; ii < num_frames; ii++)
             {
-                if (file_list[ii] != NULL)
-                {
-                    free(file_list[ii]);
-                }
+                free(file_list[ii]);
             }
             free(file_list);
             file_list = NULL;
@@ -1050,21 +1084,13 @@ void reset_frameread(void)
 #endif
 }
 
-/**
- * get_num_frames() - Get the total number of frames in the source.
- *
- * Return: Total number of frames.
- */
+/** get_num_frames() - Return total number of frames in the source. */
 long get_num_frames(void)
 {
     return num_frames;
 }
 
-/**
- * get_missed_frames() - Get the number of missed frames in ImageStreamIO stream mode.
- *
- * Return: Cumulative count of missed frames.
- */
+/** get_missed_frames() - Return cumulative missed frames in ImageStreamIO stream mode. */
 long get_missed_frames(void)
 {
 #ifdef USE_IMAGESTREAMIO
@@ -1074,72 +1100,44 @@ long get_missed_frames(void)
 #endif
 }
 
-/**
- * get_frame_width() - Get width of the frame.
- *
- * Return: Width in pixels.
- */
+/** get_frame_width() - Return frame width in pixels. */
 long get_frame_width(void)
 {
     return frame_width;
 }
 
-/**
- * get_frame_height() - Get height of the frame.
- *
- * Return: Height in pixels.
- */
+/** get_frame_height() - Return frame height in pixels. */
 long get_frame_height(void)
 {
     return frame_height;
 }
 
-/**
- * is_ascii_input_mode() - Query if the reader is reading an ASCII coordinate file.
- *
- * Return: 1 if ASCII mode is active, 0 otherwise.
- */
+/** is_ascii_input_mode() - Return 1 if ASCII input mode is active, 0 otherwise. */
 int is_ascii_input_mode(void)
 {
     return is_ascii_mode;
 }
 
 #ifdef USE_IMAGESTREAMIO
-/**
- * is_stream_input_mode() - Query if the reader is reading from an ImageStreamIO stream.
- *
- * Return: 1 if stream mode is active, 0 otherwise.
- */
+/** is_stream_input_mode() - Return 1 if ImageStreamIO stream mode is active, 0 otherwise. */
 int is_stream_input_mode(void)
 {
     return is_stream_mode;
 }
 
-/**
- * get_stream_read_slice() - Query the active read slice index for 3D streams.
- *
- * Return: The slice index.
- */
+/** get_stream_read_slice() - Return active read slice index for 3D streams. */
 long get_stream_read_slice(void)
 {
     return current_read_slice;
 }
 
-/**
- * get_stream_write_slice() - Query the active write slice index for 3D streams.
- *
- * Return: The slice index.
- */
+/** get_stream_write_slice() - Return active write slice index for 3D streams. */
 long get_stream_write_slice(void)
 {
     return current_write_slice;
 }
 
-/**
- * get_stream_lag() - Query the lagging frame count between write and read heads in a stream.
- *
- * Return: Lag in frame count.
- */
+/** get_stream_lag() - Return lagging frame count between stream write and read heads. */
 long get_stream_lag(void)
 {
     if (is_stream_mode)
@@ -1149,21 +1147,13 @@ long get_stream_lag(void)
     return 0;
 }
 
-/**
- * is_3d_stream_mode() - Query if the active stream is in 3D mode.
- *
- * Return: 1 if 3D mode is active, 0 otherwise.
- */
+/** is_3d_stream_mode() - Return 1 if active stream is 3D, 0 otherwise. */
 int is_3d_stream_mode(void)
 {
     return is_3d;
 }
 
-/**
- * get_stream_wait_time() - Get cumulative time spent waiting for stream frames.
- *
- * Return: Wait duration in seconds.
- */
+/** get_stream_wait_time() - Return cumulative stream wait duration in seconds. */
 double get_stream_wait_time(void)
 {
     return cumulative_wait_time_sec;
@@ -1200,11 +1190,7 @@ double get_stream_wait_time(void)
 }
 #endif
 
-/**
- * is_bin_input_mode() - Query if active input dataset is in binary (.bin) format.
- *
- * Return: 1 if binary format, 0 otherwise.
- */
+/** is_bin_input_mode() - Return 1 if binary (.bin) input mode is active, 0 otherwise. */
 int is_bin_input_mode(void)
 {
     return is_bin_mode;

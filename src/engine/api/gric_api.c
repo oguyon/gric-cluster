@@ -8,12 +8,14 @@
 #include "cluster_defs.h"
 #include "cluster_step.h"
 #include "cluster_steps.h"
+#include "frame_info_arena.h"
 #include "framedistance.h"
 #include "cluster_math.h"
 #include "cluster_dcc.h"
 #include "cluster_bounds.h"
 #include "gric_bin_io.h"
 #include "gric_omp.h"
+#include "quant_memo.h"
 #include "scalar_quant.h"
 
 #include <ctype.h>
@@ -108,6 +110,7 @@ gric_cluster_t *gric_cluster_create(
 
     ctx->config.optim.entropy_mode = cfg->entropy_mode;
     ctx->config.optim.te4_mode = cfg->te4_mode;
+    ctx->config.optim.te4_max_anchors = 8;
     ctx->config.optim.te5_mode = cfg->te5_mode;
     ctx->config.optim.pred_mode = cfg->pred_mode;
     ctx->config.optim.pred_len = 4;
@@ -131,7 +134,10 @@ gric_cluster_t *gric_cluster_create(
     ctx->state.clusters = (Cluster *)calloc(sz_N, sizeof(Cluster));
     ctx->state.cluster_visitors = (VisitorList *)calloc(sz_N, sizeof(VisitorList));
     ctx->state.assignments = (int *)malloc((size_t)maxfr * sizeof(int));
+    ctx->state.assignment_dists = (double *)calloc((size_t)maxfr, sizeof(double));
     ctx->state.frame_infos = (FrameInfo *)calloc((size_t)maxfr, sizeof(FrameInfo));
+    ctx->state.frame_capacity = maxfr;
+    frame_info_arena_init(&ctx->state.frame_info_arena, FRAME_INFO_ARENA_DEFAULT_CHUNK_SIZE);
     int tm_needed = (cfg->tm_mixing_coeff > 0.0) || cfg->pred_mode;
     ctx->state.transition_matrix = tm_needed
         ? (long *)calloc(sz_N * sz_N, sizeof(long))
@@ -151,11 +157,15 @@ gric_cluster_t *gric_cluster_create(
     {
         memset(s->cluster_probs, 0, sz_N * sizeof(double));
     }
+    if (cfg->pred_mode && posix_memalign((void **)&s->pred_probs, 64, sz_N * sizeof(double)) == 0)
+    {
+        memset(s->pred_probs, 0, sz_N * sizeof(double));
+    }
     s->current_gprobs = (double *)calloc(sz_N, sizeof(double));
     dcc_init_matrix(&ctx->state, sz_N, cfg->sparse_dcc_mode, cfg->use_sq16);
     s->dcc_sq16_scale = 16384.0 / cfg->rlim;
 
-    if (cfg->entropy_mode || cfg->gprob_mode)
+    if (cfg->entropy_mode > 0)
     {
         size_t mask_words = sz_N * sz_N * ((sz_N + 63) / 64);
         s->consistency_mask = (uint64_t *)calloc(mask_words, sizeof(uint64_t));
@@ -177,6 +187,10 @@ gric_cluster_t *gric_cluster_create(
     s->tuple_pred_candidates = (int *)calloc(sz_N, sizeof(int));
     s->pred_candidates = (int *)calloc(sz_N, sizeof(int));
     s->local_candidates = (int *)calloc(sz_N, sizeof(int));
+    s->sq16_cand_indices = (int *)calloc(sz_N, sizeof(int));
+    s->sq16_anchor_ptrs = (const int16_t **)calloc(sz_N, sizeof(const int16_t *));
+    s->d_min_scratch = (double *)calloc(sz_N, sizeof(double));
+    s->d_max_scratch = (double *)calloc(sz_N, sizeof(double));
 
     ClusterTelemetry *t = &ctx->state.telemetry;
     t->max_steps_recorded = N;
@@ -217,7 +231,7 @@ gric_cluster_t *gric_cluster_create_simple(
     return gric_cluster_create(&cfg, ndim);
 }
 
-static gric_status_t gric_cluster_feed_frame_internal(
+static gric_status_t gric_cluster_feed_frame_core(
     gric_cluster_t *ctx,
     const void     *coords,
     int             input_is_double,
@@ -228,40 +242,45 @@ static gric_status_t gric_cluster_feed_frame_internal(
         return GRIC_ERR_INVALID_PARAM;
     }
 
+    if ((size_t)ctx->current_frame_id >= ctx->maxnbfr)
+    {
+        if (grow_frame_capacity(ctx) != 0)
+        {
+            return GRIC_ERR_OUT_OF_MEMORY;
+        }
+    }
+
     int session_is_double = ctx->config.algo.use_double;
     if (input_is_double == session_is_double)
     {
         ctx->frame.data = (void *)coords;
         ctx->frame.is_double = session_is_double;
     }
+    else if (session_is_double)
+    {
+        double *d_buf = (double *)ctx->conv_buf;
+        const float *f_in = (const float *)coords;
+        for (size_t ii = 0; ii < ctx->ndim; ii++)
+        {
+            d_buf[ii] = (double)f_in[ii];
+        }
+        ctx->frame.data = d_buf;
+        ctx->frame.is_double = 1;
+    }
     else
     {
-        if (session_is_double)
+        float *f_buf = (float *)ctx->conv_buf;
+        const double *d_in = (const double *)coords;
+        for (size_t ii = 0; ii < ctx->ndim; ii++)
         {
-            double *d_buf = (double *)ctx->conv_buf;
-            const float *f_in = (const float *)coords;
-            for (size_t ii = 0; ii < ctx->ndim; ii++)
-            {
-                d_buf[ii] = (double)f_in[ii];
-            }
-            ctx->frame.data = d_buf;
-            ctx->frame.is_double = 1;
+            f_buf[ii] = (float)d_in[ii];
         }
-        else
-        {
-            float *f_buf = (float *)ctx->conv_buf;
-            const double *d_in = (const double *)coords;
-            for (size_t ii = 0; ii < ctx->ndim; ii++)
-            {
-                f_buf[ii] = (float)d_in[ii];
-            }
-            ctx->frame.data = f_buf;
-            ctx->frame.is_double = 0;
-        }
+        ctx->frame.data = f_buf;
+        ctx->frame.is_double = 0;
     }
 
     ctx->frame.id = ctx->current_frame_id;
-    ctx->frame.width = (int)ctx->ndim;
+    ctx->frame.width = (long)ctx->ndim;
     ctx->frame.height = 1;
     ctx->frame.is_mmap = 0;
     ctx->frame.is_borrowed = 1;
@@ -275,9 +294,6 @@ static gric_status_t gric_cluster_feed_frame_internal(
         }
     }
 
-    /* Run this frame's parallel regions with the session's ncpu, then restore the caller's
-     * thread count so the library does not change the host application's OpenMP setting. */
-    int prev_threads = gric_omp_set_threads(ctx->config.optim.ncpu);
     int cid = cluster_frame(
         &ctx->config,
         &ctx->state,
@@ -289,7 +305,6 @@ static gric_status_t gric_cluster_feed_frame_internal(
         ctx->sorting_candidates,
         NULL
     );
-    gric_omp_set_threads(prev_threads);
 
     if (cid < 0)
     {
@@ -299,6 +314,22 @@ static gric_status_t gric_cluster_feed_frame_internal(
     *out_cluster_id = cid;
     ctx->current_frame_id++;
     return GRIC_SUCCESS;
+}
+
+static gric_status_t gric_cluster_feed_frame_internal(
+    gric_cluster_t *ctx,
+    const void     *coords,
+    int             input_is_double,
+    int64_t        *out_cluster_id)
+{
+    if (ctx == NULL || coords == NULL || out_cluster_id == NULL)
+    {
+        return GRIC_ERR_INVALID_PARAM;
+    }
+    int prev_threads = gric_omp_set_threads(ctx->config.optim.ncpu);
+    gric_status_t st = gric_cluster_feed_frame_core(ctx, coords, input_is_double, out_cluster_id);
+    gric_omp_set_threads(prev_threads);
+    return st;
 }
 
 gric_status_t gric_cluster_feed_frame(
@@ -328,17 +359,19 @@ gric_status_t gric_cluster_feed_batch(
         return GRIC_ERR_INVALID_PARAM;
     }
 
+    int prev_threads = gric_omp_set_threads(ctx->config.optim.ncpu);
+    gric_status_t st = GRIC_SUCCESS;
     for (size_t i = 0; i < num_frames; i++)
     {
         const double *frame_ptr = coords_flat + (i * ctx->ndim);
-        gric_status_t st = gric_cluster_feed_frame(ctx, frame_ptr, &out_cluster_ids[i]);
+        st = gric_cluster_feed_frame_core(ctx, frame_ptr, 1, &out_cluster_ids[i]);
         if (st != GRIC_SUCCESS)
         {
-            return st;
+            break;
         }
     }
-
-    return GRIC_SUCCESS;
+    gric_omp_set_threads(prev_threads);
+    return st;
 }
 
 gric_status_t gric_cluster_feed_batch_f32(
@@ -352,17 +385,19 @@ gric_status_t gric_cluster_feed_batch_f32(
         return GRIC_ERR_INVALID_PARAM;
     }
 
+    int prev_threads = gric_omp_set_threads(ctx->config.optim.ncpu);
+    gric_status_t st = GRIC_SUCCESS;
     for (size_t i = 0; i < num_frames; i++)
     {
         const float *frame_ptr = coords_flat + (i * ctx->ndim);
-        gric_status_t st = gric_cluster_feed_frame_f32(ctx, frame_ptr, &out_cluster_ids[i]);
+        st = gric_cluster_feed_frame_core(ctx, frame_ptr, 0, &out_cluster_ids[i]);
         if (st != GRIC_SUCCESS)
         {
-            return st;
+            break;
         }
     }
-
-    return GRIC_SUCCESS;
+    gric_omp_set_threads(prev_threads);
+    return st;
 }
 
 int64_t gric_cluster_get_num_clusters(
@@ -462,37 +497,7 @@ gric_status_t gric_cluster_reset(
         return GRIC_ERR_INVALID_PARAM;
     }
 
-    int N = ctx->config.algo.maxnbclust;
-    size_t sz_N = (size_t)N;
-    for (int i = 0; i < ctx->state.num_clusters; i++)
-    {
-        if (ctx->state.clusters[i].anchor.data)
-        {
-            free(ctx->state.clusters[i].anchor.data);
-            ctx->state.clusters[i].anchor.data = NULL;
-        }
-    }
-    memset(ctx->state.clusters, 0, sz_N * sizeof(Cluster));
-    ctx->state.num_clusters = 0;
-    ctx->state.scratch.probsorted_count = 0;
-    ctx->current_frame_id = 0;
-    ctx->prev_assigned = -1;
-
-    for (size_t i = 0; i < ctx->maxnbfr; i++)
-    {
-        ctx->state.assignments[i] = -1;
-    }
-    if (ctx->state.transition_matrix != NULL)
-    {
-        memset(ctx->state.transition_matrix, 0, sz_N * sz_N * sizeof(long));
-    }
-    if (ctx->state.scratch.consistency_mask != NULL)
-    {
-        size_t mw = sz_N * sz_N * ((sz_N + 63) / 64);
-        memset(ctx->state.scratch.consistency_mask, 0, mw * sizeof(uint64_t));
-    }
-    dcc_reset_matrix(&ctx->state, ctx->config.optim.sparse_dcc_mode);
-
+    gric_reset_session_state(ctx);
     return GRIC_SUCCESS;
 }
 
@@ -724,31 +729,14 @@ int64_t gric_cluster_load_anchors(
         {
             ctx->state.scratch.cluster_probs[c] = 1.0 / (double)K;
         }
-
-        if (ctx->config.optim.use_sq16)
-        {
-            if (posix_memalign((void **)&cl->anchor_sq16, 64, ndim * sizeof(int16_t)) == 0)
-            {
-                if (cl->anchor.is_double)
-                {
-                    sq16_quantize_double(
-                        (const double *)cl->anchor.data,
-                        cl->anchor_sq16,
-                        &ctx->config.optim.sq16_params);
-                }
-                else
-                {
-                    sq16_quantize_float(
-                        (const float *)cl->anchor.data,
-                        cl->anchor_sq16,
-                        &ctx->config.optim.sq16_params);
-                }
-            }
-        }
     } // for (uint64_t c = 0; c < K; c++)
     fclose(fp);
 
     ctx->state.num_clusters = (int)K;
+    if (gric_finalize_loaded_anchors(ctx, (int)K) != 0)
+    {
+        return GRIC_ERR_OUT_OF_MEMORY;
+    }
 
     for (int i = 0; i < (int)K; i++)
     {
@@ -1113,10 +1101,18 @@ void gric_cluster_destroy(
     {
         for (int i = 0; i < N; i++)
         {
-            if (ctx->state.clusters[i].anchor.data)
+            free(ctx->state.clusters[i].anchor.data);
+            if (ctx->state.anchor_matrix_sq8 == NULL)
             {
-                free(ctx->state.clusters[i].anchor.data);
-                ctx->state.clusters[i].anchor.data = NULL;
+                free(ctx->state.clusters[i].anchor_sq8);
+            }
+            if (ctx->state.anchor_matrix_sq16 == NULL)
+            {
+                free(ctx->state.clusters[i].anchor_sq16);
+            }
+            if (ctx->state.anchor_matrix_eq16 == NULL)
+            {
+                free(ctx->state.clusters[i].anchor_eq16);
             }
         }
         free(ctx->state.clusters);
@@ -1126,35 +1122,31 @@ void gric_cluster_destroy(
     {
         for (int i = 0; i < N; i++)
         {
-            if (ctx->state.cluster_visitors[i].records)
-            {
-                free(ctx->state.cluster_visitors[i].records);
-            }
+            free(ctx->state.cluster_visitors[i].records);
         }
         free(ctx->state.cluster_visitors);
     }
 
+    frame_info_arena_destroy(&ctx->state.frame_info_arena);
     free(ctx->state.assignments);
+    free(ctx->state.assignment_dists);
     free(ctx->state.frame_infos);
-    if (ctx->state.transition_matrix != NULL)
-    {
-        free(ctx->state.transition_matrix);
-        ctx->state.transition_matrix = NULL;
-    }
+    free(ctx->state.transition_matrix);
 
     ClusterScratch *s = &ctx->state.scratch;
+    if (s->memo_table.entries != NULL)
+    {
+        quant_memo_free(&s->memo_table);
+    }
     free(s->mixed_probs);
     free(s->clmembflag);
     free(s->active_clusters);
     free(s->probsortedclindex);
     free(s->cluster_probs);
+    free(s->pred_probs);
     free(s->current_gprobs);
     dcc_free_matrix(&ctx->state);
-    if (s->consistency_mask != NULL)
-    {
-        free(s->consistency_mask);
-        s->consistency_mask = NULL;
-    }
+    free(s->consistency_mask);
     free(s->entropy_p_current);
     free(s->entropy_candidates);
     free(s->entropy_prob_scores);
@@ -1166,6 +1158,10 @@ void gric_cluster_destroy(
     free(s->tuple_pred_candidates);
     free(s->pred_candidates);
     free(s->local_candidates);
+    free(s->sq16_cand_indices);
+    free(s->sq16_anchor_ptrs);
+    free(s->d_min_scratch);
+    free(s->d_max_scratch);
 
     ClusterTelemetry *t = &ctx->state.telemetry;
     free(t->pruned_fraction_sum);
@@ -1179,54 +1175,20 @@ void gric_cluster_destroy(
     free(ctx->sorting_candidates);
     free(ctx->conv_buf);
 
-    if (ctx->state.anchor_matrix_float != NULL)
-    {
-        free(ctx->state.anchor_matrix_float);
-    }
-    if (ctx->state.anchor_norms_float != NULL)
-    {
-        free(ctx->state.anchor_norms_float);
-    }
-    if (ctx->state.anchor_matrix_sq8 != NULL)
-    {
-        free(ctx->state.anchor_matrix_sq8);
-    }
-    if (ctx->state.anchor_matrix_sq16 != NULL)
-    {
-        free(ctx->state.anchor_matrix_sq16);
-    }
-    if (ctx->state.anchor_matrix_sq16_interleaved != NULL)
-    {
-        free(ctx->state.anchor_matrix_sq16_interleaved);
-    }
-    if (ctx->state.anchor_matrix_eq16 != NULL)
-    {
-        free(ctx->state.anchor_matrix_eq16);
-    }
-    if (ctx->state.anchor_matrix_eq16_interleaved != NULL)
-    {
-        free(ctx->state.anchor_matrix_eq16_interleaved);
-    }
-    if (ctx->state.anchor_matrix_adc_interleaved != NULL)
-    {
-        free(ctx->state.anchor_matrix_adc_interleaved);
-    }
-    if (ctx->state.current_frame_sq8 != NULL)
-    {
-        free(ctx->state.current_frame_sq8);
-    }
-    if (ctx->state.current_frame_sq16 != NULL)
-    {
-        free(ctx->state.current_frame_sq16);
-    }
-    if (ctx->state.current_frame_eq16 != NULL)
-    {
-        free(ctx->state.current_frame_eq16);
-    }
-    if (ctx->state.current_frame_eq16_adc != NULL)
-    {
-        free(ctx->state.current_frame_eq16_adc);
-    }
+    free(ctx->state.anchor_matrix_float);
+    free(ctx->state.anchor_norms_float);
+    free(ctx->state.anchor_matrix_sq8);
+    free(ctx->state.anchor_matrix_sq16);
+    free(ctx->state.anchor_matrix_sq16_interleaved);
+    free(ctx->state.anchor_matrix_eq16);
+    free(ctx->state.anchor_matrix_eq16_interleaved);
+    free(ctx->state.anchor_matrix_adc_interleaved);
+    free(ctx->state.current_frame_sq8);
+    free(ctx->state.current_frame_sq16);
+    free(ctx->state.current_frame_eq16);
+    free(ctx->state.current_frame_eq16_adc);
+    free(ctx->state.perm_dim);
+    free(ctx->state.residual_tail);
 
     free(ctx);
 }

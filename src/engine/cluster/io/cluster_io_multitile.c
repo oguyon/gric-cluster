@@ -74,11 +74,27 @@ static void write_tile_anchors(
 
     for (int c = 0; c < ts->state.num_clusters; c++)
     {
-        const double *data =
-            ts->state.clusters[c].anchor.data;
-        for (long k = 0; k < nelements; k++)
+        const Frame *anc = &ts->state.clusters[c].anchor;
+        if (anc->data == NULL)
         {
-            fprintf(fp, "%f ", data[k]);
+            fprintf(fp, "\n");
+            continue;
+        }
+        if (anc->is_double)
+        {
+            const double *data = (const double *)anc->data;
+            for (long k = 0; k < nelements; k++)
+            {
+                fprintf(fp, "%f ", data[k]);
+            }
+        }
+        else
+        {
+            const float *data = (const float *)anc->data;
+            for (long k = 0; k < nelements; k++)
+            {
+                fprintf(fp, "%f ", (double)data[k]);
+            }
         }
         fprintf(fp, "\n");
     } // for each cluster c
@@ -117,8 +133,15 @@ static void write_tile_counts(
         return;
     }
 
-    long nframes =
-        ts->state.telemetry.total_frames_processed;
+    long nframes = ts->state.telemetry.total_frames_processed;
+    if (nframes > ts->config.input.maxnbfr)
+    {
+        nframes = ts->config.input.maxnbfr;
+    }
+    if (nframes < 0 || ts->state.assignments == NULL)
+    {
+        nframes = 0;
+    }
     for (long f = 0; f < nframes; f++)
     {
         int a = ts->state.assignments[f];
@@ -241,14 +264,20 @@ void write_results_multitile(
                 long naxes[3] = {
                     ts->tile_frame.width, ts->tile_frame.height, ts->state.num_clusters
                 };
-                fits_create_img(afptr, DOUBLE_IMG, 3, naxes, &status);
+                int bitpix = ts->config.algo.use_double ? DOUBLE_IMG : FLOAT_IMG;
+                fits_create_img(afptr, bitpix, 3, naxes, &status);
 
                 long nelements = ts->tile_frame.width * ts->tile_frame.height;
                 for (int i = 0; i < ts->state.num_clusters; i++)
                 {
+                    const Frame *anc = &ts->state.clusters[i].anchor;
+                    if (anc->data == NULL)
+                    {
+                        continue;
+                    }
                     long fpixel[3] = {1, 1, i + 1};
-                    fits_write_pix(afptr, TDOUBLE, fpixel, nelements,
-                                   ts->state.clusters[i].anchor.data, &status);
+                    int c_dtype = anc->is_double ? TDOUBLE : TFLOAT;
+                    fits_write_pix(afptr, c_dtype, fpixel, nelements, anc->data, &status);
                 }
                 fits_close_file(afptr, &status);
 #else

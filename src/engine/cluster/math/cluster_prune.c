@@ -48,10 +48,14 @@ int get_prediction_candidates(
     int            max_candidates)
 {
     long total = state->telemetry.total_frames_processed;
+    if (total > config->input.maxnbfr)
+    {
+        total = config->input.maxnbfr;
+    }
     int len = config->optim.pred_len;
     int h = config->optim.pred_h;
 
-    if (total < len)
+    if (state->assignments == NULL || len <= 0 || total < len)
     {
         return 0;
     }
@@ -193,6 +197,118 @@ int get_prediction_candidates(
  *
  * Requires at least 3 measured clusters (temp_count >= 3).
  */
+static long prune_te5_with_triple(
+    int            c1,
+    int            c2,
+    int            c3,
+    const TE5Ref  *te5_ref,
+    ClusterConfig *config,
+    ClusterState  *state)
+{
+    long   local_pruned = 0;
+    int    n = state->scratch.num_active_clusters;
+    int   *act = state->scratch.active_clusters;
+    int    write_idx = 0;
+    int    cand_kk[8];
+    double d_k_c1[8], d_k_c2[8], d_k_c3[8], min_d_batch[8];
+    int    b_cnt = 0;
+
+    for (int idx = 0; idx < n; idx++)
+    {
+        int kk = act[idx];
+        if (kk == c1 || kk == c2 || kk == c3)
+        {
+            act[write_idx++] = kk;
+            continue;
+        }
+
+        double d1 = 0.0, d2 = 0.0, d3 = 0.0;
+        if (config->optim.sparse_dcc_mode)
+        {
+            if (!dcc_is_measured(state, c1, kk) ||
+                !dcc_is_measured(state, c2, kk) ||
+                !dcc_is_measured(state, c3, kk))
+            {
+                act[write_idx++] = kk;
+                continue;
+            }
+            d1 = dcc_get_dist(state, c1, kk);
+            d2 = dcc_get_dist(state, c2, kk);
+            d3 = dcc_get_dist(state, c3, kk);
+        }
+        else
+        {
+            d1 = dcc_get_dist(state, c1, kk);
+            if (d1 < 0.0)
+            {
+                d1 = get_dist(&state->clusters[kk].anchor, &state->clusters[c1].anchor,
+                              -1, -1.0, -1.0, config, state);
+                dcc_set_pair(state, kk, c1, d1);
+            }
+            d2 = dcc_get_dist(state, c2, kk);
+            if (d2 < 0.0)
+            {
+                d2 = get_dist(&state->clusters[kk].anchor, &state->clusters[c2].anchor,
+                              -1, -1.0, -1.0, config, state);
+                dcc_set_pair(state, kk, c2, d2);
+            }
+            d3 = dcc_get_dist(state, c3, kk);
+            if (d3 < 0.0)
+            {
+                d3 = get_dist(&state->clusters[kk].anchor, &state->clusters[c3].anchor,
+                              -1, -1.0, -1.0, config, state);
+                dcc_set_pair(state, kk, c3, d3);
+            }
+        }
+
+        cand_kk[b_cnt] = kk;
+        d_k_c1[b_cnt] = d1;
+        d_k_c2[b_cnt] = d2;
+        d_k_c3[b_cnt] = d3;
+        if (++b_cnt == 8)
+        {
+            calc_min_dist_5pt_batch(te5_ref, d_k_c1, d_k_c2, d_k_c3, min_d_batch, 8);
+            for (int b = 0; b < 8; b++)
+            {
+                int ck = cand_kk[b];
+                if (min_d_batch[b] > config->algo.rlim)
+                {
+                    state->scratch.clmembflag[ck] = 0;
+                    state->scratch.entropy_p_current[ck] = 0.0;
+                    local_pruned++;
+                }
+                else
+                {
+                    act[write_idx++] = ck;
+                }
+            }
+            b_cnt = 0;
+        }
+    }
+
+    if (b_cnt > 0)
+    {
+        calc_min_dist_5pt_batch(te5_ref, d_k_c1, d_k_c2, d_k_c3, min_d_batch, b_cnt);
+        for (int b = 0; b < b_cnt; b++)
+        {
+            int ck = cand_kk[b];
+            if (min_d_batch[b] > config->algo.rlim)
+            {
+                state->scratch.clmembflag[ck] = 0;
+                state->scratch.entropy_p_current[ck] = 0.0;
+                local_pruned++;
+            }
+            else
+            {
+                act[write_idx++] = ck;
+            }
+        }
+    }
+
+    state->scratch.num_active_clusters = write_idx;
+    return local_pruned;
+}
+
 void prune_candidates_te5(
     ClusterConfig *config,
     ClusterState  *state,
@@ -275,91 +391,7 @@ void prune_candidates_te5(
             calc_te5_ref_init(
                 &te5_ref, d_f_c1, d_f_c2, d_f_c3, d_c1_c2, d_c1_c3, d_c2_c3
             );
-
-            int active_cnt = state->scratch.num_active_clusters;
-            int *act = state->scratch.active_clusters;
-            int idx = 0;
-
-            while (idx < active_cnt)
-            {
-                int kk = act[idx];
-                if (kk == c1 || kk == c2 || kk == c3)
-                {
-                    idx++;
-                    continue;
-                }
-
-                double d_k_c1 = 0.0;
-                double d_k_c2 = 0.0;
-                double d_k_c3 = 0.0;
-
-                if (config->optim.sparse_dcc_mode)
-                {
-                    if (!dcc_is_measured(state, c1, kk) ||
-                        !dcc_is_measured(state, c2, kk) ||
-                        !dcc_is_measured(state, c3, kk))
-                    {
-                        idx++;
-                        continue;
-                    }
-                    d_k_c1 = dcc_get_dist(state, c1, kk);
-                    d_k_c2 = dcc_get_dist(state, c2, kk);
-                    d_k_c3 = dcc_get_dist(state, c3, kk);
-                }
-                else
-                {
-                    d_k_c1 = dcc_get_dist(state, c1, kk);
-                    if (d_k_c1 < 0.0)
-                    {
-                        d_k_c1 = get_dist(
-                            &state->clusters[kk].anchor,
-                            &state->clusters[c1].anchor, -1, -1.0, -1.0,
-                            config, state
-                        );
-                        dcc_set_pair(state, kk, c1, d_k_c1);
-                    }
-
-                    d_k_c2 = dcc_get_dist(state, c2, kk);
-                    if (d_k_c2 < 0.0)
-                    {
-                        d_k_c2 = get_dist(
-                            &state->clusters[kk].anchor,
-                            &state->clusters[c2].anchor, -1, -1.0, -1.0,
-                            config, state
-                        );
-                        dcc_set_pair(state, kk, c2, d_k_c2);
-                    }
-
-                    d_k_c3 = dcc_get_dist(state, c3, kk);
-                    if (d_k_c3 < 0.0)
-                    {
-                        d_k_c3 = get_dist(
-                            &state->clusters[kk].anchor,
-                            &state->clusters[c3].anchor, -1, -1.0, -1.0,
-                            config, state
-                        );
-                        dcc_set_pair(state, kk, c3, d_k_c3);
-                    }
-                }
-
-                double min_d = calc_min_dist_5pt_ref(
-                    &te5_ref, d_k_c1, d_k_c2, d_k_c3
-                );
-                if (min_d > config->algo.rlim)
-                {
-                    state->scratch.clmembflag[kk] = 0;
-                    state->scratch.entropy_p_current[kk] = 0.0;
-                    total_pruned_te5++;
-                    active_cnt--;
-                    act[idx] = act[active_cnt];
-                }
-                else
-                {
-                    idx++;
-                }
-            } // while (idx < active_cnt)
-
-            state->scratch.num_active_clusters = active_cnt;
+            total_pruned_te5 += prune_te5_with_triple(c1, c2, c3, &te5_ref, config, state);
         }
     }
     state->telemetry.clusters_pruned += total_pruned_te5;

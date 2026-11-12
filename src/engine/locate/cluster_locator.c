@@ -5,11 +5,9 @@
 
 #include "cluster_locator.h"
 #include "gric_simd.h"
-#include <alloca.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
@@ -348,6 +346,92 @@ void calc_min_dist_5pt_batch8_avx512(
 #endif // GRIC_HAVE_AVX512_TARGET
 
 /**
+ * calc_min_dist_4pt_batch() - Evaluate 4-point min distances with SIMD dispatch.
+ * @ref:       Initialized 4-point reference structure.
+ * @d13:       Array of @count distance values to point 1.
+ * @d23:       Array of @count distance values to point 2.
+ * @out_dists: Output array for @count computed min distances.
+ * @count:     Number of candidates in batch.
+ */
+void calc_min_dist_4pt_batch(
+    const TE4Ref          *ref,
+    const double *restrict d13,
+    const double *restrict d23,
+    double       *restrict out_dists,
+    int                    count)
+{
+    int i = 0;
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+    GricSimdLevel lvl = gric_get_simd_level();
+#if GRIC_HAVE_AVX512_TARGET
+    if (lvl >= GRIC_SIMD_AVX512)
+    {
+        for (; i <= count - 8; i += 8)
+        {
+            calc_min_dist_4pt_batch8_avx512(ref, &d13[i], &d23[i], &out_dists[i]);
+        }
+    }
+#endif
+    if (lvl >= GRIC_SIMD_AVX2)
+    {
+        for (; i <= count - 4; i += 4)
+        {
+            calc_min_dist_4pt_batch4_avx2(ref, &d13[i], &d23[i], &out_dists[i]);
+        }
+    }
+#endif
+    for (; i < count; i++)
+    {
+        out_dists[i] = calc_min_dist_4pt_ref(ref, d13[i], d23[i]);
+    }
+}
+
+/**
+ * calc_min_dist_5pt_batch() - Evaluate 5-point min distances with SIMD dispatch.
+ * @ref:       Initialized 5-point reference structure.
+ * @d_t_c1:    Array of @count distance values to cluster 1.
+ * @d_t_c2:    Array of @count distance values to cluster 2.
+ * @d_t_c3:    Array of @count distance values to cluster 3.
+ * @out_dists: Output array for @count computed min distances.
+ * @count:     Number of candidates in batch.
+ */
+void calc_min_dist_5pt_batch(
+    const TE5Ref          *ref,
+    const double *restrict d_t_c1,
+    const double *restrict d_t_c2,
+    const double *restrict d_t_c3,
+    double       *restrict out_dists,
+    int                    count)
+{
+    int i = 0;
+#if (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
+    GricSimdLevel lvl = gric_get_simd_level();
+#if GRIC_HAVE_AVX512_TARGET
+    if (lvl >= GRIC_SIMD_AVX512)
+    {
+        for (; i <= count - 8; i += 8)
+        {
+            calc_min_dist_5pt_batch8_avx512(
+                ref, &d_t_c1[i], &d_t_c2[i], &d_t_c3[i], &out_dists[i]);
+        }
+    }
+#endif
+    if (lvl >= GRIC_SIMD_AVX2)
+    {
+        for (; i <= count - 4; i += 4)
+        {
+            calc_min_dist_5pt_batch4_avx2(
+                ref, &d_t_c1[i], &d_t_c2[i], &d_t_c3[i], &out_dists[i]);
+        }
+    }
+#endif
+    for (; i < count; i++)
+    {
+        out_dists[i] = calc_min_dist_5pt_ref(ref, d_t_c1[i], d_t_c2[i], d_t_c3[i]);
+    }
+}
+
+/**
  * calc_min_dist_4pt() - Computes minimum distance using a 4-point configuration.
  * @d14: Distance between point 1 and 4.
  * @d24: Distance between point 2 and 4.
@@ -581,76 +665,202 @@ static int select_best_first_target(
     return best_target;
 }
 
-/**
- * get_anchor_eq16() - Resolve pointer to EQ16 anchor vector.
- * @config:         Active locator configuration.
- * @c:              Cluster index.
- * @frame_elements: Element count per vector.
- *
- * Return: Pointer to EQ16 anchor buffer, or NULL if unavailable.
- */
-static inline const int16_t *get_anchor_eq16(
+static inline int locator_compute_ssd_thresh(
     const ClusterLocatorConfig *config,
-    int                         c,
-    long                        frame_elements)
+    double                      tau_eff,
+    int                         qmode,
+    uint64_t                   *out_thresh)
 {
-    if (config->anchors_eq16_buf != NULL)
+    double raw = 0.0;
+    if (qmode == 1)
     {
-        return config->anchors_eq16_buf + (size_t)c * (size_t)frame_elements;
+        raw = (tau_eff + 2.0 * (double)config->eq16_params->err_radius) *
+              (2.0 * (double)config->eq16_params->inv_scale);
     }
-    if (config->anchors_eq16_ptrs != NULL)
+    else if (qmode == 2)
     {
-        return config->anchors_eq16_ptrs[c];
+        raw = (tau_eff + 2.0 * (double)config->sq16_params->err_radius) *
+              (double)config->sq16_params->inv_scale;
     }
-    return NULL;
+    else if (qmode == 3)
+    {
+        raw = (tau_eff + 2.0 * (double)config->sq8_params->err_radius) *
+              (double)config->sq8_params->inv_scale;
+    }
+    if (raw > 0.0 && raw < 4294967295.0)
+    {
+        *out_thresh = (uint64_t)(raw * raw);
+        return 1;
+    }
+    return 0;
 }
 
-/**
- * get_anchor_sq16() - Resolve pointer to SQ16 anchor vector.
- * @config:         Active locator configuration.
- * @c:              Cluster index.
- * @frame_elements: Element count per vector.
- *
- * Return: Pointer to SQ16 anchor buffer, or NULL if unavailable.
- */
-static inline const int16_t *get_anchor_sq16(
+static inline int locator_eval_quant_ssd(
     const ClusterLocatorConfig *config,
     int                         c,
-    long                        frame_elements)
+    long                        dim,
+    int                         qmode,
+    uint64_t                    thresh,
+    uint64_t                   *out_ssd)
 {
-    if (config->anchors_sq16_buf != NULL)
+    size_t off = (size_t)c * (size_t)dim;
+    if (qmode == 1)
     {
-        return config->anchors_sq16_buf + (size_t)c * (size_t)frame_elements;
+        const int16_t *a = (config->anchors_eq16_buf != NULL)
+                               ? (config->anchors_eq16_buf + off)
+                               : (config->anchors_eq16_ptrs ? config->anchors_eq16_ptrs[c] : NULL);
+        if (a == NULL)
+        {
+            return 0;
+        }
+        *out_ssd = eq16_dist_squared_cutoff_i16(config->query_eq16, a, dim, thresh);
+        return 1;
     }
-    if (config->anchors_sq16_ptrs != NULL)
+    if (qmode == 2)
     {
-        return config->anchors_sq16_ptrs[c];
+        const int16_t *a = (config->anchors_sq16_buf != NULL)
+                               ? (config->anchors_sq16_buf + off)
+                               : (config->anchors_sq16_ptrs ? config->anchors_sq16_ptrs[c] : NULL);
+        if (a == NULL)
+        {
+            return 0;
+        }
+        *out_ssd = sq16_dist_squared_cutoff_i16(config->query_sq16, a, dim, thresh);
+        return 1;
     }
-    return NULL;
+    if (qmode == 3)
+    {
+        const uint8_t *a = (config->anchors_sq8_buf != NULL)
+                               ? (config->anchors_sq8_buf + off)
+                               : (config->anchors_sq8_ptrs ? config->anchors_sq8_ptrs[c] : NULL);
+        if (a == NULL)
+        {
+            return 0;
+        }
+        *out_ssd = sq8_dist_squared_u8(config->query_sq8, a, dim);
+        return 1;
+    }
+    return 0;
 }
 
-/**
- * get_anchor_sq8() - Resolve pointer to SQ8 anchor vector.
- * @config:         Active locator configuration.
- * @c:              Cluster index.
- * @frame_elements: Element count per vector.
- *
- * Return: Pointer to SQ8 anchor buffer, or NULL if unavailable.
- */
-static inline const uint8_t *get_anchor_sq8(
-    const ClusterLocatorConfig *config,
-    int                         c,
-    long                        frame_elements)
+static void locator_prune_te4(
+    int                   num_clusters,
+    int                   next_target,
+    double                d_target,
+    double                tau_eff,
+    const double         *cluster_radii,
+    const double         *dcc_matrix,
+    ClusterLocatorResult *result)
 {
-    if (config->anchors_sq8_buf != NULL)
+    for (int p = 0; p < result->num_evaluated_anchors - 1; p++)
     {
-        return config->anchors_sq8_buf + (size_t)c * (size_t)frame_elements;
+        int    p_prev = result->evaluated_clusters[p];
+        double d_p_prev = result->evaluated_dists[p];
+        double d_p_t = dcc_matrix[next_target * num_clusters + p_prev];
+        TE4Ref ref;
+        calc_te4_ref_init(&ref, d_target, d_p_prev, d_p_t);
+
+        int    cand_c[8];
+        double d13[8], d23[8], min_d[8];
+        int    b_cnt = 0;
+        for (int c = 0; c < num_clusters; c++)
+        {
+            if (result->active_cluster_mask[c] == 0 || c == next_target || c == p_prev)
+            {
+                continue;
+            }
+            cand_c[b_cnt] = c;
+            d13[b_cnt] = dcc_matrix[next_target * num_clusters + c];
+            d23[b_cnt] = dcc_matrix[p_prev * num_clusters + c];
+            if (++b_cnt == 8)
+            {
+                calc_min_dist_4pt_batch(&ref, d13, d23, min_d, 8);
+                for (int b = 0; b < 8; b++)
+                {
+                    if (min_d[b] - cluster_radii[cand_c[b]] >= tau_eff)
+                    {
+                        result->active_cluster_mask[cand_c[b]] = 0;
+                    }
+                }
+                b_cnt = 0;
+            }
+        }
+        if (b_cnt > 0)
+        {
+            calc_min_dist_4pt_batch(&ref, d13, d23, min_d, b_cnt);
+            for (int b = 0; b < b_cnt; b++)
+            {
+                if (min_d[b] - cluster_radii[cand_c[b]] >= tau_eff)
+                {
+                    result->active_cluster_mask[cand_c[b]] = 0;
+                }
+            }
+        }
     }
-    if (config->anchors_sq8_ptrs != NULL)
+}
+
+static void locator_prune_te5(
+    int                   num_clusters,
+    int                   next_target,
+    double                d_target,
+    double                tau_eff,
+    const double         *cluster_radii,
+    const double         *dcc_matrix,
+    ClusterLocatorResult *result)
+{
+    int eval_n = result->num_evaluated_anchors;
+    for (int p1 = 0; p1 < eval_n - 2; p1++)
     {
-        return config->anchors_sq8_ptrs[c];
+        for (int p2 = p1 + 1; p2 < eval_n - 1; p2++)
+        {
+            int    c1 = result->evaluated_clusters[p1];
+            int    c2 = result->evaluated_clusters[p2];
+            int    c3 = next_target;
+            TE5Ref ref;
+            calc_te5_ref_init(&ref, result->evaluated_dists[p1], result->evaluated_dists[p2],
+                              d_target, dcc_matrix[c1 * num_clusters + c2],
+                              dcc_matrix[c1 * num_clusters + c3],
+                              dcc_matrix[c2 * num_clusters + c3]);
+
+            int    cand_c[8];
+            double dt1[8], dt2[8], dt3[8], min_d[8];
+            int    b_cnt = 0;
+            for (int c = 0; c < num_clusters; c++)
+            {
+                if (!result->active_cluster_mask[c] || c == c1 || c == c2 || c == c3)
+                {
+                    continue;
+                }
+                cand_c[b_cnt] = c;
+                dt1[b_cnt] = dcc_matrix[c * num_clusters + c1];
+                dt2[b_cnt] = dcc_matrix[c * num_clusters + c2];
+                dt3[b_cnt] = dcc_matrix[c3 * num_clusters + c];
+                if (++b_cnt == 8)
+                {
+                    calc_min_dist_5pt_batch(&ref, dt1, dt2, dt3, min_d, 8);
+                    for (int b = 0; b < 8; b++)
+                    {
+                        if (min_d[b] - cluster_radii[cand_c[b]] >= tau_eff)
+                        {
+                            result->active_cluster_mask[cand_c[b]] = 0;
+                        }
+                    }
+                    b_cnt = 0;
+                }
+            }
+            if (b_cnt > 0)
+            {
+                calc_min_dist_5pt_batch(&ref, dt1, dt2, dt3, min_d, b_cnt);
+                for (int b = 0; b < b_cnt; b++)
+                {
+                    if (min_d[b] - cluster_radii[cand_c[b]] >= tau_eff)
+                    {
+                        result->active_cluster_mask[cand_c[b]] = 0;
+                    }
+                }
+            }
+        }
     }
-    return NULL;
 }
 
 /**
@@ -708,47 +918,25 @@ int cluster_locate_sample(
         return CLUSTER_LOCATE_ERROR;
     }
 
-    uint64_t eq16_ssd_thresh = UINT64_MAX;
-    int eq16_active = 0;
+    uint64_t ssd_thresh = UINT64_MAX;
+    int qmode = 0;
     if (config->query_eq16 != NULL && config->eq16_params != NULL &&
-        (config->anchors_eq16_buf != NULL || config->anchors_eq16_ptrs != NULL))
+        (config->anchors_eq16_buf != NULL || config->anchors_eq16_ptrs != NULL) &&
+        locator_compute_ssd_thresh(config, tau_eff, 1, &ssd_thresh))
     {
-        double raw_thresh = (tau_eff + 2.0 * (double)config->eq16_params->err_radius) *
-                            (2.0 * (double)config->eq16_params->inv_scale);
-        if (raw_thresh > 0.0 && raw_thresh < 4294967295.0)
-        {
-            eq16_ssd_thresh = (uint64_t)(raw_thresh * raw_thresh);
-            eq16_active = 1;
-        }
+        qmode = 1;
     }
-
-    uint64_t sq16_ssd_thresh = UINT64_MAX;
-    int sq16_active = 0;
-    if (!eq16_active && config->query_sq16 != NULL && config->sq16_params != NULL &&
-        (config->anchors_sq16_buf != NULL || config->anchors_sq16_ptrs != NULL))
+    else if (config->query_sq16 != NULL && config->sq16_params != NULL &&
+             (config->anchors_sq16_buf != NULL || config->anchors_sq16_ptrs != NULL) &&
+             locator_compute_ssd_thresh(config, tau_eff, 2, &ssd_thresh))
     {
-        double raw_thresh = (tau_eff + 2.0 * (double)config->sq16_params->err_radius) *
-                            (double)config->sq16_params->inv_scale;
-        if (raw_thresh > 0.0 && raw_thresh < 4294967295.0)
-        {
-            sq16_ssd_thresh = (uint64_t)(raw_thresh * raw_thresh);
-            sq16_active = 1;
-        }
+        qmode = 2;
     }
-
-    uint64_t sq8_ssd_thresh = UINT64_MAX;
-    int sq8_active = 0;
-    if (!eq16_active && !sq16_active && config->query_sq8 != NULL &&
-        config->sq8_params != NULL &&
-        (config->anchors_sq8_buf != NULL || config->anchors_sq8_ptrs != NULL))
+    else if (config->query_sq8 != NULL && config->sq8_params != NULL &&
+             (config->anchors_sq8_buf != NULL || config->anchors_sq8_ptrs != NULL) &&
+             locator_compute_ssd_thresh(config, tau_eff, 3, &ssd_thresh))
     {
-        double raw_thresh = (tau_eff + 2.0 * (double)config->sq8_params->err_radius) *
-                            (double)config->sq8_params->inv_scale;
-        if (raw_thresh > 0.0 && raw_thresh < 4294967295.0)
-        {
-            sq8_ssd_thresh = (uint64_t)(raw_thresh * raw_thresh);
-            sq8_active = 1;
-        }
+        qmode = 3;
     }
 
     // Step 0: Trajectory Warm-Starting (Attempt 0)
@@ -756,47 +944,13 @@ int cluster_locate_sample(
     {
         int p_id = config->prev_cluster_id;
         int skip_prev = 0;
-
-        if (eq16_active)
+        uint64_t prev_ssd = 0;
+        if (qmode > 0 && locator_eval_quant_ssd(config, p_id, frame_elements, qmode,
+                                                ssd_thresh, &prev_ssd) &&
+            prev_ssd > ssd_thresh)
         {
-            const int16_t *a_eq16 = get_anchor_eq16(config, p_id, frame_elements);
-            if (a_eq16 != NULL)
-            {
-                uint64_t ssd = eq16_dist_squared_cutoff_i16(
-                    config->query_eq16, a_eq16, frame_elements, eq16_ssd_thresh);
-                if (ssd > eq16_ssd_thresh)
-                {
-                    result->active_cluster_mask[p_id] = 0;
-                    skip_prev = 1;
-                }
-            }
-        }
-        else if (sq16_active)
-        {
-            const int16_t *a_sq16 = get_anchor_sq16(config, p_id, frame_elements);
-            if (a_sq16 != NULL)
-            {
-                uint64_t ssd = sq16_dist_squared_cutoff_i16(
-                    config->query_sq16, a_sq16, frame_elements, sq16_ssd_thresh);
-                if (ssd > sq16_ssd_thresh)
-                {
-                    result->active_cluster_mask[p_id] = 0;
-                    skip_prev = 1;
-                }
-            }
-        }
-        else if (sq8_active)
-        {
-            const uint8_t *a_sq8 = get_anchor_sq8(config, p_id, frame_elements);
-            if (a_sq8 != NULL)
-            {
-                uint64_t ssd = sq8_dist_squared_u8(config->query_sq8, a_sq8, frame_elements);
-                if (ssd > sq8_ssd_thresh)
-                {
-                    result->active_cluster_mask[p_id] = 0;
-                    skip_prev = 1;
-                }
-            }
+            result->active_cluster_mask[p_id] = 0;
+            skip_prev = 1;
         }
 
         if (!skip_prev)
@@ -814,35 +968,9 @@ int cluster_locate_sample(
             if (d_prev < tau_eff)
             {
                 tau_eff = d_prev;
-                if (eq16_active)
+                if (qmode > 0)
                 {
-                    double raw_thresh = (tau_eff +
-                                         2.0 * (double)config->eq16_params->err_radius) *
-                                        (2.0 * (double)config->eq16_params->inv_scale);
-                    if (raw_thresh > 0.0 && raw_thresh < 4294967295.0)
-                    {
-                        eq16_ssd_thresh = (uint64_t)(raw_thresh * raw_thresh);
-                    }
-                }
-                else if (sq16_active)
-                {
-                    double raw_thresh = (tau_eff +
-                                         2.0 * (double)config->sq16_params->err_radius) *
-                                        (double)config->sq16_params->inv_scale;
-                    if (raw_thresh > 0.0 && raw_thresh < 4294967295.0)
-                    {
-                        sq16_ssd_thresh = (uint64_t)(raw_thresh * raw_thresh);
-                    }
-                }
-                else if (sq8_active)
-                {
-                    double raw_thresh = (tau_eff +
-                                         2.0 * (double)config->sq8_params->err_radius) *
-                                        (double)config->sq8_params->inv_scale;
-                    if (raw_thresh > 0.0 && raw_thresh < 4294967295.0)
-                    {
-                        sq8_ssd_thresh = (uint64_t)(raw_thresh * raw_thresh);
-                    }
+                    locator_compute_ssd_thresh(config, tau_eff, qmode, &ssd_thresh);
                 }
             }
 
@@ -872,116 +1000,40 @@ int cluster_locate_sample(
         }
     }
 
-    // Fast initial screening pass with SQ16/SQ8 when strict_rlim is enabled
+    // Fast initial screening pass with EQ16/SQ16/SQ8 when strict_rlim is enabled
     int best_quant_candidate = -1;
-    if (config->strict_rlim && config->rlim > 0.0)
+    if (config->strict_rlim && config->rlim > 0.0 && qmode > 0)
     {
-        if (eq16_active)
+        uint64_t min_ssd = UINT64_MAX;
+        int      active_left = 0;
+        for (int c = 0; c < num_clusters; c++)
         {
-            uint64_t min_eq_ssd = UINT64_MAX;
-            int      active_left = 0;
-            for (int c = 0; c < num_clusters; c++)
+            if (result->active_cluster_mask[c] == 0)
             {
-                if (result->active_cluster_mask[c] == 0)
-                {
-                    continue;
-                }
-                const int16_t *a_eq16 = get_anchor_eq16(config, c, frame_elements);
-                if (a_eq16 != NULL)
-                {
-                    uint64_t ssd = eq16_dist_squared_cutoff_i16(
-                        config->query_eq16, a_eq16, frame_elements, eq16_ssd_thresh);
-                    if (ssd > eq16_ssd_thresh)
-                    {
-                        result->active_cluster_mask[c] = 0;
-                    }
-                    else
-                    {
-                        active_left++;
-                        if (ssd < min_eq_ssd)
-                        {
-                            min_eq_ssd = ssd;
-                            best_quant_candidate = c;
-                        }
-                    }
-                }
+                continue;
             }
-            if (active_left == 0)
+            uint64_t ssd = 0;
+            if (locator_eval_quant_ssd(config, c, frame_elements, qmode, ssd_thresh, &ssd))
             {
-                result->best_cluster_id = -1;
-                return CLUSTER_LOCATE_REJECTED;
+                if (ssd > ssd_thresh)
+                {
+                    result->active_cluster_mask[c] = 0;
+                }
+                else
+                {
+                    active_left++;
+                    if (ssd < min_ssd)
+                    {
+                        min_ssd = ssd;
+                        best_quant_candidate = c;
+                    }
+                }
             }
         }
-        else if (sq16_active)
+        if (active_left == 0)
         {
-            uint64_t min_sq_ssd = UINT64_MAX;
-            int      active_left = 0;
-            for (int c = 0; c < num_clusters; c++)
-            {
-                if (result->active_cluster_mask[c] == 0)
-                {
-                    continue;
-                }
-                const int16_t *a_sq16 = get_anchor_sq16(config, c, frame_elements);
-                if (a_sq16 != NULL)
-                {
-                    uint64_t ssd = sq16_dist_squared_cutoff_i16(
-                        config->query_sq16, a_sq16, frame_elements, sq16_ssd_thresh);
-                    if (ssd > sq16_ssd_thresh)
-                    {
-                        result->active_cluster_mask[c] = 0;
-                    }
-                    else
-                    {
-                        active_left++;
-                        if (ssd < min_sq_ssd)
-                        {
-                            min_sq_ssd = ssd;
-                            best_quant_candidate = c;
-                        }
-                    }
-                }
-            }
-            if (active_left == 0)
-            {
-                result->best_cluster_id = -1;
-                return CLUSTER_LOCATE_REJECTED;
-            }
-        }
-        else if (sq8_active)
-        {
-            uint64_t min_sq_ssd = UINT64_MAX;
-            int      active_left = 0;
-            for (int c = 0; c < num_clusters; c++)
-            {
-                if (result->active_cluster_mask[c] == 0)
-                {
-                    continue;
-                }
-                const uint8_t *a_sq8 = get_anchor_sq8(config, c, frame_elements);
-                if (a_sq8 != NULL)
-                {
-                    uint64_t ssd = sq8_dist_squared_u8(config->query_sq8, a_sq8, frame_elements);
-                    if (ssd > sq8_ssd_thresh)
-                    {
-                        result->active_cluster_mask[c] = 0;
-                    }
-                    else
-                    {
-                        active_left++;
-                        if (ssd < min_sq_ssd)
-                        {
-                            min_sq_ssd = ssd;
-                            best_quant_candidate = c;
-                        }
-                    }
-                }
-            }
-            if (active_left == 0)
-            {
-                result->best_cluster_id = -1;
-                return CLUSTER_LOCATE_REJECTED;
-            }
+            result->best_cluster_id = -1;
+            return CLUSTER_LOCATE_REJECTED;
         }
     }
 
@@ -1054,35 +1106,9 @@ int cluster_locate_sample(
         if (d_target < tau_eff)
         {
             tau_eff = d_target;
-            if (eq16_active)
+            if (qmode > 0)
             {
-                double raw_thresh = (tau_eff +
-                                     2.0 * (double)config->eq16_params->err_radius) *
-                                    (2.0 * (double)config->eq16_params->inv_scale);
-                if (raw_thresh > 0.0 && raw_thresh < 4294967295.0)
-                {
-                    eq16_ssd_thresh = (uint64_t)(raw_thresh * raw_thresh);
-                }
-            }
-            else if (sq16_active)
-            {
-                double raw_thresh = (tau_eff +
-                                     2.0 * (double)config->sq16_params->err_radius) *
-                                    (double)config->sq16_params->inv_scale;
-                if (raw_thresh > 0.0 && raw_thresh < 4294967295.0)
-                {
-                    sq16_ssd_thresh = (uint64_t)(raw_thresh * raw_thresh);
-                }
-            }
-            else if (sq8_active)
-            {
-                double raw_thresh = (tau_eff +
-                                     2.0 * (double)config->sq8_params->err_radius) *
-                                    (double)config->sq8_params->inv_scale;
-                if (raw_thresh > 0.0 && raw_thresh < 4294967295.0)
-                {
-                    sq8_ssd_thresh = (uint64_t)(raw_thresh * raw_thresh);
-                }
+                locator_compute_ssd_thresh(config, tau_eff, qmode, &ssd_thresh);
             }
         }
 
@@ -1099,81 +1125,25 @@ int cluster_locate_sample(
             {
                 continue;
             }
-
             double dcc = dcc_matrix[next_target * num_clusters + c];
             double r_c = cluster_radii[c];
             double lb1 = dcc - r_c - d_target;
             double lb2 = d_target - dcc - r_c;
-            double lb = (lb1 > lb2) ? lb1 : lb2;
-
-            if (lb >= tau_eff)
+            if (((lb1 > lb2) ? lb1 : lb2) >= tau_eff)
             {
                 result->active_cluster_mask[c] = 0;
-                continue;
             }
-
-            // 4P (TE4) 2D Triangulation Metric Pruning
-            if (config->te4_mode && result->num_evaluated_anchors >= 2)
-            {
-                for (int p = 0; p < result->num_evaluated_anchors - 1; p++)
-                {
-                    int    p_prev = result->evaluated_clusters[p];
-                    double d_p_prev = result->evaluated_dists[p];
-                    double d_p_t = dcc_matrix[next_target * num_clusters + p_prev];
-                    double d_t_c = dcc;
-                    double d_p_c = dcc_matrix[p_prev * num_clusters + c];
-
-                    double min_d = calc_min_dist_4pt(d_target, d_p_prev, d_p_t, d_t_c, d_p_c);
-                    if (min_d - r_c >= tau_eff)
-                    {
-                        result->active_cluster_mask[c] = 0;
-                        break;
-                    }
-                }
-            }
-
-            // 5P (TE5) 3D Triangulation Metric Pruning
-            if (config->te5_mode && result->active_cluster_mask[c] &&
-                result->num_evaluated_anchors >= 3)
-            {
-                int eval_n = result->num_evaluated_anchors;
-                for (int p1 = 0; p1 < eval_n - 2; p1++)
-                {
-                    for (int p2 = p1 + 1; p2 < eval_n - 1; p2++)
-                    {
-                        int    c1 = result->evaluated_clusters[p1];
-                        double d_f_c1 = result->evaluated_dists[p1];
-                        int    c2 = result->evaluated_clusters[p2];
-                        double d_f_c2 = result->evaluated_dists[p2];
-                        int    c3 = next_target;
-                        double d_f_c3 = d_target;
-
-                        double d_t_c1 = dcc_matrix[c * num_clusters + c1];
-                        double d_t_c2 = dcc_matrix[c * num_clusters + c2];
-                        double d_t_c3 = dcc;
-
-                        double d_c1_c2 = dcc_matrix[c1 * num_clusters + c2];
-                        double d_c1_c3 = dcc_matrix[c1 * num_clusters + c3];
-                        double d_c2_c3 = dcc_matrix[c2 * num_clusters + c3];
-
-                        double min_d5 = calc_min_dist_5pt(
-                            d_f_c1, d_f_c2, d_f_c3,
-                            d_t_c1, d_t_c2, d_t_c3,
-                            d_c1_c2, d_c1_c3, d_c2_c3);
-
-                        if (min_d5 - r_c >= tau_eff)
-                        {
-                            result->active_cluster_mask[c] = 0;
-                            break;
-                        }
-                    }
-                    if (result->active_cluster_mask[c] == 0)
-                    {
-                        break;
-                    }
-                }
-            }
-        } // for (int c = 0; ...)
+        }
+        if (config->te4_mode && result->num_evaluated_anchors >= 2)
+        {
+            locator_prune_te4(num_clusters, next_target, d_target, tau_eff, cluster_radii,
+                              dcc_matrix, result);
+        }
+        if (config->te5_mode && result->num_evaluated_anchors >= 3)
+        {
+            locator_prune_te5(num_clusters, next_target, d_target, tau_eff, cluster_radii,
+                              dcc_matrix, result);
+        }
     } // while (result->num_evaluated_anchors < max_eval)
 
     if (config->strict_rlim && config->rlim > 0.0)

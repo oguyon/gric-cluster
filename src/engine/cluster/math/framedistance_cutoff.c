@@ -10,6 +10,7 @@
 #include "framedistance.h"
 #include "common.h"
 #include "gric_simd.h"
+#include <float.h>
 #include <math.h>
 #include <stddef.h>
 
@@ -32,7 +33,8 @@ static double framedist_squared_cutoff_float_avx512(
     __m512 acc1 = _mm512_setzero_ps();
     __m512 acc2 = _mm512_setzero_ps();
     __m512 acc3 = _mm512_setzero_ps();
-    __m512 vcut = _mm512_set1_ps((float)cutoff_sq);
+    float cut_f = (cutoff_sq >= (double)FLT_MAX) ? FLT_MAX : (float)cutoff_sq;
+    __m512 vcut = _mm512_set1_ps(cut_f);
 
     for (; i <= size - 64; i += 64)
     {
@@ -171,7 +173,8 @@ double framedist_squared_cutoff_float(
         __m256 acc1 = _mm256_setzero_ps();
         __m256 acc2 = _mm256_setzero_ps();
         __m256 acc3 = _mm256_setzero_ps();
-        __m256 vcut = _mm256_set1_ps((float)cutoff_sq);
+        float cut_f = (cutoff_sq >= (double)FLT_MAX) ? FLT_MAX : (float)cutoff_sq;
+        __m256 vcut = _mm256_set1_ps(cut_f);
 
         for (; i <= size - 32; i += 32)
         {

@@ -227,7 +227,8 @@ int cluster_compute_l2_norms_float(
 
 #if defined(__AVX__) && \
     (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-        if (dim >= 32)
+        const int use_avx2 = (gric_simd_level_fast() >= GRIC_SIMD_AVX2);
+        if (use_avx2 && dim >= 32)
         {
             __m256 acc0 = _mm256_setzero_ps();
             __m256 acc1 = _mm256_setzero_ps();
@@ -255,7 +256,7 @@ int cluster_compute_l2_norms_float(
             __m256 sum23 = _mm256_add_ps(acc2, acc3);
             sum += hadd_m256_ps(_mm256_add_ps(sum01, sum23));
         }
-        for (; d <= dim - 8; d += 8)
+        for (; use_avx2 && d <= dim - 8; d += 8)
         {
             __m256 val = _mm256_loadu_ps(&v[d]);
 #ifdef __FMA__
@@ -313,7 +314,8 @@ int cluster_compute_l2_norms_double(
 
 #if defined(__AVX__) && \
     (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-        if (dim >= 16)
+        const int use_avx2 = (gric_simd_level_fast() >= GRIC_SIMD_AVX2);
+        if (use_avx2 && dim >= 16)
         {
             __m256d acc0 = _mm256_setzero_pd();
             __m256d acc1 = _mm256_setzero_pd();
@@ -341,7 +343,7 @@ int cluster_compute_l2_norms_double(
             __m256d sum23 = _mm256_add_pd(acc2, acc3);
             sum += hadd_m256d_pd(_mm256_add_pd(sum01, sum23));
         }
-        for (; d <= dim - 4; d += 4)
+        for (; use_avx2 && d <= dim - 4; d += 4)
         {
             __m256d val = _mm256_loadu_pd(&v[d]);
 #ifdef __FMA__
@@ -381,7 +383,7 @@ static inline void gemm_dist_scalar_float(
 
 #if defined(__AVX__) && \
     (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-    if (dim >= 8)
+    if (dim >= 8 && gric_simd_level_fast() >= GRIC_SIMD_AVX2)
     {
         __m256 acc = _mm256_setzero_ps();
         for (; d <= dim - 8; d += 8)
@@ -436,7 +438,7 @@ static inline void gemm_dist_scalar_double(
 
 #if defined(__AVX__) && \
     (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-    if (dim >= 4)
+    if (dim >= 4 && gric_simd_level_fast() >= GRIC_SIMD_AVX2)
     {
         __m256d acc = _mm256_setzero_pd();
         for (; d <= dim - 4; d += 4)
@@ -1581,9 +1583,9 @@ static void gemm_dist_vector_general_float(
         return;
     }
 #endif
-#if defined(__AVX__) && \
+#if (defined(__AVX__) || GRIC_HAVE_AVX512_TARGET) && \
     (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-    if (dim >= 8)
+    if (gric_get_simd_level() >= GRIC_SIMD_AVX2 && dim >= 8)
     {
         gemm_dist_vec_candidates_float_avx2(
             q, X, cand_ptrs, qn, x_norms, N, dim, out_dist_sq, out_dists
@@ -1625,9 +1627,9 @@ static void gemm_dist_vector_general_double(
         return;
     }
 #endif
-#if defined(__AVX__) && \
+#if (defined(__AVX__) || GRIC_HAVE_AVX512_TARGET) && \
     (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-    if (dim >= 4)
+    if (gric_get_simd_level() >= GRIC_SIMD_AVX2 && dim >= 4)
     {
         gemm_dist_vec_candidates_double_avx2(
             q, X, cand_ptrs, qn, x_norms, N, dim, out_dist_sq, out_dists
@@ -1695,7 +1697,8 @@ int cluster_gemm_dist_ptrs_float(
 
 #if (defined(__AVX__) || GRIC_HAVE_AVX512_TARGET) && \
     (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-    for (; i <= M - 4; i += 4)
+    const int simd_lvl = gric_get_simd_level();
+    for (; simd_lvl >= GRIC_SIMD_AVX2 && i <= M - 4; i += 4)
     {
         const float *q_ptrs[4] = {
             Q + (size_t)(i + 0) * (size_t)D,
@@ -1730,7 +1733,7 @@ int cluster_gemm_dist_ptrs_float(
             double *d_dest = out_dists   ? (out_dists   + (size_t)i * (size_t)N + j) : NULL;
 
 #if GRIC_HAVE_AVX512_TARGET
-            if (gric_get_simd_level() >= GRIC_SIMD_AVX512 && D >= 16)
+            if (simd_lvl >= GRIC_SIMD_AVX512 && D >= 16)
             {
                 gemm_dist_tile_4x4_float_avx512(
                     q_ptrs, x_sub_ptrs, cur_qn, cur_xn, D, N, sq_dest, d_dest);
@@ -2144,10 +2147,11 @@ int cluster_gemm_dist_ptrs_double(
         active_q_norms = local_q_norms;
     }
 
+    int i = 0;
 #if (defined(__AVX__) || GRIC_HAVE_AVX512_TARGET) && \
     (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86))
-    int i = 0;
-    for (; i <= M - 2; i += 2)
+    const int simd_lvl = gric_get_simd_level();
+    for (; simd_lvl >= GRIC_SIMD_AVX2 && i <= M - 2; i += 2)
     {
         const double *q_block[2] = {
             Q + (size_t)i * (size_t)D,
@@ -2165,7 +2169,7 @@ int cluster_gemm_dist_ptrs_double(
             double *sq_dest = out_dist_sq ? (out_dist_sq + row_off) : NULL;
             double *d_dest  = out_dists   ? (out_dists   + row_off) : NULL;
 #if GRIC_HAVE_AVX512_TARGET
-            if (gric_get_simd_level() >= GRIC_SIMD_AVX512 && D >= 8)
+            if (simd_lvl >= GRIC_SIMD_AVX512 && D >= 8)
             {
                 gemm_dist_tile_2x4_double_avx512(
                     q_block, &cand_ptrs[j], qn_block, &x_norms[j], D, N, sq_dest, d_dest
@@ -2193,6 +2197,7 @@ int cluster_gemm_dist_ptrs_double(
             }
         }
     }
+#endif
 
     for (; i < M; i++)
     {
@@ -2205,21 +2210,7 @@ int cluster_gemm_dist_ptrs_double(
         gemm_dist_vector_general_double(
             q_vec, NULL, cand_ptrs, qn, x_norms, N, D, sq_dest, d_dest
         );
-    }
-#else
-    for (int i = 0; i < M; i++)
-    {
-        const double *q_vec = Q + (size_t)i * (size_t)D;
-        double qn = active_q_norms[i];
-        size_t row_off = (size_t)i * (size_t)N;
-        double *sq_dest = out_dist_sq ? (out_dist_sq + row_off) : NULL;
-        double *d_dest  = out_dists   ? (out_dists   + row_off) : NULL;
-
-        gemm_dist_vector_general_double(
-            q_vec, NULL, cand_ptrs, qn, x_norms, N, D, sq_dest, d_dest
-        );
-    } // for (int i = 0; i < M; i++)
-#endif
+    } // for (; i < M; i++)
 
     if (local_q_norms != NULL)
     {
