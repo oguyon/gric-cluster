@@ -6,15 +6,7 @@
 #ifndef GRIC_RECON_FPS_COMMON_H
 #define GRIC_RECON_FPS_COMMON_H
 
-#include <libmilkcommon/milk_compiler.h>
-#if defined(__has_include) && __has_include("milk_runnable.h")
-#define GRIC_HAS_MILK_RUNNABLE 1
 #include "milk_runnable.h"
-#else
-#include "fps.h"
-#include "fps_procinfo_macros.h"
-#endif
-#include "processinfo.h"
 #include <ImageStreamIO/ImageStreamIO.h>
 #include <errno.h>
 #include <stdint.h>
@@ -24,10 +16,12 @@
 extern "C" {
 #endif
 
+extern const MILK_RUNNABLE runnable_gric_reconstruct;
+
 extern char     fps_recon_in_name[FUNCTION_PARAMETER_STRMAXLEN];
 extern char     fps_recon_out_name[FUNCTION_PARAMETER_STRMAXLEN];
-extern uint64_t fps_recon_cnt2sync;
-extern uint64_t fps_recon_allow_frame_drop;
+extern int64_t  fps_recon_cnt2sync;
+extern int64_t  fps_recon_allow_frame_drop;
 extern char     fps_recon_target_data[FUNCTION_PARAMETER_STRMAXLEN];
 extern char     fps_recon_weight_mode[FUNCTION_PARAMETER_STRMAXLEN];
 extern double   fps_recon_alpha;
